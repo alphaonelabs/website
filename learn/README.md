@@ -210,3 +210,13 @@ kept; returned sign-ins require a browser transaction that expires after 10 minu
 Third-party Google emails without a Workspace `hd` claim cannot automatically
 link an existing account; use the existing password login instead. Previously
 linked accounts continue to sign in by Google subject.
+### Challenges and points
+
+| Method | Endpoint | Description |
+|----------|----------|-------------|
+| POST | /api/challenges | Create a weekly or one-time challenge (hosts and admins only) |
+| GET | /api/challenges | List challenges (public; optional `type` and `limit`) |
+| GET | /api/challenges/current | The weekly challenge that is open today (public) |
+| GET | /api/challenges/:id | Get one challenge (adds `submitted` when logged in) |
+| POST | /api/challenges/:id/submit | Submit once while the challenge is open and earn its points |
+| GET | /api/points | Your total points and most recent awards |
