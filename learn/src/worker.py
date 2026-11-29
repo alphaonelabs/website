@@ -3746,8 +3746,10 @@ async def api_delete_account(req, env):
             "DELETE FROM activity_checkout_sessions WHERE user_id=?",
             "DELETE FROM feedback_messages WHERE user_id=?",
             "DELETE FROM user_profiles WHERE user_id=?",
-            "DELETE FROM blog_posts WHERE author_id=?",
         ]
+        # Posts are public, so they must be gone before the account is reported as deleted.
+        # Unlike the cleanup below, a failure here is not ignored: the request fails and can be retried.
+        await _blog_db(env, lambda: env.DB.prepare("DELETE FROM blog_posts WHERE author_id=?").bind(uid).run())
         for sql in cleanup_sql:
             try:
                 await env.DB.prepare(sql).bind(uid).run()
@@ -10059,7 +10061,7 @@ async def api_create_blog_post(req, env):
     if msg:
         return err(msg, 400)
     status = body.get("status", "draft")
-    if status not in _BLOG_STATUSES:
+    if not isinstance(status, str) or status not in _BLOG_STATUSES:
         return err("status must be draft, published or archived", 400)
     tags, msg = _blog_tags(body.get("tags", []))
     if msg:
@@ -10195,7 +10197,7 @@ async def api_update_blog_post(req, env, post_id: str):
         changed["tags"] = tags
     if "status" in body:
         status = body.get("status")
-        if status not in _BLOG_STATUSES:
+        if not isinstance(status, str) or status not in _BLOG_STATUSES:
             return err("status must be draft, published or archived", 400)
         sets.append("status = ?")
         args.append(status)
