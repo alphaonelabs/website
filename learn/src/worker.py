@@ -1196,6 +1196,23 @@ _DDL = [
     )""",
     "CREATE INDEX IF NOT EXISTS idx_blog_posts_published ON blog_posts(status, published_at)",
     "CREATE INDEX IF NOT EXISTS idx_blog_posts_author ON blog_posts(author_id, created_at)",
+    # Blog comments
+    """CREATE TABLE IF NOT EXISTS blog_comments (
+        id          TEXT PRIMARY KEY,
+        post_id     TEXT NOT NULL,
+        author_id   TEXT NOT NULL,
+        parent_id   TEXT,
+        content     TEXT NOT NULL,
+        is_approved INTEGER NOT NULL DEFAULT 0 CHECK (is_approved IN (0, 1)),
+        created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at  TEXT,
+        FOREIGN KEY (post_id) REFERENCES blog_posts(id) ON DELETE CASCADE,
+        FOREIGN KEY (author_id) REFERENCES users(id) ON DELETE CASCADE,
+        FOREIGN KEY (parent_id) REFERENCES blog_comments(id) ON DELETE CASCADE
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_blog_comments_post ON blog_comments(post_id, is_approved, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_blog_comments_author ON blog_comments(author_id)",
+    "CREATE INDEX IF NOT EXISTS idx_blog_comments_parent ON blog_comments(parent_id)",
 ]
 
 
@@ -3714,6 +3731,13 @@ async def api_delete_account(req, env):
         ]
         # Posts are public, so they must be gone before the account is reported as deleted.
         # Unlike the cleanup below, a failure here is not ignored: the request fails and can be retried.
+        # Comments go first: the user's own comments (and replies to them), then comments under the user's posts.
+        await _blog_db(env, lambda: env.DB.prepare(
+            "DELETE FROM blog_comments WHERE author_id=? OR parent_id IN (SELECT id FROM blog_comments WHERE author_id=?)"
+        ).bind(uid, uid).run())
+        await _blog_db(env, lambda: env.DB.prepare(
+            "DELETE FROM blog_comments WHERE post_id IN (SELECT id FROM blog_posts WHERE author_id=?)"
+        ).bind(uid).run())
         await _blog_db(env, lambda: env.DB.prepare("DELETE FROM blog_posts WHERE author_id=?").bind(uid).run())
         for sql in cleanup_sql:
             try:
@@ -9245,12 +9269,187 @@ async def api_delete_blog_post(req, env, post_id: str):
         row = await env.DB.prepare("SELECT author_id FROM blog_posts WHERE id = ?").bind(post_id).first()
         if not row or (row.author_id != user.get("id") and not is_admin):
             return False
+        await env.DB.prepare("DELETE FROM blog_comments WHERE post_id = ?").bind(post_id).run()
         await env.DB.prepare("DELETE FROM blog_posts WHERE id = ?").bind(post_id).run()
         return True
 
     if not await _blog_db(env, run):
         return err("Post not found", 404)
     return ok({"id": post_id}, "Post deleted")
+
+
+# ---------------------------------------------------------------------------
+# Blog comments (ported from the Django site)
+# ---------------------------------------------------------------------------
+
+_BLOG_MAX_COMMENT = 2000
+_BLOG_COMMENT_DEFAULT_LIMIT = 50
+_BLOG_COMMENT_MAX_LIMIT = 100
+_BLOG_COMMENT_COLUMNS = (
+    "c.id, c.post_id, c.parent_id, c.content, c.is_approved, c.author_id, c.created_at, "
+    "u.name AS author_name_enc"
+)
+
+
+async def _blog_comment_json(row, env, viewer_id=None):
+    return {
+        "id": row.id,
+        "post_id": row.post_id,
+        "parent_id": row.parent_id,
+        "content": row.content,
+        "is_approved": bool(row.is_approved),
+        "author": await _blog_author_name(getattr(row, "author_name_enc", ""), env),
+        "is_author": bool(viewer_id) and row.author_id == viewer_id,
+        "created_at": row.created_at,
+    }
+
+
+async def api_create_blog_comment(req, env, post_id: str):
+    """POST /api/blog/posts/:id/comments - Comment on a published post (optionally replying to a comment).
+
+    Comments wait for approval. The post's author and admins are approved straight away.
+    """
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+    content, msg = _blog_text(body, "content", _BLOG_MAX_COMMENT, True)
+    if msg:
+        return err(msg, 400)
+    parent_id = body.get("parent_id")
+    if parent_id is not None and (not isinstance(parent_id, str) or not parent_id.strip()):
+        return err("parent_id must be text", 400)
+
+    user_id = user.get("id")
+    comment_id = new_id()
+
+    async def run():
+        post = await env.DB.prepare(
+            "SELECT id, author_id FROM blog_posts WHERE id = ? AND status = 'published'"
+        ).bind(post_id).first()
+        if not post:
+            return None, "Post not found", 404
+        if parent_id:
+            # Replies go one level deep, and only under a comment the public can see.
+            parent = await env.DB.prepare(
+                "SELECT id FROM blog_comments "
+                "WHERE id = ? AND post_id = ? AND parent_id IS NULL AND is_approved = 1"
+            ).bind(parent_id, post_id).first()
+            if not parent:
+                return None, "Parent comment not found", 400
+        approved = 1 if (post.author_id == user_id or user.get("role") == "admin") else 0
+        await env.DB.prepare(
+            "INSERT INTO blog_comments (id, post_id, author_id, parent_id, content, is_approved) "
+            "VALUES (?, ?, ?, ?, ?, ?)"
+        ).bind(comment_id, post_id, user_id, parent_id or None, content, approved).run()
+        row = await env.DB.prepare(
+            f"SELECT {_BLOG_COMMENT_COLUMNS} FROM blog_comments c "
+            "JOIN users u ON u.id = c.author_id WHERE c.id = ?"
+        ).bind(comment_id).first()
+        return row, None, None
+
+    row, message, status = await _blog_db(env, run)
+    if message:
+        return err(message, status)
+    data = await _blog_comment_json(row, env, viewer_id=user_id)
+    return ok(data, "Comment added" if data["is_approved"] else "Comment submitted for approval")
+
+
+async def api_list_blog_comments(req, env, post_id: str):
+    """GET /api/blog/posts/:id/comments - Approved comments (public).
+
+    You also see your own comments while they wait for approval. The post's author and admins see all.
+    """
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    viewer_id = user.get("id") if user else None
+    is_admin = bool(user) and user.get("role") == "admin"
+    params = parse_qs(urlparse(req.url).query)
+    try:
+        limit = int((params.get("limit") or [str(_BLOG_COMMENT_DEFAULT_LIMIT)])[0])
+    except ValueError:
+        limit = _BLOG_COMMENT_DEFAULT_LIMIT
+    limit = max(1, min(_BLOG_COMMENT_MAX_LIMIT, limit))
+    try:
+        offset = int((params.get("offset") or ["0"])[0])
+    except ValueError:
+        offset = 0
+    offset = max(0, min(_BLOG_MAX_OFFSET, offset))
+
+    async def run():
+        post = await env.DB.prepare("SELECT author_id, status FROM blog_posts WHERE id = ?").bind(post_id).first()
+        # A hidden post and a missing post look the same.
+        if not post or (post.status != "published" and post.author_id != viewer_id and not is_admin):
+            return None
+        moderator = is_admin or post.author_id == viewer_id
+        sql = (
+            f"SELECT {_BLOG_COMMENT_COLUMNS} FROM blog_comments c "
+            "JOIN users u ON u.id = c.author_id "
+            "LEFT JOIN blog_comments pc ON pc.id = c.parent_id WHERE c.post_id = ?"
+        )
+        args = [post_id]
+        if not moderator:
+            # A reply is only public once its parent is public too.
+            sql += " AND ((c.is_approved = 1 AND (c.parent_id IS NULL OR pc.is_approved = 1)) OR c.author_id = ?)"
+            args.append(viewer_id or "")
+        sql += " ORDER BY c.created_at, c.id LIMIT ? OFFSET ?"
+        args.extend([limit, offset])
+        res = await env.DB.prepare(sql).bind(*args).all()
+        return list(res.results or [])
+
+    rows = await _blog_db(env, run)
+    if rows is None:
+        return err("Post not found", 404)
+    return json_resp({"comments": [await _blog_comment_json(r, env, viewer_id=viewer_id) for r in rows]})
+
+
+async def api_approve_blog_comment(req, env, comment_id: str):
+    """POST /api/blog/comments/:id/approve - The post's author (or an admin) approves a comment."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+    is_admin = user.get("role") == "admin"
+
+    async def run():
+        row = await env.DB.prepare(
+            "SELECT p.author_id AS post_author_id FROM blog_comments c "
+            "JOIN blog_posts p ON p.id = c.post_id WHERE c.id = ?"
+        ).bind(comment_id).first()
+        if not row or (row.post_author_id != user.get("id") and not is_admin):
+            return False
+        await env.DB.prepare(
+            "UPDATE blog_comments SET is_approved = 1, updated_at = datetime('now') WHERE id = ?"
+        ).bind(comment_id).run()
+        return True
+
+    if not await _blog_db(env, run):
+        return err("Comment not found", 404)
+    return ok({"id": comment_id, "is_approved": True}, "Comment approved")
+
+
+async def api_delete_blog_comment(req, env, comment_id: str):
+    """DELETE /api/blog/comments/:id - The comment's author, the post's author or an admin. Replies go too."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+    is_admin = user.get("role") == "admin"
+
+    async def run():
+        row = await env.DB.prepare(
+            "SELECT c.author_id AS comment_author_id, p.author_id AS post_author_id FROM blog_comments c "
+            "JOIN blog_posts p ON p.id = c.post_id WHERE c.id = ?"
+        ).bind(comment_id).first()
+        allowed = row and (user.get("id") in (row.comment_author_id, row.post_author_id) or is_admin)
+        if not allowed:
+            return False
+        await env.DB.prepare("DELETE FROM blog_comments WHERE id = ? OR parent_id = ?").bind(comment_id, comment_id).run()
+        return True
+
+    if not await _blog_db(env, run):
+        return err("Comment not found", 404)
+    return ok({"id": comment_id}, "Comment deleted")
 
 
 # ---------------------------------------------------------------------------
@@ -9469,6 +9668,17 @@ async def _dispatch(request, env):
             return await api_update_blog_post(request, env, m_blog_post.group(1))
         if m_blog_post and method == "DELETE":
             return await api_delete_blog_post(request, env, m_blog_post.group(1))
+        m_blog_comments = re.fullmatch(r"/api/blog/posts/([A-Za-z0-9_-]+)/comments", path)
+        if m_blog_comments and method == "POST":
+            return await api_create_blog_comment(request, env, m_blog_comments.group(1))
+        if m_blog_comments and method == "GET":
+            return await api_list_blog_comments(request, env, m_blog_comments.group(1))
+        m_blog_comment_approve = re.fullmatch(r"/api/blog/comments/([A-Za-z0-9_-]+)/approve", path)
+        if m_blog_comment_approve and method == "POST":
+            return await api_approve_blog_comment(request, env, m_blog_comment_approve.group(1))
+        m_blog_comment = re.fullmatch(r"/api/blog/comments/([A-Za-z0-9_-]+)", path)
+        if m_blog_comment and method == "DELETE":
+            return await api_delete_blog_comment(request, env, m_blog_comment.group(1))
 
         if path == "/api/sessions" and method == "POST":
             return await api_create_session(request, env)

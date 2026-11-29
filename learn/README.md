@@ -180,3 +180,7 @@ http://localhost:3000
 | GET | /api/blog/posts/:slug | Read one post by its slug (drafts and archived posts are only visible to their author) |
 | PATCH | /api/blog/posts/:id | Edit your own post by its id |
 | DELETE | /api/blog/posts/:id | Delete your own post by its id (admins can delete any) |
+| POST | /api/blog/posts/:id/comments | Comment on a published post (optional `parent_id` replies to a comment; replies go one level deep). Comments wait for approval, except those by the post's author or an admin |
+| GET | /api/blog/posts/:id/comments | List approved comments (public; optional `limit` and `offset`). You also see your own pending comments. The post's author and admins see all |
+| POST | /api/blog/comments/:id/approve | Approve a comment (the post's author or an admin) |
+| DELETE | /api/blog/comments/:id | Delete a comment and its replies (the comment's author, the post's author or an admin) |
