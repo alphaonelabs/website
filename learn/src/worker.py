@@ -1179,6 +1179,23 @@ _DDL = [
         FOREIGN KEY (quiz_id) REFERENCES quizzes(id) ON DELETE CASCADE
     )""",
     "CREATE INDEX IF NOT EXISTS idx_quiz_questions_quiz ON quiz_questions(quiz_id)",
+    # Blog posts
+    """CREATE TABLE IF NOT EXISTS blog_posts (
+        id           TEXT PRIMARY KEY,
+        slug         TEXT NOT NULL UNIQUE,
+        author_id    TEXT NOT NULL,
+        title        TEXT NOT NULL,
+        content      TEXT NOT NULL,
+        excerpt      TEXT NOT NULL DEFAULT '',
+        status       TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'published', 'archived')),
+        tags         TEXT NOT NULL DEFAULT '',
+        created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at   TEXT,
+        published_at TEXT,
+        FOREIGN KEY (author_id) REFERENCES users(id) ON DELETE CASCADE
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_blog_posts_published ON blog_posts(status, published_at)",
+    "CREATE INDEX IF NOT EXISTS idx_blog_posts_author ON blog_posts(author_id, created_at)",
 ]
 
 
@@ -3695,6 +3712,9 @@ async def api_delete_account(req, env):
             "DELETE FROM feedback_messages WHERE user_id=?",
             "DELETE FROM user_profiles WHERE user_id=?",
         ]
+        # Posts are public, so they must be gone before the account is reported as deleted.
+        # Unlike the cleanup below, a failure here is not ignored: the request fails and can be retried.
+        await _blog_db(env, lambda: env.DB.prepare("DELETE FROM blog_posts WHERE author_id=?").bind(uid).run())
         for sql in cleanup_sql:
             try:
                 await env.DB.prepare(sql).bind(uid).run()
@@ -8929,6 +8949,311 @@ async def api_list_users(req, env):
 
 
 # ---------------------------------------------------------------------------
+# Blog posts (ported from the Django site)
+# ---------------------------------------------------------------------------
+
+_BLOG_STATUSES = {"draft", "published", "archived"}
+_BLOG_MAX_TITLE = 200
+_BLOG_MAX_CONTENT = 50000
+_BLOG_MAX_EXCERPT = 500
+_BLOG_MAX_TAGS = 10
+_BLOG_MAX_TAG_LENGTH = 30
+_BLOG_DEFAULT_LIMIT = 20
+_BLOG_MAX_LIMIT = 50
+_BLOG_MAX_OFFSET = 10000
+_BLOG_FALLBACK_AUTHOR = "Alpha One Labs member"
+_BLOG_LIST_COLUMNS = (
+    "p.id, p.slug, p.title, p.excerpt, p.status, p.tags, p.created_at, p.updated_at, "
+    "p.published_at, p.author_id, u.name AS author_name_enc"
+)
+
+
+async def _blog_db(env, fn):
+    """Run a blog DB operation, retrying once after init_db if a table is missing."""
+    try:
+        return await fn()
+    except Exception as exc:
+        if _is_no_such_table_error(exc):
+            await init_db(env)
+            return await fn()
+        raise
+
+
+def _blog_is_unique_error(exc: Exception) -> bool:
+    return "UNIQUE" in str(exc or "").upper()
+
+
+def _blog_text(body, key: str, maximum: int, required: bool):
+    """Read a text field. Returns (text, None) or (None, error_message)."""
+    value = body.get(key)
+    if value is None:
+        return ("", None) if not required else (None, f"{key} is required")
+    if not isinstance(value, str):
+        return None, f"{key} must be text"
+    text = value.strip()
+    if required and not text:
+        return None, f"{key} is required"
+    if len(text) > maximum:
+        return None, f"{key} must be at most {maximum} characters"
+    return text, None
+
+
+def _blog_tags(value):
+    """Normalise tags (a list or a comma-separated string). Returns (list, None) or (None, error)."""
+    if isinstance(value, str):
+        value = value.split(",")
+    if not isinstance(value, list) or not all(isinstance(t, str) for t in value):
+        return None, "tags must be a list of text values or a comma-separated string"
+    tags = []
+    for raw in value:
+        tag = " ".join(raw.split()).lower()
+        if not tag:
+            continue
+        if len(tag) > _BLOG_MAX_TAG_LENGTH or "," in tag:
+            return None, f"each tag must be at most {_BLOG_MAX_TAG_LENGTH} characters"
+        if tag not in tags:
+            tags.append(tag)
+    if len(tags) > _BLOG_MAX_TAGS:
+        return None, f"use at most {_BLOG_MAX_TAGS} tags"
+    return tags, None
+
+
+def _blog_tag_list(stored) -> list:
+    return [t for t in (stored or "").split(",") if t]
+
+
+async def _blog_author_name(name_enc, env) -> str:
+    name = await decrypt_aes(name_enc or "", env.ENCRYPTION_KEY)
+    if not name or name == "[decryption error]":
+        return _BLOG_FALLBACK_AUTHOR
+    return name[:64]
+
+
+async def _blog_json(row, env, content=None, viewer_id=None):
+    data = {
+        "id": row.id,
+        "slug": row.slug,
+        "title": row.title,
+        "excerpt": row.excerpt,
+        "status": row.status,
+        "tags": _blog_tag_list(row.tags),
+        "author": await _blog_author_name(getattr(row, "author_name_enc", ""), env),
+        "is_author": bool(viewer_id) and row.author_id == viewer_id,
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
+        "published_at": row.published_at,
+    }
+    if content is not None:
+        data["content"] = content
+    return data
+
+
+async def api_create_blog_post(req, env):
+    """POST /api/blog/posts - Write a post. It starts as a draft unless status is 'published'."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+
+    title, msg = _blog_text(body, "title", _BLOG_MAX_TITLE, True)
+    if msg:
+        return err(msg, 400)
+    content, msg = _blog_text(body, "content", _BLOG_MAX_CONTENT, True)
+    if msg:
+        return err(msg, 400)
+    excerpt, msg = _blog_text(body, "excerpt", _BLOG_MAX_EXCERPT, False)
+    if msg:
+        return err(msg, 400)
+    status = body.get("status", "draft")
+    if not isinstance(status, str) or status not in _BLOG_STATUSES:
+        return err("status must be draft, published or archived", 400)
+    tags, msg = _blog_tags(body.get("tags", []))
+    if msg:
+        return err(msg, 400)
+
+    post_id = new_id()
+    base_slug = _slugify(title, "post")
+    stored_tags = ",".join(tags)
+
+    async def insert(slug):
+        await env.DB.prepare(
+            "INSERT INTO blog_posts (id, slug, author_id, title, content, excerpt, status, tags, published_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? = 'published' THEN datetime('now') END)"
+        ).bind(post_id, slug, user.get("id"), title, content, excerpt, status, stored_tags, status).run()
+
+    slug = base_slug
+    try:
+        try:
+            await _blog_db(env, lambda: insert(slug))
+        except Exception as exc:
+            if not _blog_is_unique_error(exc):
+                raise
+            # Two posts with the same title: make the address unique with a short suffix.
+            slug = f"{base_slug}-{post_id[:6]}"
+            await _blog_db(env, lambda: insert(slug))
+    except Exception as exc:
+        if _blog_is_unique_error(exc):
+            return err("Could not create a unique address for this post, please try again", 409)
+        raise
+    return ok({
+        "id": post_id,
+        "slug": slug,
+        "title": title,
+        "excerpt": excerpt,
+        "status": status,
+        "tags": tags,
+    }, "Post created")
+
+
+async def api_list_blog_posts(req, env):
+    """GET /api/blog/posts - Published posts (public). ?mine=1 lists all of the caller's own posts."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    params = parse_qs(urlparse(req.url).query)
+    mine = (params.get("mine") or [""])[0] in ("1", "true")
+    if mine and not user:
+        return err("Authentication required", 401)
+    try:
+        limit = int((params.get("limit") or [str(_BLOG_DEFAULT_LIMIT)])[0])
+    except ValueError:
+        limit = _BLOG_DEFAULT_LIMIT
+    limit = max(1, min(_BLOG_MAX_LIMIT, limit))
+    try:
+        offset = int((params.get("offset") or ["0"])[0])
+    except ValueError:
+        offset = 0
+    offset = max(0, min(_BLOG_MAX_OFFSET, offset))
+    viewer_id = user.get("id") if user else None
+
+    async def run():
+        sql = f"SELECT {_BLOG_LIST_COLUMNS} FROM blog_posts p JOIN users u ON u.id = p.author_id"
+        args = []
+        if mine:
+            sql += " WHERE p.author_id = ? ORDER BY p.created_at DESC, p.id DESC"
+            args.append(viewer_id)
+        else:
+            sql += " WHERE p.status = 'published' ORDER BY p.published_at DESC, p.id DESC"
+        sql += " LIMIT ? OFFSET ?"
+        args.extend([limit, offset])
+        res = await env.DB.prepare(sql).bind(*args).all()
+        return list(res.results or [])
+
+    rows = await _blog_db(env, run)
+    return json_resp({"posts": [await _blog_json(r, env, viewer_id=viewer_id) for r in rows]})
+
+
+async def api_get_blog_post(req, env, slug: str):
+    """GET /api/blog/posts/:slug - One post. Drafts and archived posts are only visible to their author."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    viewer_id = user.get("id") if user else None
+
+    async def run():
+        return await env.DB.prepare(
+            f"SELECT {_BLOG_LIST_COLUMNS}, p.content FROM blog_posts p "
+            "JOIN users u ON u.id = p.author_id WHERE p.slug = ?"
+        ).bind(slug).first()
+
+    row = await _blog_db(env, run)
+    # A hidden post and a missing post look the same.
+    if not row or (row.status != "published" and row.author_id != viewer_id):
+        return err("Post not found", 404)
+    return ok(await _blog_json(row, env, content=row.content, viewer_id=viewer_id), "Post retrieved")
+
+
+async def api_update_blog_post(req, env, post_id: str):
+    """PATCH /api/blog/posts/:id - Edit your own post."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+
+    sets = []
+    args = []
+    changed = {}
+    if "title" in body:
+        title, msg = _blog_text(body, "title", _BLOG_MAX_TITLE, True)
+        if msg:
+            return err(msg, 400)
+        sets.append("title = ?")
+        args.append(title)
+        changed["title"] = title
+    if "content" in body:
+        content, msg = _blog_text(body, "content", _BLOG_MAX_CONTENT, True)
+        if msg:
+            return err(msg, 400)
+        sets.append("content = ?")
+        args.append(content)
+    if "excerpt" in body:
+        excerpt, msg = _blog_text(body, "excerpt", _BLOG_MAX_EXCERPT, False)
+        if msg:
+            return err(msg, 400)
+        sets.append("excerpt = ?")
+        args.append(excerpt)
+        changed["excerpt"] = excerpt
+    if "tags" in body:
+        tags, msg = _blog_tags(body.get("tags"))
+        if msg:
+            return err(msg, 400)
+        sets.append("tags = ?")
+        args.append(",".join(tags))
+        changed["tags"] = tags
+    if "status" in body:
+        status = body.get("status")
+        if not isinstance(status, str) or status not in _BLOG_STATUSES:
+            return err("status must be draft, published or archived", 400)
+        sets.append("status = ?")
+        args.append(status)
+        if status == "published":
+            # The first time a post is published keeps its original date afterwards.
+            sets.append("published_at = COALESCE(published_at, datetime('now'))")
+        changed["status"] = status
+    if not sets:
+        return err("Nothing to update", 400)
+    sets.append("updated_at = datetime('now')")
+
+    async def run():
+        existing = await env.DB.prepare(
+            "SELECT id FROM blog_posts WHERE id = ? AND author_id = ?"
+        ).bind(post_id, user.get("id")).first()
+        if not existing:
+            return False
+        await env.DB.prepare(
+            "UPDATE blog_posts SET " + ", ".join(sets) + " WHERE id = ? AND author_id = ?"
+        ).bind(*args, post_id, user.get("id")).run()
+        return True
+
+    # Someone else's post and a missing post look the same.
+    if not await _blog_db(env, run):
+        return err("Post not found", 404)
+    changed["id"] = post_id
+    return ok(changed, "Post updated")
+
+
+async def api_delete_blog_post(req, env, post_id: str):
+    """DELETE /api/blog/posts/:id - Delete your own post (admins can delete any post)."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+    is_admin = user.get("role") == "admin"
+
+    async def run():
+        row = await env.DB.prepare("SELECT author_id FROM blog_posts WHERE id = ?").bind(post_id).first()
+        if not row or (row.author_id != user.get("id") and not is_admin):
+            return False
+        await env.DB.prepare("DELETE FROM blog_posts WHERE id = ?").bind(post_id).run()
+        return True
+
+    if not await _blog_db(env, run):
+        return err("Post not found", 404)
+    return ok({"id": post_id}, "Post deleted")
+
+
+# ---------------------------------------------------------------------------
 # Main dispatcher
 # ---------------------------------------------------------------------------
 
@@ -9132,6 +9457,18 @@ async def _dispatch(request, env):
 
         if path == "/api/referral/leaderboard" and method == "GET":
             return await api_referral_leaderboard(request, env)
+
+        if path == "/api/blog/posts" and method == "POST":
+            return await api_create_blog_post(request, env)
+        if path == "/api/blog/posts" and method == "GET":
+            return await api_list_blog_posts(request, env)
+        m_blog_post = re.fullmatch(r"/api/blog/posts/([A-Za-z0-9_-]+)", path)
+        if m_blog_post and method == "GET":
+            return await api_get_blog_post(request, env, m_blog_post.group(1))
+        if m_blog_post and method == "PATCH":
+            return await api_update_blog_post(request, env, m_blog_post.group(1))
+        if m_blog_post and method == "DELETE":
+            return await api_delete_blog_post(request, env, m_blog_post.group(1))
 
         if path == "/api/sessions" and method == "POST":
             return await api_create_session(request, env)
