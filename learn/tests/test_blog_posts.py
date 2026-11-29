@@ -12,6 +12,7 @@ Covers:
 import json
 import re
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 from tests.helpers import (
     MockDB,
@@ -142,6 +143,8 @@ class TestCreatePost:
             {"content": "x" * 50001},
             {"excerpt": "x" * 501},
             {"status": "deleted"},
+            {"status": []},
+            {"status": {}},
             {"tags": "a," + "b" * 31},
             {"tags": [str(i) for i in range(11)]},
             {"tags": [1, 2]},
@@ -302,7 +305,7 @@ class TestUpdatePost:
         assert "published_at" not in db.sql_of("UPDATE blog_posts")
 
     async def test_rejects_bad_fields(self):
-        for body in ({"title": ""}, {"content": ""}, {"status": "gone"}, {"tags": [1]}, {"excerpt": "x" * 501}):
+        for body in ({"title": ""}, {"content": ""}, {"status": "gone"}, {"status": []}, {"status": {}}, {"tags": [1]}, {"excerpt": "x" * 501}):
             resp, _ = await self._patch(body)
             assert resp.status == 400, body
 
@@ -376,6 +379,32 @@ class TestAccountDeletion:
         resp = await worker.api_delete_account(req, make_env(db=db))
         assert resp.status == 200
         assert ("DELETE FROM blog_posts WHERE author_id=?", ("user-1",)) in db.calls
+
+
+class FailingPostCleanupDB(BindRecordingDB):
+    """BindRecordingDB whose deletion of blog posts fails."""
+
+    def prepare(self, sql):
+        stmt = super().prepare(sql)
+        if "blog_posts" in sql:
+            original_bind = stmt.bind
+
+            def bind(*args):
+                bound = original_bind(*args)
+                bound.run = AsyncMock(side_effect=Exception("disk on fire"))
+                return bound
+
+            stmt.bind = bind
+        return stmt
+
+
+class TestAccountDeletionFailure:
+    async def test_a_failed_post_cleanup_does_not_report_success_or_anonymise_the_user(self):
+        db = FailingPostCleanupDB()
+        req = json_request("/api/profile", {"confirmation": "DELETE"}, headers=_auth(_token()), method="DELETE")
+        resp = await worker.api_delete_account(req, make_env(db=db))
+        assert resp.status == 500
+        assert not any(sql.startswith("UPDATE users SET") for sql, _ in db.calls)
 
 
 class TestSchemaInSync:
