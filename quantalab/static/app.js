@@ -87,13 +87,13 @@ async function fetchExperiments(domain) {
   return res.json();
 }
 
-async function askMentor(message) {
+async function askMentor(message, history) {
   const res = await fetch('/api/mentor', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       message,
-      history: state.chatHistory.slice(-10),
+      history,
       domain: state.domain,
       experiment: state.experiment?.id || '',
     }),
@@ -1268,8 +1268,9 @@ async function sendMessage(text) {
   sendBtn.disabled = true;
 
   try {
+    const history = state.chatHistory.slice(-10);
     state.chatHistory.push({ role: 'user', content: text });
-    const data = await askMentor(text);
+    const data = await askMentor(text, history);
     typing.remove();
     const reply = data.response || 'Sorry, I couldn\'t get a response. Please try again.';
     state.chatHistory.push({ role: 'assistant', content: reply });
