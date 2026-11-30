@@ -5044,6 +5044,7 @@ BLOG_RECORD_MODELS = {"web.BlogPost"}
 
 STATIC_CLEAN_ROUTES = {
     "/activity": "/activity.html",
+    "/write": "/write.html",
     "/edit-activity": "/edit-activity.html",
     "/classes-map": "/classes-map.html",
     "/requests": "/requests.html",
@@ -5730,7 +5731,8 @@ async def render_blog_detail(req, env, slug: str):
             target = post
             break
     if not target:
-        return await render_404(req, env, "/blog/" + slug)
+        # Not an old Django post: look for a post written on this site.
+        return await _render_community_blog_post(req, env, slug)
     comments = [c for c in await _server_records_for_models(env, ["web.BlogComment"], limit=250) if str(c.get("parent_ref") or "") == str(target.get("legacy_pk") or "")]
     title = _html_escape(target.get("title") or "Blog post")
     desc = _html_escape(target.get("description") or "")
@@ -5748,6 +5750,178 @@ async def render_blog_detail(req, env, slug: str):
         + (f'<p class="mt-3 text-sm text-gray-500 dark:text-gray-400">{date}</p>' if date else '') +
         f'<div class="mt-8 prose prose-lg dark:prose-invert max-w-none text-gray-700 dark:text-gray-200 whitespace-pre-wrap">{desc}</div></article>'
         '<section class="mt-8"><h2 class="text-2xl font-black mb-4">Comments</h2><div class="space-y-4">' + comments_html + '</div></section></main>' + _ssr_footer() + '</body></html>'
+    )
+    return Response(html, headers={"Content-Type": "text/html; charset=utf-8", **_CORS})
+
+
+_BLOG_COMMENTS_SCRIPT = """
+(function () {
+  const postId = __POST_ID__;
+  const MAX_COMMENT = __MAX_COMMENT__;
+  let token = null;
+  try { token = localStorage.getItem('edu_token'); } catch (e) { /* storage unavailable */ }
+  const authHeaders = token ? { Authorization: 'Bearer ' + token } : {};
+  const list = document.getElementById('comments');
+  const formArea = document.getElementById('comment-form');
+  const field = 'w-full rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-900 px-3 py-2 text-sm';
+  const quiet = 'text-teal-700 dark:text-teal-300 font-semibold hover:underline';
+  let replyTo = null;
+  let canModerate = false;
+  let comments = [];
+
+  function esc(value) {
+    return String(value === undefined || value === null ? '' : value)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  async function api(path, opts) {
+    opts = opts || {};
+    const headers = Object.assign({}, authHeaders, opts.body ? { 'Content-Type': 'application/json' } : {});
+    const res = await fetch(path, Object.assign({}, opts, { headers: headers }));
+    let body = {};
+    try { body = await res.json(); } catch (e) { /* no body */ }
+    if (!res.ok) { throw new Error(body.error || 'Request failed'); }
+    return body;
+  }
+
+  function card(c, isReply) {
+    const mine = c.is_author;
+    return '<div class="' + (isReply ? 'ml-8 ' : '') + 'rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-4" data-id="' + esc(c.id) + '">' +
+      '<div class="flex flex-wrap items-center justify-between gap-2 text-sm"><span class="font-bold">' + esc(c.author) + '</span>' +
+      '<span class="text-xs text-gray-500 dark:text-gray-400">' + esc(String(c.created_at || '').slice(0, 10)) + (c.is_approved ? '' : ' &middot; waiting for approval') + '</span></div>' +
+      '<p class="mt-2 whitespace-pre-wrap">' + esc(c.content) + '</p>' +
+      '<div class="mt-3 flex flex-wrap gap-4 text-sm">' +
+      (token && !isReply && c.is_approved ? '<button type="button" data-act="reply" class="' + quiet + '">Reply</button>' : '') +
+      (canModerate && !c.is_approved ? '<button type="button" data-act="approve" class="' + quiet + '">Approve</button>' : '') +
+      (mine || canModerate ? '<button type="button" data-act="delete" class="' + quiet + '">Delete</button>' : '') +
+      '</div></div>';
+  }
+
+  function render() {
+    const replies = {};
+    comments.filter(function (c) { return c.parent_id; }).forEach(function (c) {
+      (replies[c.parent_id] = replies[c.parent_id] || []).push(c);
+    });
+    const tops = comments.filter(function (c) { return !c.parent_id; });
+    list.innerHTML = tops.length
+      ? tops.map(function (c) { return card(c, false) + (replies[c.id] || []).map(function (r) { return card(r, true); }).join(''); }).join('')
+      : '<p class="text-gray-500 dark:text-gray-400">No comments yet.</p>';
+  }
+
+  function renderForm() {
+    if (!token) {
+      formArea.innerHTML = '<p><a class="' + quiet + '" href="/login">Log in</a> to leave a comment.</p>';
+      return;
+    }
+    const target = replyTo ? comments.find(function (c) { return c.id === replyTo; }) : null;
+    formArea.innerHTML =
+      '<form id="comment-submit" class="space-y-3">' +
+      (target ? '<p class="text-sm">Replying to ' + esc(target.author) + ' <button type="button" id="cancel-reply" class="' + quiet + '">Cancel</button></p>' : '') +
+      '<label class="block text-sm font-semibold" for="comment-text">Your comment</label>' +
+      '<textarea id="comment-text" rows="4" maxlength="' + MAX_COMMENT + '" required class="' + field + '"></textarea>' +
+      '<button type="submit" class="rounded-lg bg-teal-600 hover:bg-teal-700 text-white px-4 py-2 text-sm font-semibold">Post comment</button>' +
+      '<p id="comment-note" role="status" class="text-sm"></p></form>';
+    document.getElementById('comment-submit').addEventListener('submit', submit);
+    const cancel = document.getElementById('cancel-reply');
+    if (cancel) { cancel.addEventListener('click', function () { replyTo = null; renderForm(); }); }
+  }
+
+  async function load() {
+    try {
+      const body = await api('/api/blog/posts/' + encodeURIComponent(postId) + '/comments?limit=100');
+      comments = body.comments || [];
+      canModerate = !!body.can_moderate;
+      render();
+    } catch (e) {
+      list.textContent = e.message;
+    }
+  }
+
+  async function submit(event) {
+    event.preventDefault();
+    const note = document.getElementById('comment-note');
+    const payload = { content: document.getElementById('comment-text').value.trim() };
+    if (replyTo) { payload.parent_id = replyTo; }
+    try {
+      const body = await api('/api/blog/posts/' + encodeURIComponent(postId) + '/comments', { method: 'POST', body: JSON.stringify(payload) });
+      replyTo = null;
+      await load();
+      renderForm();
+      document.getElementById('comment-note').textContent = body.message || 'Comment added';
+    } catch (e) {
+      note.textContent = e.message;
+    }
+  }
+
+  list.addEventListener('click', async function (event) {
+    const btn = event.target.closest('button[data-act]');
+    if (!btn) { return; }
+    const id = btn.closest('[data-id]').dataset.id;
+    try {
+      if (btn.dataset.act === 'reply') {
+        replyTo = id;
+        renderForm();
+        document.getElementById('comment-text').focus();
+        return;
+      }
+      if (btn.dataset.act === 'approve') {
+        await api('/api/blog/comments/' + encodeURIComponent(id) + '/approve', { method: 'POST' });
+      } else if (btn.dataset.act === 'delete') {
+        if (!btn.dataset.armed) {
+          btn.dataset.armed = '1';
+          btn.textContent = 'Click again to delete';
+          return;
+        }
+        await api('/api/blog/comments/' + encodeURIComponent(id), { method: 'DELETE' });
+      }
+      await load();
+    } catch (e) {
+      list.insertAdjacentText('beforebegin', e.message);
+    }
+  });
+
+  load();
+  renderForm();
+})();
+"""
+
+
+async def _render_community_blog_post(req, env, slug: str):
+    """Show a post written on this site at /blog/<slug>. Only published posts are public."""
+    async def run():
+        return await env.DB.prepare(
+            f"SELECT {_BLOG_LIST_COLUMNS}, p.content FROM blog_posts p "
+            "JOIN users u ON u.id = p.author_id WHERE p.slug = ? AND p.status = 'published'"
+        ).bind(slug).first()
+
+    row = await _blog_db(env, run)
+    if not row:
+        return await render_404(req, env, "/blog/" + slug)
+    title = _html_escape(row.title)
+    author = _html_escape(await _blog_author_name(getattr(row, "author_name_enc", ""), env))
+    date = _html_escape((row.published_at or row.created_at or "")[:10])
+    tags = "".join(
+        '<span class="rounded-full bg-teal-100 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300 px-3 py-1 text-xs font-bold">'
+        + _html_escape(t) + "</span>"
+        for t in _blog_tag_list(row.tags)
+    )
+    script = (
+        _BLOG_COMMENTS_SCRIPT
+        .replace("__POST_ID__", json.dumps(str(row.id)).replace("<", "\\u003c"))
+        .replace("__MAX_COMMENT__", str(_BLOG_MAX_COMMENT))
+    )
+    html = (
+        '<!DOCTYPE html><html lang="en" class="scroll-smooth"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">'
+        f'<title>{title} - Alpha One Labs</title><link rel="icon" type="image/svg+xml" href="/images/logo.svg"><script src="https://cdn.tailwindcss.com"></script><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css">'
+        + _SSR_BRAND_HEAD + '</head>'
+        '<body class="min-h-screen flex flex-col bg-gray-50 text-gray-900 dark:bg-black dark:text-gray-100">' + _ssr_nav() +
+        '<main class="flex-1 max-w-5xl mx-auto w-full px-4 md:px-6 py-10"><a href="/blog" class="inline-flex items-center text-sm font-bold text-teal-700 dark:text-teal-300 hover:underline mb-6"><i class="fa-solid fa-arrow-left mr-2"></i>Back to blog</a>'
+        f'<article class="bg-white dark:bg-gray-900 rounded-3xl border border-gray-200 dark:border-gray-700 p-6 md:p-10 shadow-sm"><p class="text-xs font-bold uppercase tracking-[0.24em] text-teal-700 dark:text-teal-300">Blog</p><h1 class="mt-3 text-4xl md:text-5xl font-black text-gray-950 dark:text-white leading-tight">{title}</h1>'
+        f'<p class="mt-3 text-sm text-gray-500 dark:text-gray-400">By {author}' + (f' &middot; {date}' if date else '') + '</p>'
+        + (f'<div class="mt-4 flex flex-wrap gap-2">{tags}</div>' if tags else '') +
+        f'<div class="mt-8 text-lg text-gray-700 dark:text-gray-200 whitespace-pre-wrap">{_html_escape(row.content)}</div></article>'
+        '<section class="mt-8"><h2 class="text-2xl font-black mb-4">Comments</h2><div id="comments" class="space-y-4"><p class="text-gray-500 dark:text-gray-400">Loading comments&hellip;</p></div>'
+        '<div id="comment-form" class="mt-6"></div></section></main>' + _ssr_footer() + '<script>' + script + '</script></body></html>'
     )
     return Response(html, headers={"Content-Type": "text/html; charset=utf-8", **_CORS})
 
@@ -9400,12 +9574,16 @@ async def api_list_blog_comments(req, env, post_id: str):
         sql += " ORDER BY c.created_at, c.id LIMIT ? OFFSET ?"
         args.extend([limit, offset])
         res = await env.DB.prepare(sql).bind(*args).all()
-        return list(res.results or [])
+        return list(res.results or []), moderator
 
-    rows = await _blog_db(env, run)
-    if rows is None:
+    result = await _blog_db(env, run)
+    if result is None:
         return err("Post not found", 404)
-    return json_resp({"comments": [await _blog_comment_json(r, env, viewer_id=viewer_id) for r in rows]})
+    rows, moderator = result
+    return json_resp({
+        "comments": [await _blog_comment_json(r, env, viewer_id=viewer_id) for r in rows],
+        "can_moderate": moderator,
+    })
 
 
 async def api_approve_blog_comment(req, env, comment_id: str):
