@@ -82,6 +82,9 @@ class RecordingDB(MockDB):
         self.prepared.append((clean, stmt))
         return stmt
 
+    async def batch(self, stmts):
+        return None
+
     def sql_of(self, prefix):
         for sql, _ in self.prepared:
             if sql.startswith(prefix):
