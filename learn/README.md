@@ -176,7 +176,7 @@ http://localhost:3000
 | Method | Endpoint | Description |
 |----------|----------|-------------|
 | POST | /api/blog/posts | Write a post (`status` can be `draft`, `published` or `archived`; it defaults to `draft`) |
-| GET | /api/blog/posts | List published posts (public; optional `limit` and `offset`; `mine=1` lists your own posts, drafts included) |
+| GET | /api/blog/posts | List published posts (public; optional `limit`, `offset` and `tag`; `mine=1` lists your own posts, drafts included) |
 | GET | /api/blog/posts/:slug | Read one post by its slug (drafts and archived posts are only visible to their author) |
 | PATCH | /api/blog/posts/:id | Edit your own post by its id |
 | DELETE | /api/blog/posts/:id | Delete your own post by its id (admins can delete any) |
@@ -184,5 +184,6 @@ http://localhost:3000
 | GET | /api/blog/posts/:id/comments | List approved comments (public; optional `limit` and `offset`). You also see your own pending comments. The post's author and admins see all, and `can_moderate` tells you which you are |
 | POST | /api/blog/comments/:id/approve | Approve a comment (the post's author or an admin) |
 | DELETE | /api/blog/comments/:id | Delete a comment and its replies (the comment's author, the post's author or an admin) |
+| GET | /api/blog/tags | The most used tags on published posts, with counts (public) |
 
-Pages: `/write` (write, publish and manage your posts, approve comments), `/blog` (also lists posts written here) and `/blog/<slug>` (shows a post written here, with comments).
+Posts include `reading_minutes` (about 200 words a minute). Pages: `/write` (write, publish and manage your posts, approve comments), `/blog` (also lists posts written here) and `/blog/<slug>` (shows a post written here, with comments).
