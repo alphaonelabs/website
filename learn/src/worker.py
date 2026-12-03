@@ -5912,6 +5912,7 @@ async def _render_community_blog_post(req, env, slug: str):
     title = _html_escape(row.title)
     author = _html_escape(await _blog_author_name(getattr(row, "author_name_enc", ""), env))
     date = _html_escape((row.published_at or row.created_at or "")[:10])
+    minutes = _blog_reading_minutes(getattr(row, "word_count", None))
     tags = "".join(
         '<span class="rounded-full bg-teal-100 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300 px-3 py-1 text-xs font-bold">'
         + _html_escape(t) + "</span>"
@@ -5931,7 +5932,7 @@ async def _render_community_blog_post(req, env, slug: str):
         '<body class="min-h-screen flex flex-col bg-gray-50 text-gray-900 dark:bg-black dark:text-gray-100">' + _ssr_nav() +
         '<main class="flex-1 max-w-5xl mx-auto w-full px-4 md:px-6 py-10"><a href="/blog" class="inline-flex items-center text-sm font-bold text-teal-700 dark:text-teal-300 hover:underline mb-6"><i class="fa-solid fa-arrow-left mr-2"></i>Back to blog</a>'
         f'<article class="bg-white dark:bg-gray-900 rounded-3xl border border-gray-200 dark:border-gray-700 p-6 md:p-10 shadow-sm"><p class="text-xs font-bold uppercase tracking-[0.24em] text-teal-700 dark:text-teal-300">Blog</p><h1 class="mt-3 text-4xl md:text-5xl font-black text-gray-950 dark:text-white leading-tight">{title}</h1>'
-        f'<p class="mt-3 text-sm text-gray-500 dark:text-gray-400">By {author}' + (f' &middot; {date}' if date else '') + '</p>'
+        f'<p class="mt-3 text-sm text-gray-500 dark:text-gray-400">By {author}' + (f' &middot; {date}' if date else '') + (f' &middot; {minutes} min read' if minutes else '') + '</p>'
         + (f'<div class="mt-4 flex flex-wrap gap-2">{tags}</div>' if tags else '') +
         f'<div class="mt-8 text-lg text-gray-700 dark:text-gray-200 whitespace-pre-wrap">{_html_escape(row.content)}</div></article>'
         '<section class="mt-8"><h2 class="text-2xl font-black mb-4">Comments</h2><div id="comments" class="space-y-4"><p class="text-gray-500 dark:text-gray-400">Loading comments&hellip;</p></div>'
@@ -9176,7 +9177,8 @@ _BLOG_MAX_OFFSET = 10000
 _BLOG_FALLBACK_AUTHOR = "Alpha One Labs member"
 _BLOG_LIST_COLUMNS = (
     "p.id, p.slug, p.title, p.excerpt, p.status, p.tags, p.created_at, p.updated_at, "
-    "p.published_at, p.author_id, u.name AS author_name_enc"
+    "p.published_at, p.author_id, u.name AS author_name_enc, "
+    "(length(p.content) - length(replace(replace(p.content, ' ', ''), char(10), '')) + 1) AS word_count"
 )
 
 
@@ -9255,6 +9257,9 @@ async def _blog_json(row, env, content=None, viewer_id=None):
         "updated_at": row.updated_at,
         "published_at": row.published_at,
     }
+    minutes = _blog_reading_minutes(getattr(row, "word_count", None))
+    if minutes is not None:
+        data["reading_minutes"] = minutes
     if content is not None:
         data["content"] = content
     return data
@@ -9350,15 +9355,19 @@ async def api_list_blog_posts(req, env):
         offset = 0
     offset = max(0, min(_BLOG_MAX_OFFSET, offset))
     viewer_id = user.get("id") if user else None
+    tag, tag_error = _blog_tag_filter((params.get("tag") or [""])[0])
+    if tag_error:
+        return err(tag_error, 400)
 
     async def run():
         sql = f"SELECT {_BLOG_LIST_COLUMNS} FROM blog_posts p JOIN users u ON u.id = p.author_id"
-        args = []
-        if mine:
-            sql += " WHERE p.author_id = ? ORDER BY p.created_at DESC, p.id DESC"
-            args.append(viewer_id)
-        else:
-            sql += " WHERE p.status = 'published' ORDER BY p.published_at DESC, p.id DESC"
+        where = ["p.author_id = ?"] if mine else ["p.status = 'published'"]
+        args = [viewer_id] if mine else []
+        if tag:
+            where.append("(',' || p.tags || ',') LIKE ? ESCAPE '\\'")
+            args.append("%," + _blog_like_escape(tag) + ",%")
+        sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY p.created_at DESC, p.id DESC" if mine else " ORDER BY p.published_at DESC, p.id DESC"
         sql += " LIMIT ? OFFSET ?"
         args.extend([limit, offset])
         res = await env.DB.prepare(sql).bind(*args).all()
@@ -9660,6 +9669,56 @@ async def api_delete_blog_comment(req, env, comment_id: str):
 
 
 # ---------------------------------------------------------------------------
+# Blog tags and reading time
+# ---------------------------------------------------------------------------
+
+_BLOG_WORDS_PER_MINUTE = 200
+_BLOG_TAG_SCAN_LIMIT = 500
+_BLOG_MAX_TAG_CLOUD = 30
+
+
+def _blog_reading_minutes(word_count):
+    """Whole minutes to read a post (at least 1), or None when the word count is not known."""
+    try:
+        words = int(word_count)
+    except (TypeError, ValueError):
+        return None
+    return max(1, -(-words // _BLOG_WORDS_PER_MINUTE))
+
+
+def _blog_tag_filter(raw: str):
+    """Clean the ?tag= filter. Returns (tag, None), ("", None) for no filter, or (None, error)."""
+    tag = " ".join((raw or "").split()).lower()
+    if len(tag) > _BLOG_MAX_TAG_LENGTH or "," in tag:
+        return None, f"tag must be at most {_BLOG_MAX_TAG_LENGTH} characters and cannot contain commas"
+    return tag, None
+
+
+def _blog_like_escape(value: str) -> str:
+    """Escape %, _ and the escape character itself for a LIKE ... ESCAPE '\\' pattern."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+async def api_list_blog_tags(req, env):
+    """GET /api/blog/tags - The most used tags on published posts (public)."""
+
+    async def run():
+        res = await env.DB.prepare(
+            "SELECT p.tags FROM blog_posts p WHERE p.status = 'published' AND p.tags <> '' "
+            "ORDER BY p.published_at DESC, p.id DESC LIMIT ?"
+        ).bind(_BLOG_TAG_SCAN_LIMIT).all()
+        return list(res.results or [])
+
+    rows = await _blog_db(env, run)
+    counts = {}
+    for row in rows:
+        for tag in _blog_tag_list(row.tags):
+            counts[tag] = counts.get(tag, 0) + 1
+    top = sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:_BLOG_MAX_TAG_CLOUD]
+    return json_resp({"tags": [{"tag": tag, "count": count} for tag, count in top]})
+
+
+# ---------------------------------------------------------------------------
 # Main dispatcher
 # ---------------------------------------------------------------------------
 
@@ -9868,6 +9927,8 @@ async def _dispatch(request, env):
             return await api_create_blog_post(request, env)
         if path == "/api/blog/posts" and method == "GET":
             return await api_list_blog_posts(request, env)
+        if path == "/api/blog/tags" and method == "GET":
+            return await api_list_blog_tags(request, env)
         m_blog_post = re.fullmatch(r"/api/blog/posts/([A-Za-z0-9_-]+)", path)
         if m_blog_post and method == "GET":
             return await api_get_blog_post(request, env, m_blog_post.group(1))
