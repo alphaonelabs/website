@@ -9269,8 +9269,11 @@ async def api_delete_blog_post(req, env, post_id: str):
         row = await env.DB.prepare("SELECT author_id FROM blog_posts WHERE id = ?").bind(post_id).first()
         if not row or (row.author_id != user.get("id") and not is_admin):
             return False
-        await env.DB.prepare("DELETE FROM blog_comments WHERE post_id = ?").bind(post_id).run()
-        await env.DB.prepare("DELETE FROM blog_posts WHERE id = ?").bind(post_id).run()
+        # One batch (a transaction): the post and its comments go together or not at all.
+        await env.DB.batch([
+            env.DB.prepare("DELETE FROM blog_comments WHERE post_id = ?").bind(post_id),
+            env.DB.prepare("DELETE FROM blog_posts WHERE id = ?").bind(post_id),
+        ])
         return True
 
     if not await _blog_db(env, run):

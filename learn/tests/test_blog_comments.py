@@ -62,12 +62,16 @@ class RecordingDB(MockDB):
     def __init__(self, stmts=None):
         super().__init__(stmts)
         self.prepared = []
+        self.batches = []
 
     def prepare(self, sql):
         clean = " ".join(sql.split())
         stmt = super().prepare(sql)
         self.prepared.append((clean, stmt))
         return stmt
+
+    async def batch(self, stmts):
+        self.batches.append(list(stmts))
 
     def has(self, prefix):
         return any(sql.startswith(prefix) for sql, _ in self.prepared)
@@ -384,6 +388,25 @@ class TestCleanup:
         assert db.bound_args("DELETE FROM blog_comments WHERE post_id") == ("p-1",)
         order = [sql for sql, _ in db.prepared if sql.startswith("DELETE")]
         assert order.index("DELETE FROM blog_comments WHERE post_id = ?") < order.index("DELETE FROM blog_posts WHERE id = ?")
+
+    async def test_the_post_and_its_comments_are_deleted_in_one_batch(self):
+        db = RecordingDB([make_stmt(first=MockRow(author_id="user-1")), make_stmt(), make_stmt()])
+        resp = await worker.api_delete_blog_post(_send("DELETE", "/api/blog/posts/p-1", None, _token()), _env(db), "p-1")
+        assert resp.status == 200
+        assert len(db.batches) == 1 and len(db.batches[0]) == 2
+
+    async def test_a_failed_batch_is_not_reported_as_success(self):
+        class FailingBatchDB(RecordingDB):
+            async def batch(self, stmts):
+                raise RuntimeError("disk on fire")
+
+        db = FailingBatchDB([make_stmt(first=MockRow(author_id="user-1")), make_stmt(), make_stmt()])
+        req = _send("DELETE", "/api/blog/posts/p-1", None, _token())
+        try:
+            await worker.api_delete_blog_post(req, _env(db), "p-1")
+        except RuntimeError:
+            return
+        raise AssertionError("the failed delete was reported as success")
 
     async def test_account_deletion_removes_the_users_comments_replies_and_comments_on_their_posts(self):
         db = BindRecordingDB()
