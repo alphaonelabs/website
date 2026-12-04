@@ -5758,6 +5758,8 @@ _BLOG_COMMENTS_SCRIPT = """
 (function () {
   const postId = __POST_ID__;
   const MAX_COMMENT = __MAX_COMMENT__;
+  const PAGE = __PAGE__;
+  const MAX_OFFSET = __MAX_OFFSET__;
   let token = null;
   try { token = localStorage.getItem('edu_token'); } catch (e) { /* storage unavailable */ }
   const authHeaders = token ? { Authorization: 'Bearer ' + token } : {};
@@ -5828,9 +5830,19 @@ _BLOG_COMMENTS_SCRIPT = """
 
   async function load() {
     try {
-      const body = await api('/api/blog/posts/' + encodeURIComponent(postId) + '/comments?limit=100');
-      comments = body.comments || [];
-      canModerate = !!body.can_moderate;
+      // Every page, oldest first, so a new comment is never left behind on page two.
+      const url = '/api/blog/posts/' + encodeURIComponent(postId) + '/comments';
+      let all = [];
+      let moderate = false;
+      for (let offset = 0; offset <= MAX_OFFSET; offset += PAGE) {
+        const body = await api(url + '?limit=' + PAGE + '&offset=' + offset);
+        const page = body.comments || [];
+        all = all.concat(page);
+        moderate = !!body.can_moderate;
+        if (page.length < PAGE) { break; }
+      }
+      comments = all;
+      canModerate = moderate;
       render();
     } catch (e) {
       list.textContent = e.message;
@@ -5909,6 +5921,8 @@ async def _render_community_blog_post(req, env, slug: str):
         _BLOG_COMMENTS_SCRIPT
         .replace("__POST_ID__", json.dumps(str(row.id)).replace("<", "\\u003c"))
         .replace("__MAX_COMMENT__", str(_BLOG_MAX_COMMENT))
+        .replace("__PAGE__", str(_BLOG_COMMENT_MAX_LIMIT))
+        .replace("__MAX_OFFSET__", str(_BLOG_MAX_OFFSET))
     )
     html = (
         '<!DOCTYPE html><html lang="en" class="scroll-smooth"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">'
@@ -9246,6 +9260,16 @@ async def _blog_json(row, env, content=None, viewer_id=None):
     return data
 
 
+async def _legacy_blog_slugs(env) -> set:
+    """Addresses of the old Django posts. They win at /blog/<slug>, so a new post must not reuse one."""
+    taken = set()
+    for post in await _server_records_for_models(env, ["web.BlogPost"], limit=250):
+        taken.add(str(post.get("slug") or _slugify(post.get("title") or "post", post.get("legacy_pk") or "post")).lower())
+        taken.add(str(post.get("legacy_pk") or "").lower())
+    taken.discard("")
+    return taken
+
+
 async def api_create_blog_post(req, env):
     """POST /api/blog/posts - Write a post. It starts as a draft unless status is 'published'."""
     user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
@@ -9275,6 +9299,8 @@ async def api_create_blog_post(req, env):
     post_id = new_id()
     base_slug = _slugify(title, "post")
     stored_tags = ",".join(tags)
+    # An old Django post with the same address would hide this one, so start with a suffix.
+    first_slug = f"{base_slug}-{post_id[:6]}" if base_slug.lower() in await _legacy_blog_slugs(env) else base_slug
 
     async def insert(slug):
         await env.DB.prepare(
@@ -9282,7 +9308,7 @@ async def api_create_blog_post(req, env):
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? = 'published' THEN datetime('now') END)"
         ).bind(post_id, slug, user.get("id"), title, content, excerpt, status, stored_tags, status).run()
 
-    slug = base_slug
+    slug = first_slug
     try:
         try:
             await _blog_db(env, lambda: insert(slug))

@@ -67,7 +67,10 @@
   }
 
   fetch('/api/blog/posts?limit=' + MAX_LIST)
-    .then(function (res) { return res.json(); })
+    .then(function (res) {
+      if (!res.ok) { throw new Error('Request failed'); }
+      return res.json();
+    })
     .then(function (body) {
       const posts = body.posts || [];
       box.innerHTML = posts.length ? posts.map(card).join('') : '<p class="text-sm text-gray-500 dark:text-gray-400">No community posts yet. Be the first to write one.</p>';
