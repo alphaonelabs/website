@@ -83,12 +83,12 @@ class TestWritePageFile:
 
     def test_page_calls_every_post_and_moderation_endpoint(self):
         html = _file("write.html")
-        assert "'/api/blog/posts?mine=1&limit=50'" in html
+        assert "fetchAll('/api/blog/posts?mine=1', 'posts', MAX_POST_LIST)" in html
         assert "'/api/blog/posts'" in html
         assert "'/api/blog/posts/' + encodeURIComponent(article.dataset.slug)" in html
         assert "'/api/blog/posts/' + encodeURIComponent(editingId)" in html
         assert "'/api/blog/posts/' + encodeURIComponent(id)" in html
-        assert "'/comments?limit='" in html
+        assert "'/comments', 'comments', MAX_COMMENT_LIST)" in html
         assert "'/approve'" in html
         assert "'/api/blog/comments/' + encodeURIComponent(id)" in html
         for method in ("POST", "PATCH", "DELETE"):
@@ -225,3 +225,95 @@ class TestCommentListTellsTheReaderIfTheyModerate:
         assert json.loads((await self._list(admin, post)).body)["can_moderate"] is True
         other = worker.create_token("b", "bob", "student", JWT_SECRET)
         assert json.loads((await self._list(other, post)).body)["can_moderate"] is False
+
+from tests.helpers import json_request
+
+class TestReviewFixes:
+    """Answers to the review on PR #1305."""
+
+    def test_the_community_list_checks_the_http_status(self):
+        html = _file("blog.html")
+        assert "if (!res.ok) { throw new Error('Request failed'); }" in html
+        assert html.index("if (!res.ok)") < html.index("res.json()")
+
+    def test_save_cannot_be_submitted_twice(self):
+        html = _file("write.html")
+        assert "if (saving) { return; }" in html
+        assert "saveButton.disabled = true;" in html
+        assert "saving = false;" in html and "finally {" in html
+
+    def test_a_finished_save_does_not_close_a_newer_editor(self):
+        html = _file("write.html")
+        assert "if (editSession === session) { closeEditor(); }" in html
+        assert html.count("editSession += 1;") == 2  # openEditor and closeEditor
+
+    def test_the_write_page_loads_every_page_of_posts_and_comments(self):
+        html = _file("write.html")
+        assert f"const MAX_POST_LIST = {worker._BLOG_MAX_LIMIT};" in html
+        assert f"const MAX_OFFSET = {worker._BLOG_MAX_OFFSET};" in html
+        assert "'&offset=' + offset" in html
+        assert "if (page.length < size) { break; }" in html
+        assert "?mine=1&limit=50" not in html and "'/comments?limit='" not in html
+
+    async def test_the_comment_script_loads_every_page(self):
+        row = await _post_row()
+        resp = await worker.render_blog_detail(_get("/blog/hello-world"), _env(RoutingDB(row)), "hello-world")
+        html = resp.body if isinstance(resp.body, str) else resp.body.decode()
+        assert f"const PAGE = {worker._BLOG_COMMENT_MAX_LIMIT};" in html
+        assert f"const MAX_OFFSET = {worker._BLOG_MAX_OFFSET};" in html
+        assert "'&offset=' + offset" in html
+        assert "if (page.length < PAGE) { break; }" in html
+        assert "__PAGE__" not in html and "__MAX_OFFSET__" not in html
+
+
+class _LegacyDB(MockDB):
+    """First statement is the lookup of old Django posts; the rest are no-ops that remember the INSERT."""
+
+    def __init__(self, legacy_rows):
+        super().__init__([make_stmt(all_results=legacy_rows)])
+        self.inserted = []
+
+    def prepare(self, sql):
+        stmt = super().prepare(sql)
+        if " ".join(sql.split()).startswith("INSERT INTO blog_posts"):
+            self.inserted.append(stmt)
+        return stmt
+
+
+async def _legacy_row(title, pk, slug=""):
+    fields = {"title": title}
+    if slug:
+        fields["slug"] = slug
+    payload = json.dumps({"model": "web.BlogPost", "pk": pk, "fields": fields})
+    return MockRow(payload=await worker.encrypt_aes(payload, ENC_KEY))
+
+
+async def _create_post(title, db):
+    token = worker.create_token("user-1", "alice", "student", JWT_SECRET)
+    req = json_request("/api/blog/posts", {"title": title, "content": "Body"},
+                       headers={"Authorization": f"Bearer {token}"}, method="POST")
+    return await worker.api_create_blog_post(req, _env(db))
+
+
+class TestNewPostsDoNotHideBehindOldOnes:
+    async def test_a_title_matching_an_old_post_gets_a_different_address(self):
+        db = _LegacyDB([await _legacy_row("Hello World", "7", slug="hello-world")])
+        resp = await _create_post("Hello World", db)
+        slug = json.loads(resp.body)["data"]["slug"]
+        assert re.fullmatch(r"hello-world-[0-9a-f]{6}", slug)
+        assert db.inserted[0].bind.call_args.args[1] == slug
+
+    async def test_a_title_matching_an_old_title_without_a_slug_field_is_also_avoided(self):
+        db = _LegacyDB([await _legacy_row("Hello World", "7")])
+        slug = json.loads((await _create_post("Hello World", db)).body)["data"]["slug"]
+        assert slug != "hello-world"
+
+    async def test_a_title_equal_to_an_old_post_id_is_avoided(self):
+        db = _LegacyDB([await _legacy_row("Something else", "42")])
+        slug = json.loads((await _create_post("42", db)).body)["data"]["slug"]
+        assert slug.startswith("42-")
+
+    async def test_an_unrelated_title_keeps_its_plain_address(self):
+        db = _LegacyDB([await _legacy_row("Hello World", "7", slug="hello-world")])
+        slug = json.loads((await _create_post("Brand new idea", db)).body)["data"]["slug"]
+        assert slug == "brand-new-idea"
