@@ -3,9 +3,7 @@ contact_links:
   - name: Community discussions
     url: https://github.com/orgs/alphaonelabs/discussions
     about: Questions and ideas
-  - name: Slack
-    url: https://join.slack.com/t/alphaonelabs/shared_invite/zt-3glzypiib-8Lq~UZwWvcCFAjeG5uwcPg
-    about: Chat with the community
+  
   - name: Discord
     url: https://discord.gg/HJtuzTJN3h
     about: Chat with the community
