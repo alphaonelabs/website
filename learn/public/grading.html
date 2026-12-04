@@ -1,0 +1,102 @@
+{% extends "base.html" %}
+{% block title %}Grading - Alpha One Labs{% endblock %}
+{% block meta_description %}Review and grade learner submissions.{% endblock %}
+{% block body_class %}min-h-screen flex flex-col bg-white text-gray-900 dark:bg-black dark:text-gray-100{% endblock %}
+{% block content %}
+<main class="flex-1 w-full">
+  <div class="max-w-4xl mx-auto px-4 md:px-6 py-10">
+    <a id="back-link" href="/dashboard" class="inline-flex items-center text-sm font-semibold text-teal-700 dark:text-teal-300 hover:underline mb-6"><i class="fas fa-arrow-left mr-2"></i>Back to assessments</a>
+    <h1 class="text-3xl font-extrabold mb-1">Grading</h1>
+    <p id="subtitle" class="text-sm text-gray-500 dark:text-gray-400 mb-6">Loading…</p>
+    <div id="page-error" class="hidden mb-6 p-4 rounded-lg border border-red-200 bg-red-50 text-red-700 text-sm dark:border-red-800 dark:bg-red-900/30 dark:text-red-300" role="alert"></div>
+    <label class="text-sm mr-2" for="filter">Show</label>
+    <select id="filter" class="rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-900 px-3 py-1.5 text-sm mb-5">
+      <option value="submitted">Needs grading</option><option value="graded">Graded</option><option value="">All</option>
+    </select>
+    <div id="list" class="space-y-4"></div>
+  </div>
+</main>
+<script>
+(function () {
+  const token = localStorage.getItem('edu_token');
+  const ref = new URLSearchParams(location.search).get('activity');
+  const list = document.getElementById('list'), errBox = document.getElementById('page-error'), filter = document.getElementById('filter');
+  const INPUT = 'rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-900 px-3 py-1.5 text-sm';
+  let activity = null, subs = [];
+  const esc = v => String(v == null ? '' : v).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  const showError = m => { errBox.textContent = m; errBox.classList.remove('hidden'); };
+  const when = s => { const d = s ? new Date(String(s).replace(' ', 'T') + 'Z') : null; return d && !isNaN(d) ? d.toLocaleString() : (s || ''); };
+
+  async function api(path, opts) {
+    opts = opts || {};
+    const headers = { Authorization: 'Bearer ' + token };
+    if (opts.body) headers['Content-Type'] = 'application/json';
+    const res = await fetch(path, Object.assign({}, opts, { headers }));
+    let body = {}; try { body = await res.json(); } catch (e) {}
+    if (!res.ok) throw new Error(body.error || 'Request failed (' + res.status + ')');
+    return body;
+  }
+  async function download(url, name) {
+    const res = await fetch(url, { headers: { Authorization: 'Bearer ' + token } });
+    if (!res.ok) throw new Error('Download failed');
+    const href = URL.createObjectURL(await res.blob());
+    const l = document.createElement('a'); l.href = href; l.download = name;
+    document.body.appendChild(l); l.click(); l.remove(); setTimeout(() => URL.revokeObjectURL(href), 1000);
+  }
+
+  function card(s) {
+    const graded = s.status === 'graded';
+    const result = graded
+      ? '<span class="' + (s.passed ? 'text-green-600' : 'text-red-600') + ' font-semibold">' + (s.passed ? 'Passed' : 'Not passed') + '</span> &middot; ' + s.score + '/' + s.max_score + ' (' + s.percent + '%)'
+      : '<span class="text-amber-600 font-semibold">Needs grading</span>';
+    const gradeForm = s.kind === 'assignment'
+      ? '<div class="mt-3 flex flex-wrap items-start gap-2">' +
+        '<input id="score-' + esc(s.id) + '" type="number" min="0" max="' + s.max_score + '" placeholder="Score / ' + s.max_score + '" value="' + (s.score == null ? '' : s.score) + '" class="' + INPUT + ' w-32">' +
+        '<textarea id="fb-' + esc(s.id) + '" rows="2" maxlength="5000" placeholder="Feedback" class="' + INPUT + ' flex-1 min-w-[12rem]">' + esc(s.feedback) + '</textarea>' +
+        '<button type="button" data-act="grade" data-sid="' + esc(s.id) + '" class="bg-teal-600 hover:bg-teal-700 text-white text-sm font-medium py-1.5 px-4 rounded">' + (graded ? 'Update grade' : 'Save grade') + '</button></div>'
+      : '<p class="mt-2 text-xs text-gray-500">Quizzes are graded automatically.</p>';
+    return '<article class="rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-4">' +
+      '<div class="flex flex-wrap justify-between gap-2"><h3 class="font-bold">' + esc(s.learner_name) + ' &middot; ' + esc(s.assessment_title) + '</h3>' +
+      '<span class="text-xs text-gray-500">Attempt ' + s.attempt_no + ' &middot; ' + esc(when(s.submitted_at)) + (s.is_late ? ' <span class="text-red-600 font-semibold">LATE</span>' : '') + '</span></div>' +
+      '<p class="text-sm mt-1">' + result + '</p>' +
+      (s.has_file ? '<button type="button" data-act="dl" data-aid="' + esc(s.assessment_id) + '" data-sid="' + esc(s.id) + '" data-name="' + esc(s.file_name) + '" class="mt-1 text-sm text-teal-700 dark:text-teal-300 hover:underline"><i class="fas fa-download mr-1"></i>' + esc(s.file_name) + '</button>' : '') +
+      (s.notes ? '<p class="mt-1 text-sm whitespace-pre-wrap text-gray-600 dark:text-gray-300">' + esc(s.notes) + '</p>' : '') +
+      gradeForm + '</article>';
+  }
+
+  async function reload() {
+    subs = (await api('/api/activities/' + encodeURIComponent(activity.id) + '/submissions' + (filter.value ? '?status=' + filter.value : ''))).submissions || [];
+    list.innerHTML = subs.length ? subs.map(card).join('') : '<div class="p-8 text-center border border-dashed border-gray-300 dark:border-gray-700 rounded-lg text-gray-500">Nothing here.</div>';
+  }
+
+  filter.addEventListener('change', () => reload().catch(e => showError(e.message)));
+  list.addEventListener('click', async e => {
+    const b = e.target.closest('[data-act]'); if (!b) return;
+    errBox.classList.add('hidden');
+    try {
+      if (b.dataset.act === 'dl') await download('/api/assessments/' + encodeURIComponent(b.dataset.aid) + '/submissions/' + encodeURIComponent(b.dataset.sid) + '/file', b.dataset.name);
+      if (b.dataset.act === 'grade') {
+        const sid = b.dataset.sid;
+        const raw = document.getElementById('score-' + sid).value;
+        if (raw === '') throw new Error('Enter a score first.');
+        await api('/api/submissions/' + encodeURIComponent(sid) + '/grade', { method: 'PATCH', body: JSON.stringify({ score: parseInt(raw, 10), feedback: document.getElementById('fb-' + sid).value }) });
+        await reload();
+      }
+    } catch (err) { showError(err.message); }
+  });
+
+  (async function () {
+    if (!token) { sessionStorage.setItem('post_login_redirect', '/grading' + location.search); location.href = '/login'; return; }
+    if (!ref) { showError('No activity was specified.'); return; }
+    try {
+      const d = await api('/api/activities/' + encodeURIComponent(ref));
+      if (!d.is_host) throw new Error('Only the host can grade submissions.');
+      activity = d.activity;
+      document.getElementById('subtitle').textContent = activity.title || '';
+      document.getElementById('back-link').href = '/assessments?activity=' + encodeURIComponent(activity.id);
+      await reload();
+    } catch (err) { showError(err.message); document.getElementById('subtitle').textContent = ''; }
+  })();
+})();
+</script>
+{% endblock %}
