@@ -52,6 +52,7 @@
   const MAX_LIST = 20;
   const tagBox = document.getElementById('community-tags');
   let activeTag = '';
+  let requestId = 0; // only the newest filter request may change the list
 
   function esc(value) {
     return String(value === undefined || value === null ? '' : value)
@@ -72,25 +73,28 @@
 
   function loadPosts() {
     const tagQuery = activeTag ? '&tag=' + encodeURIComponent(activeTag) : '';
+    const mine = ++requestId;
     fetch('/api/blog/posts?limit=' + MAX_LIST + tagQuery)
       .then(function (res) {
       if (!res.ok) { throw new Error('Request failed'); }
       return res.json();
     })
       .then(function (body) {
+        if (mine !== requestId) { return; }
         const posts = body.posts || [];
         box.innerHTML = posts.length
           ? posts.map(card).join('')
           : '<p class="text-sm text-gray-500 dark:text-gray-400">' + (activeTag ? 'No posts with this tag yet.' : 'No community posts yet. Be the first to write one.') + '</p>';
       })
       .catch(function () {
+        if (mine !== requestId) { return; }
         box.innerHTML = '<p class="text-sm text-gray-500 dark:text-gray-400">Community posts could not be loaded.</p>';
       });
   }
 
   function chip(label, value) {
     const on = value === activeTag;
-    return '<button type="button" data-tag="' + esc(value) + '" class="rounded-full px-3 py-1 text-sm font-semibold border ' +
+    return '<button type="button" data-tag="' + esc(value) + '" aria-pressed="' + (on ? 'true' : 'false') + '" class="rounded-full px-3 py-1 text-sm font-semibold border ' +
       (on ? 'bg-teal-600 text-white border-teal-600' : 'border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700') + '">' + esc(label) + '</button>';
   }
 
@@ -104,8 +108,13 @@
     tagBox.addEventListener('click', function (event) {
       const btn = event.target.closest('button[data-tag]');
       if (!btn) { return; }
-      activeTag = btn.dataset.tag;
+      const picked = btn.dataset.tag;
+      activeTag = picked === activeTag ? '' : picked; // the selected chip toggles off
       renderTags(knownTags);
+      // renderTags rebuilt the buttons: put keyboard focus back on the chip that was pressed
+      Array.prototype.forEach.call(tagBox.querySelectorAll('button[data-tag]'), function (b) {
+        if (b.dataset.tag === picked) { b.focus(); }
+      });
       loadPosts();
     });
     fetch('/api/blog/tags')

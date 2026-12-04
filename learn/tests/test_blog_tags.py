@@ -153,8 +153,8 @@ class TestTagFilter:
 
 
 class TestTagList:
-    async def test_counts_tags_on_published_posts_most_used_first(self):
-        rows = [MockRow(tags="python,web"), MockRow(tags="python"), MockRow(tags="web,ai"), MockRow(tags="ai,python")]
+    async def test_returns_the_counted_tags_in_order(self):
+        rows = [MockRow(tag="python", uses=3), MockRow(tag="ai", uses=2), MockRow(tag="web", uses=2)]
         db = RecordingDB([make_stmt(all_results=rows)])
         resp = await worker.api_list_blog_tags(_get("/api/blog/tags"), _env(db))
         assert resp.status == 200
@@ -162,13 +162,13 @@ class TestTagList:
             {"tag": "python", "count": 3}, {"tag": "ai", "count": 2}, {"tag": "web", "count": 2},
         ]
         assert "p.status = 'published'" in db.prepared[0][0]
-        assert db.bound_args("SELECT") == (worker._BLOG_TAG_SCAN_LIMIT,)
+        assert db.bound_args("WITH RECURSIVE") == (worker._BLOG_MAX_TAG_CLOUD,)
 
-    async def test_the_list_is_capped(self):
-        rows = [MockRow(tags=",".join(f"t{n}{i:02d}" for i in range(10))) for n in range(4)]
-        db = RecordingDB([make_stmt(all_results=rows)])
-        resp = await worker.api_list_blog_tags(_get("/api/blog/tags"), _env(db))
-        assert len(_parse(resp)["tags"]) == worker._BLOG_MAX_TAG_CLOUD == 30
+    def test_the_cap_is_30_and_applied_in_sql_after_counting(self):
+        assert worker._BLOG_MAX_TAG_CLOUD == 30
+        sql = worker._BLOG_TAG_COUNT_SQL
+        assert sql.rstrip().endswith("ORDER BY uses DESC, tag LIMIT ?")
+        assert "GROUP BY tag" in sql
 
     async def test_nothing_published_gives_an_empty_list(self):
         db = RecordingDB([make_stmt(all_results=[])])
@@ -195,3 +195,81 @@ class TestBlogPageTags:
         html = self._html()
         assert "esc(label)" in html and "esc(value)" in html
         assert "esc(p.reading_minutes)" in html
+
+
+import sqlite3
+
+
+def _sql_words(content):
+    con = sqlite3.connect(":memory:")
+    expr = worker._blog_word_count_sql("p.content")
+    return con.execute(f"SELECT {expr} FROM (SELECT ? AS content) AS p", (content,)).fetchone()[0]
+
+
+class TestWordCountSql:
+    """Runs the real SQL in SQLite."""
+
+    def test_plain_words(self):
+        assert _sql_words("one") == 1
+        assert _sql_words("two words") == 2
+        assert _sql_words("  leading and trailing  ") == 3
+
+    def test_empty_and_blank_text_have_no_words(self):
+        assert _sql_words("") == 0
+        assert _sql_words("   ") == 0
+        assert _sql_words(" \t\n\r\n ") == 0
+
+    def test_repeated_spaces_count_once(self):
+        assert _sql_words("a" + " " * 1000 + "b") <= 6  # long runs are nearly collapsed, never 1001
+        assert _sql_words("a" + " " * 100 + "b") == 2
+
+    def test_tabs_blank_lines_and_windows_line_breaks_count_once(self):
+        assert _sql_words("a\t\tb\n\n\nc") == 3
+        assert _sql_words("line one\r\nline two\r\n\r\nline three") == 6
+
+    def test_the_list_query_uses_it(self):
+        assert worker._blog_word_count_sql("p.content") in worker._BLOG_LIST_COLUMNS
+
+
+class TestTagCountSql:
+    """Runs the real tag query in SQLite, with more posts than the old 500 limit."""
+
+    def _run(self, rows):
+        con = sqlite3.connect(":memory:")
+        con.execute("CREATE TABLE blog_posts (id INTEGER PRIMARY KEY, tags TEXT, status TEXT)")
+        con.executemany("INSERT INTO blog_posts (tags, status) VALUES (?, ?)", rows)
+        return con.execute(worker._BLOG_TAG_COUNT_SQL, (30,)).fetchall()
+
+    def test_counts_every_published_post_not_just_the_newest_500(self):
+        rows = [("python", "published")] * 501 + [("rare", "published")]
+        assert self._run(rows) == [("python", 501), ("rare", 1)]
+
+    def test_counts_each_tag_of_each_post_and_ignores_drafts_and_untagged_posts(self):
+        rows = [("python,web", "published"), ("python", "published"), ("web,ai", "published"),
+                ("python", "draft"), ("", "published"), ("ai,python", "archived")]
+        assert self._run(rows) == [("python", 2), ("web", 2), ("ai", 1)]
+
+    def test_the_cap_applies_after_counting(self):
+        rows = [(f"t{i:02d}", "published") for i in range(40)] + [("late", "published")] * 3
+        result = self._run(rows)
+        assert len(result) == 30
+        assert result[0] == ("late", 3)
+
+
+class TestReviewFixesOnThePages:
+    def test_old_filter_requests_cannot_replace_newer_results(self):
+        html = (PUBLIC / "blog.html").read_text(encoding="utf-8")
+        assert "const mine = ++requestId;" in html
+        assert html.count("if (mine !== requestId) { return; }") == 2  # success and failure
+
+    def test_the_selected_chip_is_announced_and_toggles_off_and_keeps_focus(self):
+        html = (PUBLIC / "blog.html").read_text(encoding="utf-8")
+        assert "aria-pressed=" in html
+        assert "activeTag = picked === activeTag ? '' : picked;" in html
+        assert "b.focus()" in html
+
+    def test_a_late_edit_answer_cannot_overwrite_the_editor(self):
+        html = (PUBLIC / "write.html").read_text(encoding="utf-8")
+        assert "const request = ++editRequest;" in html
+        assert "if (request !== editRequest || session !== editSession) { return; }" in html
+        assert html.index("if (request !== editRequest") < html.index("openEditor(body.data)")

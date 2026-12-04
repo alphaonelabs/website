@@ -9175,10 +9175,20 @@ _BLOG_DEFAULT_LIMIT = 20
 _BLOG_MAX_LIMIT = 50
 _BLOG_MAX_OFFSET = 10000
 _BLOG_FALLBACK_AUTHOR = "Alpha One Labs member"
+def _blog_word_count_sql(column: str) -> str:
+    """SQL that counts the words in a text column. Tabs and line breaks count as spaces, and a run of
+    spaces counts once (each pass halves a run, so 8 passes handle runs of up to about 250)."""
+    spaced = f"replace(replace(replace({column}, char(9), ' '), char(10), ' '), char(13), ' ')"
+    for _ in range(8):
+        spaced = f"replace({spaced}, '  ', ' ')"
+    trimmed = f"trim({spaced})"
+    return f"(CASE WHEN length({trimmed}) = 0 THEN 0 ELSE length({trimmed}) - length(replace({trimmed}, ' ', '')) + 1 END)"
+
+
 _BLOG_LIST_COLUMNS = (
     "p.id, p.slug, p.title, p.excerpt, p.status, p.tags, p.created_at, p.updated_at, "
     "p.published_at, p.author_id, u.name AS author_name_enc, "
-    "(length(p.content) - length(replace(replace(p.content, ' ', ''), char(10), '')) + 1) AS word_count"
+    + _blog_word_count_sql("p.content") + " AS word_count"
 )
 
 
@@ -9673,7 +9683,15 @@ async def api_delete_blog_comment(req, env, comment_id: str):
 # ---------------------------------------------------------------------------
 
 _BLOG_WORDS_PER_MINUTE = 200
-_BLOG_TAG_SCAN_LIMIT = 500
+# Tags are saved as 'a,b,c'. This splits them in the database, so EVERY published post is counted
+# (not just the newest ones) before the top tags are cut off.
+_BLOG_TAG_COUNT_SQL = (
+    "WITH RECURSIVE split(tag, rest) AS ("
+    "SELECT '', p.tags || ',' FROM blog_posts p WHERE p.status = 'published' AND p.tags <> '' "
+    "UNION ALL "
+    "SELECT substr(rest, 1, instr(rest, ',') - 1), substr(rest, instr(rest, ',') + 1) FROM split WHERE rest <> ''"
+    ") SELECT tag, COUNT(*) AS uses FROM split WHERE tag <> '' GROUP BY tag ORDER BY uses DESC, tag LIMIT ?"
+)
 _BLOG_MAX_TAG_CLOUD = 30
 
 
@@ -9703,19 +9721,11 @@ async def api_list_blog_tags(req, env):
     """GET /api/blog/tags - The most used tags on published posts (public)."""
 
     async def run():
-        res = await env.DB.prepare(
-            "SELECT p.tags FROM blog_posts p WHERE p.status = 'published' AND p.tags <> '' "
-            "ORDER BY p.published_at DESC, p.id DESC LIMIT ?"
-        ).bind(_BLOG_TAG_SCAN_LIMIT).all()
+        res = await env.DB.prepare(_BLOG_TAG_COUNT_SQL).bind(_BLOG_MAX_TAG_CLOUD).all()
         return list(res.results or [])
 
     rows = await _blog_db(env, run)
-    counts = {}
-    for row in rows:
-        for tag in _blog_tag_list(row.tags):
-            counts[tag] = counts.get(tag, 0) + 1
-    top = sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:_BLOG_MAX_TAG_CLOUD]
-    return json_resp({"tags": [{"tag": tag, "count": count} for tag, count in top]})
+    return json_resp({"tags": [{"tag": row.tag, "count": int(row.uses)} for row in rows]})
 
 
 # ---------------------------------------------------------------------------
