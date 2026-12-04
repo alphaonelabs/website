@@ -108,6 +108,7 @@
   let editingId = null;
   let editSession = 0; // changes every time the editor is opened or closed
   let saving = false;
+  let editRequest = 0; // the newest Edit click; older answers are ignored
 
   function openEditor(post) {
     editSession += 1;
@@ -234,7 +235,11 @@
       }
       const id = article.dataset.id;
       if (btn.dataset.act === 'edit') {
+        const request = ++editRequest;
+        const session = editSession;
         const body = await api('/api/blog/posts/' + encodeURIComponent(article.dataset.slug));
+        // Ignore this answer if another Edit was clicked or the editor was opened or closed meanwhile.
+        if (request !== editRequest || session !== editSession) { return; }
         openEditor(body.data);
         window.scrollTo({ top: 0, behavior: 'smooth' });
       } else if (btn.dataset.act === 'publish' || btn.dataset.act === 'draft') {
