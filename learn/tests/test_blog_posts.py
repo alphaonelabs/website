@@ -164,7 +164,7 @@ class TestCreatePost:
     async def test_duplicate_title_gets_a_unique_address(self):
         first = make_stmt()
         first.bind.return_value.run.side_effect = Exception("UNIQUE constraint failed: blog_posts.slug")
-        db = RecordingDB([first, make_stmt()])
+        db = RecordingDB([make_stmt(), first, make_stmt()])
         resp, _ = await _create(_valid(), db=db)
         assert resp.status == 200
         slug = _parse(resp)["data"]["slug"]
@@ -176,14 +176,14 @@ class TestCreatePost:
             s = make_stmt()
             s.bind.return_value.run.side_effect = Exception("UNIQUE constraint failed: blog_posts.slug")
             stmts.append(s)
-        resp, _ = await _create(_valid(), db=RecordingDB(stmts))
+        resp, _ = await _create(_valid(), db=RecordingDB([make_stmt()] + stmts))
         assert resp.status == 409
 
     async def test_other_database_errors_are_not_hidden(self):
         s = make_stmt()
         s.bind.return_value.run.side_effect = Exception("disk on fire")
         try:
-            await _create(_valid(), db=RecordingDB([s]))
+            await _create(_valid(), db=RecordingDB([make_stmt(), s]))
         except Exception as exc:
             assert "disk on fire" in str(exc)
         else:

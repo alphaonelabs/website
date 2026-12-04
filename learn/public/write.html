@@ -36,6 +36,8 @@
   const MAX_EXCERPT = 500;
   const MAX_CONTENT = 50000;
   const MAX_COMMENT_LIST = 100;
+  const MAX_POST_LIST = 50;
+  const MAX_OFFSET = 10000;
   const field = 'w-full rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-900 px-3 py-2 text-sm';
   const label = 'block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-1';
   const primary = 'rounded-lg bg-teal-600 hover:bg-teal-700 text-white px-4 py-2 text-sm font-semibold';
@@ -61,6 +63,18 @@
       throw error;
     }
     return body;
+  }
+
+  // Load every page of a list: keep asking until a page comes back shorter than the page size.
+  async function fetchAll(path, key, size) {
+    let items = [];
+    for (let offset = 0; offset <= MAX_OFFSET; offset += size) {
+      const body = await api(path + (path.indexOf('?') < 0 ? '?' : '&') + 'limit=' + size + '&offset=' + offset);
+      const page = body[key] || [];
+      items = items.concat(page);
+      if (page.length < size) { break; }
+    }
+    return items;
   }
 
   function say(el, text, bad) {
@@ -92,8 +106,11 @@
   }
 
   let editingId = null;
+  let editSession = 0; // changes every time the editor is opened or closed
+  let saving = false;
 
   function openEditor(post) {
+    editSession += 1;
     editingId = post ? post.id : null;
     document.getElementById('p-title').value = post ? post.title : '';
     document.getElementById('p-excerpt').value = post ? post.excerpt : '';
@@ -106,12 +123,18 @@
   }
 
   function closeEditor() {
+    editSession += 1;
     editingId = null;
     document.getElementById('editor').classList.add('hidden');
   }
 
   async function save(event) {
     event.preventDefault();
+    if (saving) { return; } // a second click while the first save is still running
+    saving = true;
+    const session = editSession;
+    const saveButton = document.querySelector('#editor button[type="submit"]');
+    if (saveButton) { saveButton.disabled = true; }
     const note = document.getElementById('editor-note');
     const payload = {
       title: document.getElementById('p-title').value.trim(),
@@ -126,10 +149,13 @@
       } else {
         await api('/api/blog/posts', { method: 'POST', body: JSON.stringify(payload) });
       }
-      closeEditor();
+      if (editSession === session) { closeEditor(); } // not if a newer editor was opened meanwhile
       await loadPosts();
     } catch (e) {
       say(note, e.message, true);
+    } finally {
+      saving = false;
+      if (saveButton) { saveButton.disabled = false; }
     }
   }
 
@@ -153,8 +179,7 @@
     const list = document.getElementById('post-list');
     const note = document.getElementById('list-note');
     try {
-      const body = await api('/api/blog/posts?mine=1&limit=50');
-      const posts = body.posts || [];
+      const posts = await fetchAll('/api/blog/posts?mine=1', 'posts', MAX_POST_LIST);
       note.textContent = '';
       list.innerHTML = posts.length ? posts.map(postRow).join('') : '<p class="text-gray-500 dark:text-gray-400">You have not written any posts yet.</p>';
     } catch (e) {
@@ -174,8 +199,7 @@
     const panel = article.querySelector('.comments-panel');
     panel.classList.remove('hidden');
     try {
-      const body = await api('/api/blog/posts/' + encodeURIComponent(article.dataset.id) + '/comments?limit=' + MAX_COMMENT_LIST);
-      const comments = body.comments || [];
+      const comments = await fetchAll('/api/blog/posts/' + encodeURIComponent(article.dataset.id) + '/comments', 'comments', MAX_COMMENT_LIST);
       panel.innerHTML = comments.length ? comments.map(commentRow).join('') : '<p class="text-sm text-gray-500 dark:text-gray-400">No comments yet.</p>';
     } catch (e) {
       panel.textContent = e.message;
