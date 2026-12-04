@@ -32,6 +32,12 @@
             <span id="records-count" class="text-2xl font-black text-teal-600 dark:text-teal-300">{% records_count models="web.BlogPost" auth_required="false" %}  posts
           </div>
         </div>
+        <div class="mb-6 flex flex-wrap items-center justify-between gap-3">
+          <h3 class="text-xl font-bold text-gray-900 dark:text-gray-100">From the community</h3>
+          <a href="/write" class="rounded-lg bg-teal-600 hover:bg-teal-700 text-white px-4 py-2 text-sm font-semibold">Write a post</a>
+        </div>
+        <div id="community-tags" class="mb-4 flex flex-wrap gap-2"></div>
+        <div id="community-posts" class="space-y-4 mb-10"><p class="text-sm text-gray-500 dark:text-gray-400">Loading posts&hellip;</p></div>
         <div id="records-status" class="hidden mb-4"></div>
         <div id="records-list" class="space-y-4">
           {% records_list models="web.BlogPost" noun="posts" auth_required="false" %}
@@ -39,5 +45,89 @@
       </section>
     </div>
   </main>
+<script>
+(function () {
+  const box = document.getElementById('community-posts');
+  if (!box) { return; }
+  const MAX_LIST = 20;
+  const tagBox = document.getElementById('community-tags');
+  let activeTag = '';
+  let requestId = 0; // only the newest filter request may change the list
+
+  function esc(value) {
+    return String(value === undefined || value === null ? '' : value)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  function card(p) {
+    const tags = (p.tags || []).map(function (t) {
+      return '<span class="rounded-full bg-teal-100 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300 px-2 py-0.5 text-xs font-bold">' + esc(t) + '</span>';
+    }).join('');
+    return '<article class="rounded-2xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-5 shadow-sm">' +
+      '<h4 class="text-xl font-black"><a class="hover:text-teal-700 dark:hover:text-teal-300" href="/blog/' + encodeURIComponent(p.slug) + '">' + esc(p.title) + '</a></h4>' +
+      '<p class="mt-1 text-xs text-gray-500 dark:text-gray-400">By ' + esc(p.author) + ' &middot; ' + esc(String(p.published_at || p.created_at || '').slice(0, 10)) +
+      (p.reading_minutes ? ' &middot; ' + esc(p.reading_minutes) + ' min read' : '') + '</p>' +
+      (p.excerpt ? '<p class="mt-2 text-sm text-gray-600 dark:text-gray-300">' + esc(p.excerpt) + '</p>' : '') +
+      (tags ? '<div class="mt-3 flex flex-wrap gap-2">' + tags + '</div>' : '') + '</article>';
+  }
+
+  function loadPosts() {
+    const tagQuery = activeTag ? '&tag=' + encodeURIComponent(activeTag) : '';
+    const mine = ++requestId;
+    fetch('/api/blog/posts?limit=' + MAX_LIST + tagQuery)
+      .then(function (res) {
+      if (!res.ok) { throw new Error('Request failed'); }
+      return res.json();
+    })
+      .then(function (body) {
+        if (mine !== requestId) { return; }
+        const posts = body.posts || [];
+        box.innerHTML = posts.length
+          ? posts.map(card).join('')
+          : '<p class="text-sm text-gray-500 dark:text-gray-400">' + (activeTag ? 'No posts with this tag yet.' : 'No community posts yet. Be the first to write one.') + '</p>';
+      })
+      .catch(function () {
+        if (mine !== requestId) { return; }
+        box.innerHTML = '<p class="text-sm text-gray-500 dark:text-gray-400">Community posts could not be loaded.</p>';
+      });
+  }
+
+  function chip(label, value) {
+    const on = value === activeTag;
+    return '<button type="button" data-tag="' + esc(value) + '" aria-pressed="' + (on ? 'true' : 'false') + '" class="rounded-full px-3 py-1 text-sm font-semibold border ' +
+      (on ? 'bg-teal-600 text-white border-teal-600' : 'border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700') + '">' + esc(label) + '</button>';
+  }
+
+  function renderTags(tags) {
+    if (!tagBox) { return; }
+    tagBox.innerHTML = tags.length ? chip('All', '') + tags.map(function (t) { return chip(t.tag + ' (' + t.count + ')', t.tag); }).join('') : '';
+  }
+
+  let knownTags = [];
+  if (tagBox) {
+    tagBox.addEventListener('click', function (event) {
+      const btn = event.target.closest('button[data-tag]');
+      if (!btn) { return; }
+      const picked = btn.dataset.tag;
+      activeTag = picked === activeTag ? '' : picked; // the selected chip toggles off
+      renderTags(knownTags);
+      // renderTags rebuilt the buttons: put keyboard focus back on the chip that was pressed
+      Array.prototype.forEach.call(tagBox.querySelectorAll('button[data-tag]'), function (b) {
+        if (b.dataset.tag === picked) { b.focus(); }
+      });
+      loadPosts();
+    });
+    fetch('/api/blog/tags')
+      .then(function (res) {
+      if (!res.ok) { throw new Error('Request failed'); }
+      return res.json();
+    })
+      .then(function (body) { knownTags = body.tags || []; renderTags(knownTags); })
+      .catch(function () { /* the list still works without the tag row */ });
+  }
+
+  loadPosts();
+})();
+</script>
 <script src="/js/current-records.js" defer></script>
 {% endblock %}

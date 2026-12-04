@@ -1179,6 +1179,40 @@ _DDL = [
         FOREIGN KEY (quiz_id) REFERENCES quizzes(id) ON DELETE CASCADE
     )""",
     "CREATE INDEX IF NOT EXISTS idx_quiz_questions_quiz ON quiz_questions(quiz_id)",
+    # Blog posts
+    """CREATE TABLE IF NOT EXISTS blog_posts (
+        id           TEXT PRIMARY KEY,
+        slug         TEXT NOT NULL UNIQUE,
+        author_id    TEXT NOT NULL,
+        title        TEXT NOT NULL,
+        content      TEXT NOT NULL,
+        excerpt      TEXT NOT NULL DEFAULT '',
+        status       TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'published', 'archived')),
+        tags         TEXT NOT NULL DEFAULT '',
+        created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at   TEXT,
+        published_at TEXT,
+        FOREIGN KEY (author_id) REFERENCES users(id) ON DELETE CASCADE
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_blog_posts_published ON blog_posts(status, published_at)",
+    "CREATE INDEX IF NOT EXISTS idx_blog_posts_author ON blog_posts(author_id, created_at)",
+    # Blog comments
+    """CREATE TABLE IF NOT EXISTS blog_comments (
+        id          TEXT PRIMARY KEY,
+        post_id     TEXT NOT NULL,
+        author_id   TEXT NOT NULL,
+        parent_id   TEXT,
+        content     TEXT NOT NULL,
+        is_approved INTEGER NOT NULL DEFAULT 0 CHECK (is_approved IN (0, 1)),
+        created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at  TEXT,
+        FOREIGN KEY (post_id) REFERENCES blog_posts(id) ON DELETE CASCADE,
+        FOREIGN KEY (author_id) REFERENCES users(id) ON DELETE CASCADE,
+        FOREIGN KEY (parent_id) REFERENCES blog_comments(id) ON DELETE CASCADE
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_blog_comments_post ON blog_comments(post_id, is_approved, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_blog_comments_author ON blog_comments(author_id)",
+    "CREATE INDEX IF NOT EXISTS idx_blog_comments_parent ON blog_comments(parent_id)",
 ]
 
 
@@ -3695,6 +3729,16 @@ async def api_delete_account(req, env):
             "DELETE FROM feedback_messages WHERE user_id=?",
             "DELETE FROM user_profiles WHERE user_id=?",
         ]
+        # Posts are public, so they must be gone before the account is reported as deleted.
+        # Unlike the cleanup below, a failure here is not ignored: the request fails and can be retried.
+        # Comments go first: the user's own comments (and replies to them), then comments under the user's posts.
+        await _blog_db(env, lambda: env.DB.prepare(
+            "DELETE FROM blog_comments WHERE author_id=? OR parent_id IN (SELECT id FROM blog_comments WHERE author_id=?)"
+        ).bind(uid, uid).run())
+        await _blog_db(env, lambda: env.DB.prepare(
+            "DELETE FROM blog_comments WHERE post_id IN (SELECT id FROM blog_posts WHERE author_id=?)"
+        ).bind(uid).run())
+        await _blog_db(env, lambda: env.DB.prepare("DELETE FROM blog_posts WHERE author_id=?").bind(uid).run())
         for sql in cleanup_sql:
             try:
                 await env.DB.prepare(sql).bind(uid).run()
@@ -5000,6 +5044,7 @@ BLOG_RECORD_MODELS = {"web.BlogPost"}
 
 STATIC_CLEAN_ROUTES = {
     "/activity": "/activity.html",
+    "/write": "/write.html",
     "/edit-activity": "/edit-activity.html",
     "/classes-map": "/classes-map.html",
     "/requests": "/requests.html",
@@ -5686,7 +5731,8 @@ async def render_blog_detail(req, env, slug: str):
             target = post
             break
     if not target:
-        return await render_404(req, env, "/blog/" + slug)
+        # Not an old Django post: look for a post written on this site.
+        return await _render_community_blog_post(req, env, slug)
     comments = [c for c in await _server_records_for_models(env, ["web.BlogComment"], limit=250) if str(c.get("parent_ref") or "") == str(target.get("legacy_pk") or "")]
     title = _html_escape(target.get("title") or "Blog post")
     desc = _html_escape(target.get("description") or "")
@@ -5704,6 +5750,193 @@ async def render_blog_detail(req, env, slug: str):
         + (f'<p class="mt-3 text-sm text-gray-500 dark:text-gray-400">{date}</p>' if date else '') +
         f'<div class="mt-8 prose prose-lg dark:prose-invert max-w-none text-gray-700 dark:text-gray-200 whitespace-pre-wrap">{desc}</div></article>'
         '<section class="mt-8"><h2 class="text-2xl font-black mb-4">Comments</h2><div class="space-y-4">' + comments_html + '</div></section></main>' + _ssr_footer() + '</body></html>'
+    )
+    return Response(html, headers={"Content-Type": "text/html; charset=utf-8", **_CORS})
+
+
+_BLOG_COMMENTS_SCRIPT = """
+(function () {
+  const postId = __POST_ID__;
+  const MAX_COMMENT = __MAX_COMMENT__;
+  const PAGE = __PAGE__;
+  const MAX_OFFSET = __MAX_OFFSET__;
+  let token = null;
+  try { token = localStorage.getItem('edu_token'); } catch (e) { /* storage unavailable */ }
+  const authHeaders = token ? { Authorization: 'Bearer ' + token } : {};
+  const list = document.getElementById('comments');
+  const formArea = document.getElementById('comment-form');
+  const field = 'w-full rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-900 px-3 py-2 text-sm';
+  const quiet = 'text-teal-700 dark:text-teal-300 font-semibold hover:underline';
+  let replyTo = null;
+  let canModerate = false;
+  let comments = [];
+
+  function esc(value) {
+    return String(value === undefined || value === null ? '' : value)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  async function api(path, opts) {
+    opts = opts || {};
+    const headers = Object.assign({}, authHeaders, opts.body ? { 'Content-Type': 'application/json' } : {});
+    const res = await fetch(path, Object.assign({}, opts, { headers: headers }));
+    let body = {};
+    try { body = await res.json(); } catch (e) { /* no body */ }
+    if (!res.ok) { throw new Error(body.error || 'Request failed'); }
+    return body;
+  }
+
+  function card(c, isReply) {
+    const mine = c.is_author;
+    return '<div class="' + (isReply ? 'ml-8 ' : '') + 'rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-4" data-id="' + esc(c.id) + '">' +
+      '<div class="flex flex-wrap items-center justify-between gap-2 text-sm"><span class="font-bold">' + esc(c.author) + '</span>' +
+      '<span class="text-xs text-gray-500 dark:text-gray-400">' + esc(String(c.created_at || '').slice(0, 10)) + (c.is_approved ? '' : ' &middot; waiting for approval') + '</span></div>' +
+      '<p class="mt-2 whitespace-pre-wrap">' + esc(c.content) + '</p>' +
+      '<div class="mt-3 flex flex-wrap gap-4 text-sm">' +
+      (token && !isReply && c.is_approved ? '<button type="button" data-act="reply" class="' + quiet + '">Reply</button>' : '') +
+      (canModerate && !c.is_approved ? '<button type="button" data-act="approve" class="' + quiet + '">Approve</button>' : '') +
+      (mine || canModerate ? '<button type="button" data-act="delete" class="' + quiet + '">Delete</button>' : '') +
+      '</div></div>';
+  }
+
+  function render() {
+    const replies = {};
+    comments.filter(function (c) { return c.parent_id; }).forEach(function (c) {
+      (replies[c.parent_id] = replies[c.parent_id] || []).push(c);
+    });
+    const tops = comments.filter(function (c) { return !c.parent_id; });
+    list.innerHTML = tops.length
+      ? tops.map(function (c) { return card(c, false) + (replies[c.id] || []).map(function (r) { return card(r, true); }).join(''); }).join('')
+      : '<p class="text-gray-500 dark:text-gray-400">No comments yet.</p>';
+  }
+
+  function renderForm() {
+    if (!token) {
+      formArea.innerHTML = '<p><a class="' + quiet + '" href="/login">Log in</a> to leave a comment.</p>';
+      return;
+    }
+    const target = replyTo ? comments.find(function (c) { return c.id === replyTo; }) : null;
+    formArea.innerHTML =
+      '<form id="comment-submit" class="space-y-3">' +
+      (target ? '<p class="text-sm">Replying to ' + esc(target.author) + ' <button type="button" id="cancel-reply" class="' + quiet + '">Cancel</button></p>' : '') +
+      '<label class="block text-sm font-semibold" for="comment-text">Your comment</label>' +
+      '<textarea id="comment-text" rows="4" maxlength="' + MAX_COMMENT + '" required class="' + field + '"></textarea>' +
+      '<button type="submit" class="rounded-lg bg-teal-600 hover:bg-teal-700 text-white px-4 py-2 text-sm font-semibold">Post comment</button>' +
+      '<p id="comment-note" role="status" class="text-sm"></p></form>';
+    document.getElementById('comment-submit').addEventListener('submit', submit);
+    const cancel = document.getElementById('cancel-reply');
+    if (cancel) { cancel.addEventListener('click', function () { replyTo = null; renderForm(); }); }
+  }
+
+  async function load() {
+    try {
+      // Every page, oldest first, so a new comment is never left behind on page two.
+      const url = '/api/blog/posts/' + encodeURIComponent(postId) + '/comments';
+      let all = [];
+      let moderate = false;
+      for (let offset = 0; offset <= MAX_OFFSET; offset += PAGE) {
+        const body = await api(url + '?limit=' + PAGE + '&offset=' + offset);
+        const page = body.comments || [];
+        all = all.concat(page);
+        moderate = !!body.can_moderate;
+        if (page.length < PAGE) { break; }
+      }
+      comments = all;
+      canModerate = moderate;
+      render();
+    } catch (e) {
+      list.textContent = e.message;
+    }
+  }
+
+  async function submit(event) {
+    event.preventDefault();
+    const note = document.getElementById('comment-note');
+    const payload = { content: document.getElementById('comment-text').value.trim() };
+    if (replyTo) { payload.parent_id = replyTo; }
+    try {
+      const body = await api('/api/blog/posts/' + encodeURIComponent(postId) + '/comments', { method: 'POST', body: JSON.stringify(payload) });
+      replyTo = null;
+      await load();
+      renderForm();
+      document.getElementById('comment-note').textContent = body.message || 'Comment added';
+    } catch (e) {
+      note.textContent = e.message;
+    }
+  }
+
+  list.addEventListener('click', async function (event) {
+    const btn = event.target.closest('button[data-act]');
+    if (!btn) { return; }
+    const id = btn.closest('[data-id]').dataset.id;
+    try {
+      if (btn.dataset.act === 'reply') {
+        replyTo = id;
+        renderForm();
+        document.getElementById('comment-text').focus();
+        return;
+      }
+      if (btn.dataset.act === 'approve') {
+        await api('/api/blog/comments/' + encodeURIComponent(id) + '/approve', { method: 'POST' });
+      } else if (btn.dataset.act === 'delete') {
+        if (!btn.dataset.armed) {
+          btn.dataset.armed = '1';
+          btn.textContent = 'Click again to delete';
+          return;
+        }
+        await api('/api/blog/comments/' + encodeURIComponent(id), { method: 'DELETE' });
+      }
+      await load();
+    } catch (e) {
+      list.insertAdjacentText('beforebegin', e.message);
+    }
+  });
+
+  load();
+  renderForm();
+})();
+"""
+
+
+async def _render_community_blog_post(req, env, slug: str):
+    """Show a post written on this site at /blog/<slug>. Only published posts are public."""
+    async def run():
+        return await env.DB.prepare(
+            f"SELECT {_BLOG_LIST_COLUMNS}, p.content FROM blog_posts p "
+            "JOIN users u ON u.id = p.author_id WHERE p.slug = ? AND p.status = 'published'"
+        ).bind(slug).first()
+
+    row = await _blog_db(env, run)
+    if not row:
+        return await render_404(req, env, "/blog/" + slug)
+    title = _html_escape(row.title)
+    author = _html_escape(await _blog_author_name(getattr(row, "author_name_enc", ""), env))
+    date = _html_escape((row.published_at or row.created_at or "")[:10])
+    minutes = _blog_reading_minutes(getattr(row, "word_count", None))
+    tags = "".join(
+        '<span class="rounded-full bg-teal-100 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300 px-3 py-1 text-xs font-bold">'
+        + _html_escape(t) + "</span>"
+        for t in _blog_tag_list(row.tags)
+    )
+    script = (
+        _BLOG_COMMENTS_SCRIPT
+        .replace("__POST_ID__", json.dumps(str(row.id)).replace("<", "\\u003c"))
+        .replace("__MAX_COMMENT__", str(_BLOG_MAX_COMMENT))
+        .replace("__PAGE__", str(_BLOG_COMMENT_MAX_LIMIT))
+        .replace("__MAX_OFFSET__", str(_BLOG_MAX_OFFSET))
+    )
+    html = (
+        '<!DOCTYPE html><html lang="en" class="scroll-smooth"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">'
+        f'<title>{title} - Alpha One Labs</title><link rel="icon" type="image/svg+xml" href="/images/logo.svg"><script src="https://cdn.tailwindcss.com"></script><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css">'
+        + _SSR_BRAND_HEAD + '</head>'
+        '<body class="min-h-screen flex flex-col bg-gray-50 text-gray-900 dark:bg-black dark:text-gray-100">' + _ssr_nav() +
+        '<main class="flex-1 max-w-5xl mx-auto w-full px-4 md:px-6 py-10"><a href="/blog" class="inline-flex items-center text-sm font-bold text-teal-700 dark:text-teal-300 hover:underline mb-6"><i class="fa-solid fa-arrow-left mr-2"></i>Back to blog</a>'
+        f'<article class="bg-white dark:bg-gray-900 rounded-3xl border border-gray-200 dark:border-gray-700 p-6 md:p-10 shadow-sm"><p class="text-xs font-bold uppercase tracking-[0.24em] text-teal-700 dark:text-teal-300">Blog</p><h1 class="mt-3 text-4xl md:text-5xl font-black text-gray-950 dark:text-white leading-tight">{title}</h1>'
+        f'<p class="mt-3 text-sm text-gray-500 dark:text-gray-400">By {author}' + (f' &middot; {date}' if date else '') + (f' &middot; {minutes} min read' if minutes else '') + '</p>'
+        + (f'<div class="mt-4 flex flex-wrap gap-2">{tags}</div>' if tags else '') +
+        f'<div class="mt-8 text-lg text-gray-700 dark:text-gray-200 whitespace-pre-wrap">{_html_escape(row.content)}</div></article>'
+        '<section class="mt-8"><h2 class="text-2xl font-black mb-4">Comments</h2><div id="comments" class="space-y-4"><p class="text-gray-500 dark:text-gray-400">Loading comments&hellip;</p></div>'
+        '<div id="comment-form" class="mt-6"></div></section></main>' + _ssr_footer() + '<script>' + script + '</script></body></html>'
     )
     return Response(html, headers={"Content-Type": "text/html; charset=utf-8", **_CORS})
 
@@ -8929,6 +9162,573 @@ async def api_list_users(req, env):
 
 
 # ---------------------------------------------------------------------------
+# Blog posts (ported from the Django site)
+# ---------------------------------------------------------------------------
+
+_BLOG_STATUSES = {"draft", "published", "archived"}
+_BLOG_MAX_TITLE = 200
+_BLOG_MAX_CONTENT = 50000
+_BLOG_MAX_EXCERPT = 500
+_BLOG_MAX_TAGS = 10
+_BLOG_MAX_TAG_LENGTH = 30
+_BLOG_DEFAULT_LIMIT = 20
+_BLOG_MAX_LIMIT = 50
+_BLOG_MAX_OFFSET = 10000
+_BLOG_FALLBACK_AUTHOR = "Alpha One Labs member"
+def _blog_word_count_sql(column: str) -> str:
+    """SQL that counts the words in a text column. Tabs and line breaks count as spaces, and a run of
+    spaces counts once (each pass halves a run, so 8 passes handle runs of up to about 250)."""
+    spaced = f"replace(replace(replace({column}, char(9), ' '), char(10), ' '), char(13), ' ')"
+    for _ in range(8):
+        spaced = f"replace({spaced}, '  ', ' ')"
+    trimmed = f"trim({spaced})"
+    return f"(CASE WHEN length({trimmed}) = 0 THEN 0 ELSE length({trimmed}) - length(replace({trimmed}, ' ', '')) + 1 END)"
+
+
+_BLOG_LIST_COLUMNS = (
+    "p.id, p.slug, p.title, p.excerpt, p.status, p.tags, p.created_at, p.updated_at, "
+    "p.published_at, p.author_id, u.name AS author_name_enc, "
+    + _blog_word_count_sql("p.content") + " AS word_count"
+)
+
+
+async def _blog_db(env, fn):
+    """Run a blog DB operation, retrying once after init_db if a table is missing."""
+    try:
+        return await fn()
+    except Exception as exc:
+        if _is_no_such_table_error(exc):
+            await init_db(env)
+            return await fn()
+        raise
+
+
+def _blog_is_unique_error(exc: Exception) -> bool:
+    return "UNIQUE" in str(exc or "").upper()
+
+
+def _blog_text(body, key: str, maximum: int, required: bool):
+    """Read a text field. Returns (text, None) or (None, error_message)."""
+    value = body.get(key)
+    if value is None:
+        return ("", None) if not required else (None, f"{key} is required")
+    if not isinstance(value, str):
+        return None, f"{key} must be text"
+    text = value.strip()
+    if required and not text:
+        return None, f"{key} is required"
+    if len(text) > maximum:
+        return None, f"{key} must be at most {maximum} characters"
+    return text, None
+
+
+def _blog_tags(value):
+    """Normalise tags (a list or a comma-separated string). Returns (list, None) or (None, error)."""
+    if isinstance(value, str):
+        value = value.split(",")
+    if not isinstance(value, list) or not all(isinstance(t, str) for t in value):
+        return None, "tags must be a list of text values or a comma-separated string"
+    tags = []
+    for raw in value:
+        tag = " ".join(raw.split()).lower()
+        if not tag:
+            continue
+        if len(tag) > _BLOG_MAX_TAG_LENGTH or "," in tag:
+            return None, f"each tag must be at most {_BLOG_MAX_TAG_LENGTH} characters"
+        if tag not in tags:
+            tags.append(tag)
+    if len(tags) > _BLOG_MAX_TAGS:
+        return None, f"use at most {_BLOG_MAX_TAGS} tags"
+    return tags, None
+
+
+def _blog_tag_list(stored) -> list:
+    return [t for t in (stored or "").split(",") if t]
+
+
+async def _blog_author_name(name_enc, env) -> str:
+    name = await decrypt_aes(name_enc or "", env.ENCRYPTION_KEY)
+    if not name or name == "[decryption error]":
+        return _BLOG_FALLBACK_AUTHOR
+    return name[:64]
+
+
+async def _blog_json(row, env, content=None, viewer_id=None):
+    data = {
+        "id": row.id,
+        "slug": row.slug,
+        "title": row.title,
+        "excerpt": row.excerpt,
+        "status": row.status,
+        "tags": _blog_tag_list(row.tags),
+        "author": await _blog_author_name(getattr(row, "author_name_enc", ""), env),
+        "is_author": bool(viewer_id) and row.author_id == viewer_id,
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
+        "published_at": row.published_at,
+    }
+    minutes = _blog_reading_minutes(getattr(row, "word_count", None))
+    if minutes is not None:
+        data["reading_minutes"] = minutes
+    if content is not None:
+        data["content"] = content
+    return data
+
+
+async def _legacy_blog_slugs(env) -> set:
+    """Addresses of the old Django posts. They win at /blog/<slug>, so a new post must not reuse one."""
+    taken = set()
+    for post in await _server_records_for_models(env, ["web.BlogPost"], limit=250):
+        taken.add(str(post.get("slug") or _slugify(post.get("title") or "post", post.get("legacy_pk") or "post")).lower())
+        taken.add(str(post.get("legacy_pk") or "").lower())
+    taken.discard("")
+    return taken
+
+
+async def api_create_blog_post(req, env):
+    """POST /api/blog/posts - Write a post. It starts as a draft unless status is 'published'."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+
+    title, msg = _blog_text(body, "title", _BLOG_MAX_TITLE, True)
+    if msg:
+        return err(msg, 400)
+    content, msg = _blog_text(body, "content", _BLOG_MAX_CONTENT, True)
+    if msg:
+        return err(msg, 400)
+    excerpt, msg = _blog_text(body, "excerpt", _BLOG_MAX_EXCERPT, False)
+    if msg:
+        return err(msg, 400)
+    status = body.get("status", "draft")
+    if not isinstance(status, str) or status not in _BLOG_STATUSES:
+        return err("status must be draft, published or archived", 400)
+    tags, msg = _blog_tags(body.get("tags", []))
+    if msg:
+        return err(msg, 400)
+
+    post_id = new_id()
+    base_slug = _slugify(title, "post")
+    stored_tags = ",".join(tags)
+    # An old Django post with the same address would hide this one, so start with a suffix.
+    first_slug = f"{base_slug}-{post_id[:6]}" if base_slug.lower() in await _legacy_blog_slugs(env) else base_slug
+
+    async def insert(slug):
+        await env.DB.prepare(
+            "INSERT INTO blog_posts (id, slug, author_id, title, content, excerpt, status, tags, published_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? = 'published' THEN datetime('now') END)"
+        ).bind(post_id, slug, user.get("id"), title, content, excerpt, status, stored_tags, status).run()
+
+    slug = first_slug
+    try:
+        try:
+            await _blog_db(env, lambda: insert(slug))
+        except Exception as exc:
+            if not _blog_is_unique_error(exc):
+                raise
+            # Two posts with the same title: make the address unique with a short suffix.
+            slug = f"{base_slug}-{post_id[:6]}"
+            await _blog_db(env, lambda: insert(slug))
+    except Exception as exc:
+        if _blog_is_unique_error(exc):
+            return err("Could not create a unique address for this post, please try again", 409)
+        raise
+    return ok({
+        "id": post_id,
+        "slug": slug,
+        "title": title,
+        "excerpt": excerpt,
+        "status": status,
+        "tags": tags,
+    }, "Post created")
+
+
+async def api_list_blog_posts(req, env):
+    """GET /api/blog/posts - Published posts (public). ?mine=1 lists all of the caller's own posts."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    params = parse_qs(urlparse(req.url).query)
+    mine = (params.get("mine") or [""])[0] in ("1", "true")
+    if mine and not user:
+        return err("Authentication required", 401)
+    try:
+        limit = int((params.get("limit") or [str(_BLOG_DEFAULT_LIMIT)])[0])
+    except ValueError:
+        limit = _BLOG_DEFAULT_LIMIT
+    limit = max(1, min(_BLOG_MAX_LIMIT, limit))
+    try:
+        offset = int((params.get("offset") or ["0"])[0])
+    except ValueError:
+        offset = 0
+    offset = max(0, min(_BLOG_MAX_OFFSET, offset))
+    viewer_id = user.get("id") if user else None
+    tag, tag_error = _blog_tag_filter((params.get("tag") or [""])[0])
+    if tag_error:
+        return err(tag_error, 400)
+
+    async def run():
+        sql = f"SELECT {_BLOG_LIST_COLUMNS} FROM blog_posts p JOIN users u ON u.id = p.author_id"
+        where = ["p.author_id = ?"] if mine else ["p.status = 'published'"]
+        args = [viewer_id] if mine else []
+        if tag:
+            where.append("(',' || p.tags || ',') LIKE ? ESCAPE '\\'")
+            args.append("%," + _blog_like_escape(tag) + ",%")
+        sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY p.created_at DESC, p.id DESC" if mine else " ORDER BY p.published_at DESC, p.id DESC"
+        sql += " LIMIT ? OFFSET ?"
+        args.extend([limit, offset])
+        res = await env.DB.prepare(sql).bind(*args).all()
+        return list(res.results or [])
+
+    rows = await _blog_db(env, run)
+    return json_resp({"posts": [await _blog_json(r, env, viewer_id=viewer_id) for r in rows]})
+
+
+async def api_get_blog_post(req, env, slug: str):
+    """GET /api/blog/posts/:slug - One post. Drafts and archived posts are only visible to their author."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    viewer_id = user.get("id") if user else None
+
+    async def run():
+        return await env.DB.prepare(
+            f"SELECT {_BLOG_LIST_COLUMNS}, p.content FROM blog_posts p "
+            "JOIN users u ON u.id = p.author_id WHERE p.slug = ?"
+        ).bind(slug).first()
+
+    row = await _blog_db(env, run)
+    # A hidden post and a missing post look the same.
+    if not row or (row.status != "published" and row.author_id != viewer_id):
+        return err("Post not found", 404)
+    return ok(await _blog_json(row, env, content=row.content, viewer_id=viewer_id), "Post retrieved")
+
+
+async def api_update_blog_post(req, env, post_id: str):
+    """PATCH /api/blog/posts/:id - Edit your own post."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+
+    sets = []
+    args = []
+    changed = {}
+    if "title" in body:
+        title, msg = _blog_text(body, "title", _BLOG_MAX_TITLE, True)
+        if msg:
+            return err(msg, 400)
+        sets.append("title = ?")
+        args.append(title)
+        changed["title"] = title
+    if "content" in body:
+        content, msg = _blog_text(body, "content", _BLOG_MAX_CONTENT, True)
+        if msg:
+            return err(msg, 400)
+        sets.append("content = ?")
+        args.append(content)
+    if "excerpt" in body:
+        excerpt, msg = _blog_text(body, "excerpt", _BLOG_MAX_EXCERPT, False)
+        if msg:
+            return err(msg, 400)
+        sets.append("excerpt = ?")
+        args.append(excerpt)
+        changed["excerpt"] = excerpt
+    if "tags" in body:
+        tags, msg = _blog_tags(body.get("tags"))
+        if msg:
+            return err(msg, 400)
+        sets.append("tags = ?")
+        args.append(",".join(tags))
+        changed["tags"] = tags
+    if "status" in body:
+        status = body.get("status")
+        if not isinstance(status, str) or status not in _BLOG_STATUSES:
+            return err("status must be draft, published or archived", 400)
+        sets.append("status = ?")
+        args.append(status)
+        if status == "published":
+            # The first time a post is published keeps its original date afterwards.
+            sets.append("published_at = COALESCE(published_at, datetime('now'))")
+        changed["status"] = status
+    if not sets:
+        return err("Nothing to update", 400)
+    sets.append("updated_at = datetime('now')")
+
+    async def run():
+        existing = await env.DB.prepare(
+            "SELECT id FROM blog_posts WHERE id = ? AND author_id = ?"
+        ).bind(post_id, user.get("id")).first()
+        if not existing:
+            return False
+        await env.DB.prepare(
+            "UPDATE blog_posts SET " + ", ".join(sets) + " WHERE id = ? AND author_id = ?"
+        ).bind(*args, post_id, user.get("id")).run()
+        return True
+
+    # Someone else's post and a missing post look the same.
+    if not await _blog_db(env, run):
+        return err("Post not found", 404)
+    changed["id"] = post_id
+    return ok(changed, "Post updated")
+
+
+async def api_delete_blog_post(req, env, post_id: str):
+    """DELETE /api/blog/posts/:id - Delete your own post (admins can delete any post)."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+    is_admin = user.get("role") == "admin"
+
+    async def run():
+        row = await env.DB.prepare("SELECT author_id FROM blog_posts WHERE id = ?").bind(post_id).first()
+        if not row or (row.author_id != user.get("id") and not is_admin):
+            return False
+        # One batch (a transaction): the post and its comments go together or not at all.
+        await env.DB.batch([
+            env.DB.prepare("DELETE FROM blog_comments WHERE post_id = ?").bind(post_id),
+            env.DB.prepare("DELETE FROM blog_posts WHERE id = ?").bind(post_id),
+        ])
+        return True
+
+    if not await _blog_db(env, run):
+        return err("Post not found", 404)
+    return ok({"id": post_id}, "Post deleted")
+
+
+# ---------------------------------------------------------------------------
+# Blog comments (ported from the Django site)
+# ---------------------------------------------------------------------------
+
+_BLOG_MAX_COMMENT = 2000
+_BLOG_COMMENT_DEFAULT_LIMIT = 50
+_BLOG_COMMENT_MAX_LIMIT = 100
+_BLOG_COMMENT_COLUMNS = (
+    "c.id, c.post_id, c.parent_id, c.content, c.is_approved, c.author_id, c.created_at, "
+    "u.name AS author_name_enc"
+)
+
+
+async def _blog_comment_json(row, env, viewer_id=None):
+    return {
+        "id": row.id,
+        "post_id": row.post_id,
+        "parent_id": row.parent_id,
+        "content": row.content,
+        "is_approved": bool(row.is_approved),
+        "author": await _blog_author_name(getattr(row, "author_name_enc", ""), env),
+        "is_author": bool(viewer_id) and row.author_id == viewer_id,
+        "created_at": row.created_at,
+    }
+
+
+async def api_create_blog_comment(req, env, post_id: str):
+    """POST /api/blog/posts/:id/comments - Comment on a published post (optionally replying to a comment).
+
+    Comments wait for approval. The post's author and admins are approved straight away.
+    """
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+    content, msg = _blog_text(body, "content", _BLOG_MAX_COMMENT, True)
+    if msg:
+        return err(msg, 400)
+    parent_id = body.get("parent_id")
+    if parent_id is not None and (not isinstance(parent_id, str) or not parent_id.strip()):
+        return err("parent_id must be text", 400)
+
+    user_id = user.get("id")
+    comment_id = new_id()
+
+    async def run():
+        post = await env.DB.prepare(
+            "SELECT id, author_id FROM blog_posts WHERE id = ? AND status = 'published'"
+        ).bind(post_id).first()
+        if not post:
+            return None, "Post not found", 404
+        if parent_id:
+            # Replies go one level deep, and only under a comment the public can see.
+            parent = await env.DB.prepare(
+                "SELECT id FROM blog_comments "
+                "WHERE id = ? AND post_id = ? AND parent_id IS NULL AND is_approved = 1"
+            ).bind(parent_id, post_id).first()
+            if not parent:
+                return None, "Parent comment not found", 400
+        approved = 1 if (post.author_id == user_id or user.get("role") == "admin") else 0
+        await env.DB.prepare(
+            "INSERT INTO blog_comments (id, post_id, author_id, parent_id, content, is_approved) "
+            "VALUES (?, ?, ?, ?, ?, ?)"
+        ).bind(comment_id, post_id, user_id, parent_id or None, content, approved).run()
+        row = await env.DB.prepare(
+            f"SELECT {_BLOG_COMMENT_COLUMNS} FROM blog_comments c "
+            "JOIN users u ON u.id = c.author_id WHERE c.id = ?"
+        ).bind(comment_id).first()
+        return row, None, None
+
+    row, message, status = await _blog_db(env, run)
+    if message:
+        return err(message, status)
+    data = await _blog_comment_json(row, env, viewer_id=user_id)
+    return ok(data, "Comment added" if data["is_approved"] else "Comment submitted for approval")
+
+
+async def api_list_blog_comments(req, env, post_id: str):
+    """GET /api/blog/posts/:id/comments - Approved comments (public).
+
+    You also see your own comments while they wait for approval. The post's author and admins see all.
+    """
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    viewer_id = user.get("id") if user else None
+    is_admin = bool(user) and user.get("role") == "admin"
+    params = parse_qs(urlparse(req.url).query)
+    try:
+        limit = int((params.get("limit") or [str(_BLOG_COMMENT_DEFAULT_LIMIT)])[0])
+    except ValueError:
+        limit = _BLOG_COMMENT_DEFAULT_LIMIT
+    limit = max(1, min(_BLOG_COMMENT_MAX_LIMIT, limit))
+    try:
+        offset = int((params.get("offset") or ["0"])[0])
+    except ValueError:
+        offset = 0
+    offset = max(0, min(_BLOG_MAX_OFFSET, offset))
+
+    async def run():
+        post = await env.DB.prepare("SELECT author_id, status FROM blog_posts WHERE id = ?").bind(post_id).first()
+        # A hidden post and a missing post look the same.
+        if not post or (post.status != "published" and post.author_id != viewer_id and not is_admin):
+            return None
+        moderator = is_admin or post.author_id == viewer_id
+        sql = (
+            f"SELECT {_BLOG_COMMENT_COLUMNS} FROM blog_comments c "
+            "JOIN users u ON u.id = c.author_id "
+            "LEFT JOIN blog_comments pc ON pc.id = c.parent_id WHERE c.post_id = ?"
+        )
+        args = [post_id]
+        if not moderator:
+            # A reply is only public once its parent is public too.
+            sql += " AND ((c.is_approved = 1 AND (c.parent_id IS NULL OR pc.is_approved = 1)) OR c.author_id = ?)"
+            args.append(viewer_id or "")
+        sql += " ORDER BY c.created_at, c.id LIMIT ? OFFSET ?"
+        args.extend([limit, offset])
+        res = await env.DB.prepare(sql).bind(*args).all()
+        return list(res.results or []), moderator
+
+    result = await _blog_db(env, run)
+    if result is None:
+        return err("Post not found", 404)
+    rows, moderator = result
+    return json_resp({
+        "comments": [await _blog_comment_json(r, env, viewer_id=viewer_id) for r in rows],
+        "can_moderate": moderator,
+    })
+
+
+async def api_approve_blog_comment(req, env, comment_id: str):
+    """POST /api/blog/comments/:id/approve - The post's author (or an admin) approves a comment."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+    is_admin = user.get("role") == "admin"
+
+    async def run():
+        row = await env.DB.prepare(
+            "SELECT p.author_id AS post_author_id FROM blog_comments c "
+            "JOIN blog_posts p ON p.id = c.post_id WHERE c.id = ?"
+        ).bind(comment_id).first()
+        if not row or (row.post_author_id != user.get("id") and not is_admin):
+            return False
+        await env.DB.prepare(
+            "UPDATE blog_comments SET is_approved = 1, updated_at = datetime('now') WHERE id = ?"
+        ).bind(comment_id).run()
+        return True
+
+    if not await _blog_db(env, run):
+        return err("Comment not found", 404)
+    return ok({"id": comment_id, "is_approved": True}, "Comment approved")
+
+
+async def api_delete_blog_comment(req, env, comment_id: str):
+    """DELETE /api/blog/comments/:id - The comment's author, the post's author or an admin. Replies go too."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+    is_admin = user.get("role") == "admin"
+
+    async def run():
+        row = await env.DB.prepare(
+            "SELECT c.author_id AS comment_author_id, p.author_id AS post_author_id FROM blog_comments c "
+            "JOIN blog_posts p ON p.id = c.post_id WHERE c.id = ?"
+        ).bind(comment_id).first()
+        allowed = row and (user.get("id") in (row.comment_author_id, row.post_author_id) or is_admin)
+        if not allowed:
+            return False
+        await env.DB.prepare("DELETE FROM blog_comments WHERE id = ? OR parent_id = ?").bind(comment_id, comment_id).run()
+        return True
+
+    if not await _blog_db(env, run):
+        return err("Comment not found", 404)
+    return ok({"id": comment_id}, "Comment deleted")
+
+
+# ---------------------------------------------------------------------------
+# Blog tags and reading time
+# ---------------------------------------------------------------------------
+
+_BLOG_WORDS_PER_MINUTE = 200
+# Tags are saved as 'a,b,c'. This splits them in the database, so EVERY published post is counted
+# (not just the newest ones) before the top tags are cut off.
+_BLOG_TAG_COUNT_SQL = (
+    "WITH RECURSIVE split(tag, rest) AS ("
+    "SELECT '', p.tags || ',' FROM blog_posts p WHERE p.status = 'published' AND p.tags <> '' "
+    "UNION ALL "
+    "SELECT substr(rest, 1, instr(rest, ',') - 1), substr(rest, instr(rest, ',') + 1) FROM split WHERE rest <> ''"
+    ") SELECT tag, COUNT(*) AS uses FROM split WHERE tag <> '' GROUP BY tag ORDER BY uses DESC, tag LIMIT ?"
+)
+_BLOG_MAX_TAG_CLOUD = 30
+
+
+def _blog_reading_minutes(word_count):
+    """Whole minutes to read a post (at least 1), or None when the word count is not known."""
+    try:
+        words = int(word_count)
+    except (TypeError, ValueError):
+        return None
+    return max(1, -(-words // _BLOG_WORDS_PER_MINUTE))
+
+
+def _blog_tag_filter(raw: str):
+    """Clean the ?tag= filter. Returns (tag, None), ("", None) for no filter, or (None, error)."""
+    tag = " ".join((raw or "").split()).lower()
+    if len(tag) > _BLOG_MAX_TAG_LENGTH or "," in tag:
+        return None, f"tag must be at most {_BLOG_MAX_TAG_LENGTH} characters and cannot contain commas"
+    return tag, None
+
+
+def _blog_like_escape(value: str) -> str:
+    """Escape %, _ and the escape character itself for a LIKE ... ESCAPE '\\' pattern."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+async def api_list_blog_tags(req, env):
+    """GET /api/blog/tags - The most used tags on published posts (public)."""
+
+    async def run():
+        res = await env.DB.prepare(_BLOG_TAG_COUNT_SQL).bind(_BLOG_MAX_TAG_CLOUD).all()
+        return list(res.results or [])
+
+    rows = await _blog_db(env, run)
+    return json_resp({"tags": [{"tag": row.tag, "count": int(row.uses)} for row in rows]})
+
+
+# ---------------------------------------------------------------------------
 # Main dispatcher
 # ---------------------------------------------------------------------------
 
@@ -9132,6 +9932,31 @@ async def _dispatch(request, env):
 
         if path == "/api/referral/leaderboard" and method == "GET":
             return await api_referral_leaderboard(request, env)
+
+        if path == "/api/blog/posts" and method == "POST":
+            return await api_create_blog_post(request, env)
+        if path == "/api/blog/posts" and method == "GET":
+            return await api_list_blog_posts(request, env)
+        if path == "/api/blog/tags" and method == "GET":
+            return await api_list_blog_tags(request, env)
+        m_blog_post = re.fullmatch(r"/api/blog/posts/([A-Za-z0-9_-]+)", path)
+        if m_blog_post and method == "GET":
+            return await api_get_blog_post(request, env, m_blog_post.group(1))
+        if m_blog_post and method == "PATCH":
+            return await api_update_blog_post(request, env, m_blog_post.group(1))
+        if m_blog_post and method == "DELETE":
+            return await api_delete_blog_post(request, env, m_blog_post.group(1))
+        m_blog_comments = re.fullmatch(r"/api/blog/posts/([A-Za-z0-9_-]+)/comments", path)
+        if m_blog_comments and method == "POST":
+            return await api_create_blog_comment(request, env, m_blog_comments.group(1))
+        if m_blog_comments and method == "GET":
+            return await api_list_blog_comments(request, env, m_blog_comments.group(1))
+        m_blog_comment_approve = re.fullmatch(r"/api/blog/comments/([A-Za-z0-9_-]+)/approve", path)
+        if m_blog_comment_approve and method == "POST":
+            return await api_approve_blog_comment(request, env, m_blog_comment_approve.group(1))
+        m_blog_comment = re.fullmatch(r"/api/blog/comments/([A-Za-z0-9_-]+)", path)
+        if m_blog_comment and method == "DELETE":
+            return await api_delete_blog_comment(request, env, m_blog_comment.group(1))
 
         if path == "/api/sessions" and method == "POST":
             return await api_create_session(request, env)
