@@ -374,6 +374,7 @@
     const activitiesPerPage = 12;
     const loadedActivityTypes = new Set();
     const typeFetchesInFlight = new Set();
+    let catalogIsTypeScoped = false;
 
     // ==================== VIEW SWITCHING ====================
     function showBrowser() {
@@ -584,12 +585,16 @@
     }
 
     async function ensureActivityTypeLoaded(type) {
-      if (!type || loadedActivityTypes.has(type) || typeFetchesInFlight.has(type)) return;
+      if ((!type && !catalogIsTypeScoped) || loadedActivityTypes.has(type) || typeFetchesInFlight.has(type)) return;
       typeFetchesInFlight.add(type);
       try {
-        const res = await fetch(`${API}/api/activities?status=catalog&type=${encodeURIComponent(type)}`);
+        const filter = type ? `&type=${encodeURIComponent(type)}` : '';
+        const res = await fetch(`${API}/api/activities?status=catalog${filter}`);
+        if (!res.ok) throw new Error(`Activity catalog request failed (${res.status})`);
         const data = await res.json();
-        mergeActivities(data.activities || []);
+        if (!Array.isArray(data.activities)) throw new Error('Invalid activity catalog response');
+        mergeActivities(data.activities);
+        if (!type) catalogIsTypeScoped = false;
         buildTagCloud(allActivities);
         renderGrid();
       } catch (e) {
@@ -628,6 +633,7 @@
     async function loadAllActivities() {
       const serverData = readServerActivitiesPayload();
       if (serverData) {
+        catalogIsTypeScoped = Boolean(initialType);
         allActivities = serverData.activities || [];
         mergeActivities([]);
         currentPage = 1;
