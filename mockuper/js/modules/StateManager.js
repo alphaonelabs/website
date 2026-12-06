@@ -202,9 +202,9 @@ class StateManager {
 
         const element = page.elements.find(el => el.id === id);
         if (element) {
-            // Set to 0 to ensure it doesn't go behind the grid
-            element.zIndex = 0;
-            // Normalize all z-indices to prevent inflation
+            // Move below the lowest layer before normalizing to nonnegative indices.
+            const minZ = page.elements.reduce((min, item) => Math.min(min, item.zIndex), element.zIndex);
+            element.zIndex = minZ - 1;
             this.normalizeZIndices();
             this.saveHistory();
             this.notify();
