@@ -62,6 +62,7 @@ _AUTH_RATE_LIMIT_WINDOW_SECONDS = 60
 _AUTH_RATE_LIMIT_MAX_ATTEMPTS = 5
 _AUTH_RATE_LIMIT_MAX_KEYS = 10000
 _AES_CRYPTO_KEY_CACHE: Dict[str, object] = {}
+_GOOGLE_OAUTH_COOKIE = "__Host-a1_google_oauth"
 
 
 def init_sentry(env):
@@ -76,7 +77,7 @@ def _redact_url(raw_url: str) -> str:
     """Remove secrets from URLs before logging or sending to Sentry."""
     try:
         parsed = urlparse(raw_url)
-        query = re.sub(r"([?&](?:token|access_token)=)[^&]+", r"\1[redacted]", "?" + parsed.query)
+        query = re.sub(r"([?&](?:token|access_token|code|id_token)=)[^&]+", r"\1[redacted]", "?" + parsed.query)
         safe_query = query[1:] if parsed.query else ""
         return parsed._replace(query=safe_query).geturl()
     except Exception:
@@ -1016,6 +1017,8 @@ _DDL = [
         password_hash     TEXT NOT NULL,
         role              TEXT NOT NULL,
         email_verified    INTEGER NOT NULL DEFAULT 0,
+        google_sub_hash   TEXT UNIQUE,
+        google_sub        TEXT,
         created_at        TEXT NOT NULL DEFAULT (datetime('now'))
     )""",
     # Activities
@@ -1899,6 +1902,297 @@ async def api_login(req, env):
                   "avatar_url": (getattr(profile_row, "avatar_url", "") or "") if profile_row else ""}},
         "Login successful",
     )
+
+
+def _base64url_encode(value: bytes) -> str:
+    return base64.urlsafe_b64encode(value).decode("ascii").rstrip("=")
+
+
+def _base64url_decode(value: str) -> bytes:
+    return base64.urlsafe_b64decode(value + "=" * ((4 - len(value) % 4) % 4))
+
+
+def _google_oauth_origin(url):
+    try:
+        parsed = urlparse(url)
+        default_port = {"http": 80, "https": 443}.get(parsed.scheme)
+        if not default_port or not parsed.hostname or parsed.username is not None:
+            return None
+        port = parsed.port
+        return parsed.scheme, parsed.hostname, default_port if port is None else port
+    except ValueError:
+        return None
+
+
+def _google_oauth_config(env):
+    client_id = getattr(env, "GOOGLE_CLIENT_ID", "")
+    client_secret = getattr(env, "GOOGLE_CLIENT_SECRET", "")
+    redirect_uri = getattr(env, "GOOGLE_REDIRECT_URI", "")
+    if not all(isinstance(value, str) for value in (client_id, client_secret, redirect_uri)):
+        return None
+    client_id, client_secret, redirect_uri = (
+        client_id.strip(), client_secret.strip(), redirect_uri.strip()
+    )
+    if not client_id or not client_secret or not redirect_uri:
+        return None
+    if _google_oauth_origin(redirect_uri) is None:
+        return None
+    parsed_redirect = urlparse(redirect_uri)
+    is_local = parsed_redirect.hostname in ("localhost", "127.0.0.1", "::1")
+    if (parsed_redirect.scheme != ("http" if is_local else "https")
+            or not parsed_redirect.netloc
+            or parsed_redirect.path != "/api/auth/google/callback"
+            or parsed_redirect.query or parsed_redirect.fragment):
+        return None
+    return client_id, client_secret, redirect_uri
+
+
+def _cookie_value(req, name: str) -> str:
+    cookie_header = req.headers.get("Cookie") or req.headers.get("cookie") or ""
+    for item in cookie_header.split(";"):
+        key, sep, value = item.strip().partition("=")
+        if sep and key == name:
+            return value
+    return ""
+
+
+def _google_oauth_cookie(value: str, max_age: int) -> str:
+    return (
+        f"{_GOOGLE_OAUTH_COOKIE}={value}; Path=/; "
+        f"Max-Age={max_age}; HttpOnly; Secure; SameSite=Lax"
+    )
+
+
+async def api_google_oauth_start(req, env):
+    """Start a Google OIDC authorization-code flow protected by state and PKCE."""
+    config = _google_oauth_config(env)
+    if not config:
+        return err("Google sign-in is not configured", 503)
+    if _google_oauth_origin(req.url) != _google_oauth_origin(config[2]):
+        return err("Open the login page on the configured Google callback origin.", 400)
+    params = parse_qs(urlparse(req.url).query)
+    transaction = (params.get("transaction") or [""])[0]
+    if not re.fullmatch(r"[a-f0-9]{64}", transaction):
+        return err("Start Google sign-in from the login page.", 400)
+    referral = (params.get("referral_code") or [""])[0].strip()
+    if len(referral) > 128:
+        return err("Invalid referral code", 400)
+    rate_limit_resp = _check_auth_rate_limit(req, env, "google_oauth_start")
+    if rate_limit_resp:
+        return rate_limit_resp
+    client_id, _client_secret, redirect_uri = config
+    state = _base64url_encode(os.urandom(32))
+    verifier = _base64url_encode(os.urandom(48))
+    nonce = _base64url_encode(os.urandom(32))
+    challenge = _base64url_encode(hashlib.sha256(verifier.encode("ascii")).digest())
+    context = await encrypt_aes(json.dumps({"transaction": transaction,
+        "referral": referral, "expires": int(time.time()) + 600}), env.ENCRYPTION_KEY)
+    cookie = _google_oauth_cookie(f"{state}.{verifier}.{nonce}.{_base64url_encode(context.encode())}", 600)
+    authorization_url = "https://accounts.google.com/o/oauth2/v2/auth?" + urlencode({
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": "openid email profile",
+        "state": state,
+        "nonce": nonce,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+        "prompt": "select_account",
+    })
+    return Response("", status=302, headers={"Location": authorization_url, "Set-Cookie": cookie,
+                                                   "Cache-Control": "no-store", **_CORS})
+
+
+async def _verify_google_id_token(id_token: str, client_id: str, expected_nonce: str):
+    """Verify Google's OIDC JWT signature and identity claims using Google's JWKS."""
+    try:
+        parts = id_token.split(".")
+        if len(parts) != 3:
+            return None
+        header = json.loads(_base64url_decode(parts[0]).decode("utf-8"))
+        claims = json.loads(_base64url_decode(parts[1]).decode("utf-8"))
+        if header.get("alg") != "RS256" or not header.get("kid"):
+            return None
+
+        jwks_response = await js.fetch("https://www.googleapis.com/oauth2/v3/certs")
+        if not jwks_response.ok:
+            return None
+        jwks = json.loads(await jwks_response.text())
+        jwk = next((key for key in jwks.get("keys", []) if key.get("kid") == header["kid"]
+                    and key.get("kty") == "RSA" and key.get("use", "sig") == "sig"
+                    and key.get("alg", "RS256") == "RS256"), None)
+        if not jwk:
+            return None
+        key = await js.crypto.subtle.importKey(
+            "jwk", to_js(jwk, dict_converter=js.Object.fromEntries),
+            to_js({"name": "RSASSA-PKCS1-v1_5", "hash": "SHA-256"}, dict_converter=js.Object.fromEntries),
+            False, to_js(["verify"]),
+        )
+        signing_input = f"{parts[0]}.{parts[1]}".encode("ascii")
+        signature = js.Uint8Array.new(_base64url_decode(parts[2]))
+        data = js.Uint8Array.new(signing_input)
+        valid_signature = await js.crypto.subtle.verify(
+            to_js({"name": "RSASSA-PKCS1-v1_5"}, dict_converter=js.Object.fromEntries),
+            key, signature, data,
+        )
+        now = int(time.time())
+        issuer = claims.get("iss")
+        issued_at = claims.get("iat")
+        if (not valid_signature or issuer not in ("accounts.google.com", "https://accounts.google.com")
+                or claims.get("aud") != client_id or claims.get("nonce") != expected_nonce
+                or not isinstance(claims.get("sub"), str) or not claims["sub"]
+                or not isinstance(claims.get("email"), str) or not claims["email"]
+                or claims.get("email_verified") not in (True, "true")
+                or not isinstance(claims.get("exp"), (int, float)) or claims["exp"] <= now
+                or not isinstance(issued_at, (int, float)) or issued_at > now + 60):
+            return None
+        return claims
+    except Exception:
+        return None
+
+
+async def _google_issue_platform_token(user_row, env):
+    """Return the platform token response for an already resolved user row."""
+    enc = env.ENCRYPTION_KEY
+    username = await decrypt_aes(user_row.username, enc)
+    role = await decrypt_aes(user_row.role, enc)
+    name = await decrypt_aes(user_row.name, enc)
+    if any(not value or value == "[decryption error]" for value in (username, role)):
+        return None
+    ttl_val = getattr(env, "JWT_TTL_SECONDS", None)
+    try:
+        ttl_seconds = int(ttl_val) if ttl_val is not None else DEFAULT_JWT_TTL_SECONDS
+    except (ValueError, TypeError):
+        ttl_seconds = DEFAULT_JWT_TTL_SECONDS
+    token = create_token(user_row.id, username, role, env.JWT_SECRET, ttl_seconds=ttl_seconds)
+    return {"token": token, "user": {"id": user_row.id, "username": username, "name": name,
+            "role": role}}
+
+
+async def api_google_oauth_callback(req, env):
+    """Validate the OAuth response, resolve/link the account, then issue a platform token."""
+    config = _google_oauth_config(env)
+    if not config:
+        return err("Google sign-in is not configured", 503)
+    if _google_oauth_origin(req.url) != _google_oauth_origin(config[2]):
+        return err("Google callback origin mismatch", 400)
+    params = parse_qs(urlparse(req.url).query)
+    state = (params.get("state") or [""])[0]
+    code = (params.get("code") or [""])[0]
+    cookie_parts = _cookie_value(req, _GOOGLE_OAUTH_COOKIE).split(".")
+    clear_cookie = _google_oauth_cookie("", 0)
+    rate_limit_resp = _check_auth_rate_limit(req, env, "google_oauth_callback")
+    if rate_limit_resp:
+        return Response("Too many Google sign-in attempts. Please wait and try again.", status=429,
+                        headers={"Content-Type": "text/plain", "Set-Cookie": clear_cookie, **_CORS})
+    if (len(cookie_parts) != 4 or not state or not code
+            or not _hmac.compare_digest(cookie_parts[0], state)):
+        return Response("Invalid or expired Google sign-in request. Please try again.", status=400,
+                        headers={"Content-Type": "text/plain", "Set-Cookie": clear_cookie, **_CORS})
+
+    client_id, client_secret, redirect_uri = config
+    verifier, nonce = cookie_parts[1], cookie_parts[2]
+    try:
+        context = json.loads(await decrypt_aes(
+            _base64url_decode(cookie_parts[3]).decode(), env.ENCRYPTION_KEY))
+        if context["expires"] <= time.time():
+            return Response("Google sign-in expired. Please try again.", status=400,
+                            headers={"Set-Cookie": clear_cookie})
+        token_options = to_js({
+            "method": "POST",
+            "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+            "body": urlencode({"code": code, "client_id": client_id, "client_secret": client_secret,
+                "redirect_uri": redirect_uri, "grant_type": "authorization_code", "code_verifier": verifier}),
+        }, dict_converter=js.Object.fromEntries)
+        token_response = await js.fetch("https://oauth2.googleapis.com/token", token_options)
+        if not token_response.ok:
+            return Response("Google sign-in failed. Please try again.", status=401,
+                            headers={"Content-Type": "text/plain", "Set-Cookie": clear_cookie, **_CORS})
+        token_data = json.loads(await token_response.text())
+        claims = await _verify_google_id_token(token_data.get("id_token", ""), client_id, nonce)
+        if not claims:
+            return Response("Google identity could not be verified. Please try again.", status=401,
+                            headers={"Content-Type": "text/plain", "Set-Cookie": clear_cookie, **_CORS})
+
+        enc = env.ENCRYPTION_KEY
+        email = claims["email"].strip().lower()
+        email_hash = blind_index(email, enc)
+        sub_hash = blind_index("google:" + claims["sub"], enc)
+        row = await env.DB.prepare(
+            "SELECT id,username,name,email,role,email_verified,google_sub_hash,email_hash FROM users WHERE google_sub_hash=?"
+        ).bind(sub_hash).first()
+        if not row:
+            row = await env.DB.prepare(
+                "SELECT id,username,name,email,role,email_verified,google_sub_hash,email_hash FROM users WHERE email_hash=?"
+            ).bind(email_hash).first()
+        if row:
+            if not row.email_verified:
+                return Response("This email already has an unverified account. Sign in with your password and verify it first.",
+                                status=409, headers={"Content-Type": "text/plain", "Set-Cookie": clear_cookie, **_CORS})
+            existing_sub = getattr(row, "google_sub_hash", None)
+            if existing_sub and not _hmac.compare_digest(existing_sub, sub_hash):
+                return Response("This account is linked to a different Google account.", status=409,
+                                headers={"Content-Type": "text/plain", "Set-Cookie": clear_cookie, **_CORS})
+            if not existing_sub:
+                if not (email.endswith("@gmail.com") or claims.get("hd")):
+                    return Response("Sign in with your existing password to access this account. "
+                                    "This Google email cannot be linked automatically.", status=409,
+                                    headers={"Set-Cookie": clear_cookie, "Content-Type": "text/plain"})
+                await env.DB.prepare(
+                    "UPDATE users SET google_sub_hash=?,google_sub=? WHERE id=? AND google_sub_hash IS NULL"
+                )\
+                    .bind(sub_hash, await encrypt_aes(claims["sub"], enc), row.id).run()
+                linked_row = await env.DB.prepare(
+                    "SELECT google_sub_hash FROM users WHERE id=?"
+                ).bind(row.id).first()
+                if (not linked_row or not getattr(linked_row, "google_sub_hash", None)
+                        or not _hmac.compare_digest(linked_row.google_sub_hash, sub_hash)):
+                    return Response("This account was linked to another Google account. Please sign in again.", status=409,
+                                    headers={"Content-Type": "text/plain", "Set-Cookie": clear_cookie, **_CORS})
+        else:
+            referred_by_user_id = ""
+            if context["referral"]:
+                referred_by_user_id = await _referrer_user_id_for_code(env, enc, context["referral"])
+                if not referred_by_user_id:
+                    return Response("Invalid referral code. Please check and try again.", status=400,
+                                    headers={"Set-Cookie": clear_cookie})
+            username_base = re.sub(r"[^a-z0-9_]", "", email.split("@", 1)[0].lower())[:24] or "learner"
+            username = f"{username_base}_{_base64url_encode(os.urandom(6)).lower()}"
+            uid = new_id()
+            await env.DB.prepare(
+                "INSERT INTO users (id,username_hash,email_hash,name,username,email,password_hash,role,email_verified,google_sub_hash,google_sub) "
+                "VALUES (?,?,?,?,?,?,?,?,1,?,?)"
+            ).bind(uid, blind_index(username, enc), email_hash,
+                await encrypt_aes((claims.get("name") or username)[:160], enc),
+                await encrypt_aes(username, enc), await encrypt_aes(email, enc),
+                hash_password(_base64url_encode(os.urandom(48)), username), await encrypt_aes("member", enc),
+                sub_hash, await encrypt_aes(claims["sub"], enc)).run()
+            try:
+                await _ensure_user_profile(env, uid, enc, referred_by_user_id)
+            except Exception:
+                # Let signup retry with the referral instead of finding a partial account.
+                try:
+                    await env.DB.prepare("DELETE FROM users WHERE id=?").bind(uid).run()
+                except Exception as cleanup_exc:
+                    await capture_exception(cleanup_exc, req, env, "api_google_oauth_callback.rollback_signup")
+                raise
+            await _seed_notification_preferences(env, uid)
+            row = SimpleNamespace(id=uid, username=await encrypt_aes(username, enc),
+                                  name=await encrypt_aes((claims.get("name") or username)[:160], enc),
+                                  role=await encrypt_aes("member", enc))
+
+        auth_data = await _google_issue_platform_token(row, env)
+        if not auth_data:
+            return Response("Google sign-in failed. Please try again.", status=500,
+                            headers={"Content-Type": "text/plain", "Set-Cookie": clear_cookie, **_CORS})
+        auth_data["transaction"] = context["transaction"]
+        fragment = _base64url_encode(json.dumps(auth_data, separators=(",", ":")).encode("utf-8"))
+        return Response("", status=302, headers={"Location": "/login#google_auth=" + fragment,
+            "Set-Cookie": clear_cookie, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", **_CORS})
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_google_oauth_callback")
+        return Response("Google sign-in failed. Please try again.", status=500,
+                        headers={"Content-Type": "text/plain", "Set-Cookie": clear_cookie, **_CORS})
 
 
 async def api_verify_email(req, env):
@@ -3710,7 +4004,7 @@ async def api_delete_account(req, env):
             pass
 
         await env.DB.prepare(
-            "UPDATE users SET username_hash=?,email_hash=?,name=?,username=?,email=?,password_hash=?,role=?,email_verified=0 WHERE id=?"
+            "UPDATE users SET username_hash=?,email_hash=?,name=?,username=?,email=?,password_hash=?,role=?,email_verified=0,google_sub_hash=NULL,google_sub=NULL WHERE id=?"
         ).bind(
             blind_index(deleted_label, enc),
             blind_index(deleted_email, enc),
@@ -8941,6 +9235,11 @@ async def _dispatch(request, env):
 
     if method == "OPTIONS":
         return Response("", status=204, headers=_CORS)
+
+    if path == "/api/auth/google" and method == "GET":
+        return await api_google_oauth_start(request, env)
+    if path == "/api/auth/google/callback" and method == "GET":
+        return await api_google_oauth_callback(request, env)
 
     language_target = _language_prefixed_target(path)
     if method == "GET" and language_target is not None:
