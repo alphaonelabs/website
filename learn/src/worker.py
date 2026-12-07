@@ -1954,6 +1954,17 @@ async def api_google_oauth_start(req, env):
     config = _google_oauth_config(env)
     if not config:
         return err("Google sign-in is not configured", 503)
+    callback_url = urlparse(config[2])
+    request_url = urlparse(req.url)
+    if (request_url.scheme, request_url.netloc) != (callback_url.scheme, callback_url.netloc):
+        return err("Open the login page on the configured Google callback origin.", 400)
+    params = parse_qs(request_url.query)
+    transaction = (params.get("transaction") or [""])[0]
+    if not re.fullmatch(r"[a-f0-9]{64}", transaction):
+        return err("Start Google sign-in from the login page.", 400)
+    referral = (params.get("referral_code") or [""])[0].strip()
+    if len(referral) > 128:
+        return err("Invalid referral code", 400)
     rate_limit_resp = _check_auth_rate_limit(req, env, "google_oauth_start")
     if rate_limit_resp:
         return rate_limit_resp
@@ -1962,7 +1973,9 @@ async def api_google_oauth_start(req, env):
     verifier = _base64url_encode(os.urandom(48))
     nonce = _base64url_encode(os.urandom(32))
     challenge = _base64url_encode(hashlib.sha256(verifier.encode("ascii")).digest())
-    cookie = _google_oauth_cookie(f"{state}.{verifier}.{nonce}", 600)
+    context = await encrypt_aes(json.dumps({"transaction": transaction,
+        "referral": referral, "expires": int(time.time()) + 600}), env.ENCRYPTION_KEY)
+    cookie = _google_oauth_cookie(f"{state}.{verifier}.{nonce}.{_base64url_encode(context.encode())}", 600)
     authorization_url = "https://accounts.google.com/o/oauth2/v2/auth?" + urlencode({
         "client_id": client_id,
         "redirect_uri": redirect_uri,
@@ -2040,9 +2053,8 @@ async def _google_issue_platform_token(user_row, env):
     except (ValueError, TypeError):
         ttl_seconds = DEFAULT_JWT_TTL_SECONDS
     token = create_token(user_row.id, username, role, env.JWT_SECRET, ttl_seconds=ttl_seconds)
-    profile = await env.DB.prepare("SELECT avatar_url FROM user_profiles WHERE user_id=?").bind(user_row.id).first()
     return {"token": token, "user": {"id": user_row.id, "username": username, "name": name,
-            "role": role, "avatar_url": (getattr(profile, "avatar_url", "") or "") if profile else ""}}
+            "role": role}}
 
 
 async def api_google_oauth_callback(req, env):
@@ -2059,7 +2071,11 @@ async def api_google_oauth_callback(req, env):
     if rate_limit_resp:
         return Response("Too many Google sign-in attempts. Please wait and try again.", status=429,
                         headers={"Content-Type": "text/plain", "Set-Cookie": clear_cookie, **_CORS})
-    if (len(cookie_parts) != 3 or not state or not code
+    callback_url = urlparse(config[2])
+    request_url = urlparse(req.url)
+    if (request_url.scheme, request_url.netloc) != (callback_url.scheme, callback_url.netloc):
+        return err("Google callback origin mismatch", 400)
+    if (len(cookie_parts) != 4 or not state or not code
             or not _hmac.compare_digest(cookie_parts[0], state)):
         return Response("Invalid or expired Google sign-in request. Please try again.", status=400,
                         headers={"Content-Type": "text/plain", "Set-Cookie": clear_cookie, **_CORS})
@@ -2067,6 +2083,11 @@ async def api_google_oauth_callback(req, env):
     client_id, client_secret, redirect_uri = config
     verifier, nonce = cookie_parts[1], cookie_parts[2]
     try:
+        context = json.loads(await decrypt_aes(
+            _base64url_decode(cookie_parts[3]).decode(), env.ENCRYPTION_KEY))
+        if context["expires"] <= time.time():
+            return Response("Google sign-in expired. Please try again.", status=400,
+                            headers={"Set-Cookie": clear_cookie})
         token_options = to_js({
             "method": "POST",
             "headers": {"Content-Type": "application/x-www-form-urlencoded"},
@@ -2090,9 +2111,6 @@ async def api_google_oauth_callback(req, env):
         row = await env.DB.prepare(
             "SELECT id,username,name,email,role,email_verified,google_sub_hash,email_hash FROM users WHERE google_sub_hash=?"
         ).bind(sub_hash).first()
-        if row and not _hmac.compare_digest(row.email_hash, email_hash):
-            return Response("The Google account email no longer matches the linked account. Contact support to update it.",
-                            status=409, headers={"Content-Type": "text/plain", "Set-Cookie": clear_cookie, **_CORS})
         if not row:
             row = await env.DB.prepare(
                 "SELECT id,username,name,email,role,email_verified,google_sub_hash,email_hash FROM users WHERE email_hash=?"
@@ -2106,6 +2124,10 @@ async def api_google_oauth_callback(req, env):
                 return Response("This account is linked to a different Google account.", status=409,
                                 headers={"Content-Type": "text/plain", "Set-Cookie": clear_cookie, **_CORS})
             if not existing_sub:
+                if not (email.endswith("@gmail.com") or claims.get("hd")):
+                    return Response("Sign in with your existing password to access this account. "
+                                    "This Google email cannot be linked automatically.", status=409,
+                                    headers={"Set-Cookie": clear_cookie, "Content-Type": "text/plain"})
                 await env.DB.prepare(
                     "UPDATE users SET google_sub_hash=?,google_sub=? WHERE id=? AND google_sub_hash IS NULL"
                 )\
@@ -2118,6 +2140,12 @@ async def api_google_oauth_callback(req, env):
                     return Response("This account was linked to another Google account. Please sign in again.", status=409,
                                     headers={"Content-Type": "text/plain", "Set-Cookie": clear_cookie, **_CORS})
         else:
+            referred_by_user_id = ""
+            if context["referral"]:
+                referred_by_user_id = await _referrer_user_id_for_code(env, enc, context["referral"])
+                if not referred_by_user_id:
+                    return Response("Invalid referral code. Please check and try again.", status=400,
+                                    headers={"Set-Cookie": clear_cookie})
             username_base = re.sub(r"[^a-z0-9_]", "", email.split("@", 1)[0].lower())[:24] or "learner"
             username = f"{username_base}_{_base64url_encode(os.urandom(6)).lower()}"
             uid = new_id()
@@ -2130,7 +2158,7 @@ async def api_google_oauth_callback(req, env):
                 hash_password(_base64url_encode(os.urandom(48)), username), await encrypt_aes("member", enc),
                 sub_hash, await encrypt_aes(claims["sub"], enc)).run()
             await _seed_notification_preferences(env, uid)
-            await _ensure_user_profile(env, uid, enc)
+            await _ensure_user_profile(env, uid, enc, referred_by_user_id)
             row = SimpleNamespace(id=uid, username=await encrypt_aes(username, enc),
                                   name=await encrypt_aes((claims.get("name") or username)[:160], enc),
                                   role=await encrypt_aes("member", enc))
@@ -2139,6 +2167,7 @@ async def api_google_oauth_callback(req, env):
         if not auth_data:
             return Response("Google sign-in failed. Please try again.", status=500,
                             headers={"Content-Type": "text/plain", "Set-Cookie": clear_cookie, **_CORS})
+        auth_data["transaction"] = context["transaction"]
         fragment = _base64url_encode(json.dumps(auth_data, separators=(",", ":")).encode("utf-8"))
         return Response("", status=302, headers={"Location": "/login#google_auth=" + fragment,
             "Set-Cookie": clear_cookie, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", **_CORS})
@@ -3957,7 +3986,7 @@ async def api_delete_account(req, env):
             pass
 
         await env.DB.prepare(
-            "UPDATE users SET username_hash=?,email_hash=?,name=?,username=?,email=?,password_hash=?,role=?,email_verified=0 WHERE id=?"
+            "UPDATE users SET username_hash=?,email_hash=?,name=?,username=?,email=?,password_hash=?,role=?,email_verified=0,google_sub_hash=NULL,google_sub=NULL WHERE id=?"
         ).bind(
             blind_index(deleted_label, enc),
             blind_index(deleted_email, enc),

@@ -147,7 +147,7 @@ wrangler dev
 Backend server starts at:
 
 ```bash
-http://127.0.0.1:8787
+http://localhost:8787
 ```
 
 ### Run Frontend
@@ -190,3 +190,9 @@ http://localhost:8787
 | Method | Endpoint | Description |
 |----------|----------|-------------|
 | GET | /api/dashboard | User dashboard |
+
+Google sign-in must start on the configured callback origin. Existing sessions are
+kept; returned sign-ins require a browser transaction that expires after 10 minutes.
+Third-party Google emails without a Workspace `hd` claim cannot automatically
+link an existing account; use the existing password login instead. Previously
+linked accounts continue to sign in by Google subject.

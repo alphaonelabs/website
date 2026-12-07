@@ -256,7 +256,7 @@
 );
 
 // Check if already logged in
-if (localStorage.getItem('edu_token') && !window.location.hash.includes('google_auth=')) {
+if (localStorage.getItem('edu_token')) {
     window.location.href = '/dashboard';
 }
 
@@ -294,6 +294,20 @@ function storeAuth(data) {
     }, 500);
 }
 
+document.querySelectorAll('a[href="/api/auth/google"]').forEach(link => {
+    link.addEventListener('click', event => {
+        event.preventDefault();
+        if (localStorage.getItem('edu_token')) return;
+        const transaction = Array.from(crypto.getRandomValues(new Uint8Array(32)),
+            byte => byte.toString(16).padStart(2, '0')).join('');
+        sessionStorage.setItem('google_transaction', JSON.stringify({transaction, expires: Date.now() + 600000}));
+        const query = new URLSearchParams({transaction});
+        const referral = document.getElementById('r-referral-code').value.trim();
+        if (referral) query.set('referral_code', referral);
+        window.location.assign('/api/auth/google?' + query);
+    });
+});
+
 // OAuth returns the short-lived platform token in the URL fragment so it is
 // never sent to the server in a request or referrer header.
 const googleAuthFragment = new URLSearchParams(window.location.hash.slice(1));
@@ -303,7 +317,10 @@ if (googleAuthPayload) {
     try {
         const base64 = googleAuthPayload.replace(/-/g, '+').replace(/_/g, '/');
         const authData = JSON.parse(decodeURIComponent(Array.from(atob(base64), c => '%' + c.charCodeAt(0).toString(16).padStart(2, '0')).join('')));
-        if (authData.token && authData.user) storeAuth(authData);
+        const pending = JSON.parse(sessionStorage.getItem('google_transaction') || 'null');
+        sessionStorage.removeItem('google_transaction');
+        if (!localStorage.getItem('edu_token') && pending && pending.expires > Date.now()
+                && pending.transaction === authData.transaction && authData.token && authData.user) storeAuth(authData);
         else throw new Error('Google sign-in response was incomplete.');
     } catch (_err) {
         showErr('login-err', 'Google sign-in could not be completed. Please try again.');
