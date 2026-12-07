@@ -89,6 +89,8 @@ class TestSubmitGradeLink:
             "ftp://example.com/file",
             "not-a-url",
             "https://example.com/has space",
+            "https://@",
+            "https://:443/path",
         ):
             req = json_request(
                 "/api/activities/act-1/grade-links",
@@ -362,6 +364,38 @@ class TestGradeLinkReview:
         r2 = await worker.api_grade_link(req_bad_status, make_env(db=MockDB([make_stmt(first=link_row)])), "gl-1")
         assert r2.status == 400
 
+    async def test_grade_returns_404_and_skips_notification_when_zero_rows_updated(self):
+        tok = _token(uid="host-1", role="host")
+        link_row = MockRow(
+            id="gl-1",
+            activity_id="act-1",
+            user_id="student-1",
+            title="HW 1",
+            submission_url="https://github.com/alice/hw1",
+            grade=None,
+            feedback_encrypted="",
+            status="submitted",
+            created_at="2026-12-07 10:00:00",
+            activity_title="CS101",
+            host_id="host-1",
+        )
+        stmt_update = make_stmt()
+        stmt_update.bind.return_value.run = AsyncMock(
+            return_value=MockRow(meta={"changes": 0})
+        )
+        stmt_notif = make_stmt()
+        env = make_env(db=MockDB([make_stmt(first=link_row), stmt_update, stmt_notif]))
+
+        req = json_request(
+            "/api/grade-links/gl-1/grade",
+            {"grade": "95", "feedback": "Well done"},
+            headers=_auth(tok),
+            method="PATCH",
+        )
+        r = await worker.api_grade_link(req, env, "gl-1")
+        assert r.status == 404
+        assert not stmt_notif.bind.return_value.run.called
+
 
 # ---------------------------------------------------------------------------
 # Listing, Detail, Deletion & Dispatcher Routing
@@ -453,6 +487,101 @@ class TestGradeLinksListingAndRouting:
         r2 = await worker.api_delete_grade_link(req2, env2, "gl-2")
         assert r2.status == 200
         assert stmt_del.bind.return_value.run.called
+
+    async def test_delete_grade_link_concurrent_grade_race_returns_403(self):
+        tok = _token(uid="student-1", role="member")
+        submitted_row = MockRow(
+            id="gl-2",
+            activity_id="act-1",
+            user_id="student-1",
+            status="submitted",
+            host_id="host-1",
+        )
+        stmt_del = make_stmt()
+        stmt_del.bind.return_value.run = AsyncMock(
+            return_value=MockRow(meta={"changes": 0})
+        )
+        env = make_env(db=MockDB([make_stmt(first=submitted_row), make_stmt(first=None), stmt_del]))
+        req = MockRequest(method="DELETE", url="http://localhost/api/grade-links/gl-2", headers=_auth(tok))
+        r = await worker.api_delete_grade_link(req, env, "gl-2")
+        assert r.status == 403
+        assert "graded" in _parse(r)["error"].lower()
+
+    async def test_list_grade_links_pagination_metadata(self):
+        tok = _token(uid="host-1", role="host")
+        rows = [
+            MockRow(
+                id=f"gl-{i}",
+                activity_id="act-1",
+                activity_title="Web Dev",
+                host_id="host-1",
+                user_id="student-1",
+                student_name_enc="",
+                student_username_enc="",
+                title=f"Project {i}",
+                submission_url=f"https://github.com/alice/p{i}",
+                grade=None,
+                feedback_encrypted="",
+                status="submitted",
+                graded_by=None,
+                graded_at=None,
+                created_at="2026-12-07 10:00:00",
+                updated_at=None,
+                is_instructor_flag=1,
+            )
+            for i in range(3)
+        ]
+        env = make_env(db=MockDB([make_stmt(all_results=rows)]))
+        req = MockRequest(
+            method="GET",
+            url="http://localhost/api/grade-links?limit=2&offset=4",
+            headers=_auth(tok),
+        )
+        r = await worker.api_list_grade_links(req, env)
+        assert r.status == 200
+        body = _parse(r)
+        assert len(body["grade_links"]) == 2
+        assert body["limit"] == 2
+        assert body["offset"] == 4
+        assert body["has_more"] is True
+        assert body["next_offset"] == 6
+
+    async def test_list_activity_grade_links_pagination_metadata(self):
+        tok = _token(uid="host-1", role="host")
+        act = MockRow(id="act-1", title="Web Dev", host_id="host-1")
+        rows = [
+            MockRow(
+                id=f"gl-{i}",
+                activity_id="act-1",
+                activity_title="Web Dev",
+                host_id="host-1",
+                user_id="student-1",
+                student_name_enc="",
+                student_username_enc="",
+                title=f"Project {i}",
+                submission_url=f"https://github.com/alice/p{i}",
+                grade=None,
+                feedback_encrypted="",
+                status="submitted",
+                graded_by=None,
+                graded_at=None,
+                created_at="2026-12-07 10:00:00",
+                updated_at=None,
+            )
+            for i in range(3)
+        ]
+        env = make_env(db=MockDB([make_stmt(first=act), make_stmt(all_results=rows)]))
+        req = MockRequest(
+            method="GET",
+            url="http://localhost/api/activities/act-1/grade-links?limit=2&offset=0",
+            headers=_auth(tok),
+        )
+        r = await worker.api_list_activity_grade_links(req, env, "act-1")
+        assert r.status == 200
+        body = _parse(r)
+        assert len(body["grade_links"]) == 2
+        assert body["has_more"] is True
+        assert body["next_offset"] == 2
 
     async def test_dispatcher_routes_grade_links_endpoints_and_page(self):
         tok_student = _token(uid="student-1", role="member")

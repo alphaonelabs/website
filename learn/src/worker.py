@@ -4873,7 +4873,7 @@ async def _grade_links_db(env, fn):
 
 
 def _validate_submission_url(raw_url: str) -> Optional[str]:
-    """Validate an assignment submission URL (http/https with host, no spaces)."""
+    """Validate an assignment submission URL (http/https with hostname, no spaces)."""
     url = str(raw_url or "").strip()
     if not url or len(url) > 2048:
         return None
@@ -4881,11 +4881,25 @@ def _validate_submission_url(raw_url: str) -> Optional[str]:
         return None
     try:
         parsed = urlparse(url)
+        hostname = parsed.hostname
     except Exception:
         return None
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+    if parsed.scheme.lower() not in ("http", "https") or not hostname:
         return None
     return url
+
+
+def _affected_rows(res) -> Optional[int]:
+    """Extract D1 meta.changes count when available."""
+    try:
+        meta = getattr(res, "meta", None)
+        if isinstance(meta, dict):
+            return meta.get("changes")
+        if meta is not None:
+            return getattr(meta, "changes", None)
+    except Exception:
+        pass
+    return None
 
 
 async def _decrypt_optional_text(ciphertext: Optional[str], enc_key: str, fallback: str = "") -> str:
@@ -5001,7 +5015,7 @@ async def api_submit_grade_link(req, env, activity_id: str):
 
 
 async def api_list_activity_grade_links(req, env, activity_id: str):
-    """GET /api/activities/:id/grade-links — List grade link submissions for an activity."""
+    """GET /api/activities/:id/grade-links — List paginated grade link submissions for an activity."""
     user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
     if not user:
         return err("Authentication required", 401)
@@ -5011,6 +5025,12 @@ async def api_list_activity_grade_links(req, env, activity_id: str):
     ).bind(activity_id, activity_id).first()
     if not act:
         return err("Activity not found", 404)
+
+    parsed = urlparse(req.url)
+    qs = parse_qs(parsed.query)
+    status_filter = (qs.get("status") or [None])[0]
+    limit = _query_int(qs, "limit", 50, 1, 250)
+    offset = _query_int(qs, "offset", 0, 0, 1000000)
 
     is_instructor = await _is_activity_instructor(env, user, act.id, getattr(act, "host_id", None))
     enc = env.ENCRYPTION_KEY
@@ -5025,26 +5045,41 @@ async def api_list_activity_grade_links(req, env, activity_id: str):
             "JOIN activities a ON a.id = gl.activity_id "
             "LEFT JOIN users u ON u.id = gl.user_id "
         )
-        if is_instructor:
-            res = await env.DB.prepare(
-                base_select + "WHERE gl.activity_id = ? ORDER BY gl.created_at DESC LIMIT 250"
-            ).bind(act.id).all()
-        else:
-            res = await env.DB.prepare(
-                base_select + "WHERE gl.activity_id = ? AND gl.user_id = ? ORDER BY gl.created_at DESC LIMIT 250"
-            ).bind(act.id, user["id"]).all()
+        where_clauses = ["gl.activity_id = ?"]
+        binds = [act.id]
+        if not is_instructor:
+            where_clauses.append("gl.user_id = ?")
+            binds.append(user["id"])
+        if status_filter:
+            where_clauses.append("gl.status = ?")
+            binds.append(status_filter)
 
+        res = await env.DB.prepare(
+            base_select + "WHERE " + " AND ".join(where_clauses)
+            + " ORDER BY gl.created_at DESC LIMIT ? OFFSET ?"
+        ).bind(*binds, limit + 1, offset).all()
+
+        raw_rows = list(res.results or [])
+        has_more = len(raw_rows) > limit
         items = []
-        for r in (res.results or []):
+        for r in raw_rows[:limit]:
             items.append(await _serialize_grade_link(r, enc, is_instructor))
-        return items
+        return items, has_more
 
-    grade_links = await _grade_links_db(env, run)
-    return json_resp({"activity_id": act.id, "is_instructor": is_instructor, "grade_links": grade_links})
+    grade_links, has_more = await _grade_links_db(env, run)
+    return json_resp({
+        "activity_id": act.id,
+        "is_instructor": is_instructor,
+        "grade_links": grade_links,
+        "limit": limit,
+        "offset": offset,
+        "has_more": has_more,
+        "next_offset": (offset + limit) if has_more else None,
+    })
 
 
 async def api_list_grade_links(req, env):
-    """GET /api/grade-links — List grade link submissions visible to the caller."""
+    """GET /api/grade-links — List paginated grade link submissions visible to the caller."""
     user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
     if not user:
         return err("Authentication required", 401)
@@ -5053,6 +5088,8 @@ async def api_list_grade_links(req, env):
     qs = parse_qs(parsed.query)
     activity_filter = (qs.get("activity_id") or [None])[0]
     status_filter = (qs.get("status") or [None])[0]
+    limit = _query_int(qs, "limit", 50, 1, 250)
+    offset = _query_int(qs, "offset", 0, 0, 1000000)
 
     user_id = user["id"]
     user_role = user.get("role", "")
@@ -5092,21 +5129,29 @@ async def api_list_grade_links(req, env):
             "JOIN activities a ON a.id = gl.activity_id "
             "LEFT JOIN users u ON u.id = gl.user_id "
             + where_sql +
-            "ORDER BY gl.created_at DESC LIMIT 250"
+            "ORDER BY gl.created_at DESC LIMIT ? OFFSET ?"
         )
-        res = await env.DB.prepare(sql).bind(user_id, user_id, *binds).all()
+        res = await env.DB.prepare(sql).bind(user_id, user_id, *binds, limit + 1, offset).all()
+        raw_rows = list(res.results or [])
+        has_more = len(raw_rows) > limit
         items = []
-        for r in (res.results or []):
+        for r in raw_rows[:limit]:
             is_inst = bool(
                 user_role == "admin"
                 or getattr(r, "host_id", None) == user_id
                 or getattr(r, "is_instructor_flag", 0)
             )
             items.append(await _serialize_grade_link(r, enc, is_inst))
-        return items
+        return items, has_more
 
-    grade_links = await _grade_links_db(env, run)
-    return json_resp({"grade_links": grade_links})
+    grade_links, has_more = await _grade_links_db(env, run)
+    return json_resp({
+        "grade_links": grade_links,
+        "limit": limit,
+        "offset": offset,
+        "has_more": has_more,
+        "next_offset": (offset + limit) if has_more else None,
+    })
 
 
 async def api_get_grade_link(req, env, link_id: str):
@@ -5182,12 +5227,14 @@ async def api_grade_link(req, env, link_id: str):
     feedback_encrypted = await encrypt_aes(feedback, enc) if feedback else ""
 
     async def save():
-        await env.DB.prepare(
+        update_res = await env.DB.prepare(
             "UPDATE grade_links "
             "SET grade = ?, feedback_encrypted = ?, status = ?, graded_by = ?, "
             "graded_at = datetime('now'), updated_at = datetime('now') "
             "WHERE id = ?"
         ).bind(grade_val, feedback_encrypted, status_val, user["id"], row.id).run()
+        if _affected_rows(update_res) == 0:
+            return None
         return {
             "id": row.id,
             "activity_id": row.activity_id,
@@ -5203,6 +5250,8 @@ async def api_grade_link(req, env, link_id: str):
         }
 
     updated = await _grade_links_db(env, save)
+    if updated is None:
+        return err("Grade link not found", 404)
 
     await emit_event(env, "GRADE_LINK_GRADED", {
         "user_id": row.user_id,
@@ -5244,10 +5293,23 @@ async def api_delete_grade_link(req, env, link_id: str):
         return err("Cannot delete a submission after it has been graded", 403)
 
     async def remove():
-        await env.DB.prepare("DELETE FROM grade_links WHERE id = ?").bind(row.id).run()
-        return True
+        if is_instructor:
+            del_res = await env.DB.prepare("DELETE FROM grade_links WHERE id = ?").bind(row.id).run()
+            if _affected_rows(del_res) == 0:
+                return "not_found"
+            return "deleted"
+        del_res = await env.DB.prepare(
+            "DELETE FROM grade_links WHERE id = ? AND status = 'submitted'"
+        ).bind(row.id).run()
+        if _affected_rows(del_res) == 0:
+            return "graded"
+        return "deleted"
 
-    await _grade_links_db(env, remove)
+    outcome = await _grade_links_db(env, remove)
+    if outcome == "not_found":
+        return err("Grade link not found", 404)
+    if outcome == "graded":
+        return err("Cannot delete a submission after it has been graded", 403)
     return ok(None, "Submission deleted")
 
 

@@ -140,10 +140,19 @@
   const token = localStorage.getItem('edu_token');
   const authHeaders = token ? { Authorization: 'Bearer ' + token } : {};
 
+  const PAGE_SIZE = 25;
   let cachedActivities = [];
+  let filterActivities = [];
   let cachedSubmissions = [];
   let selectedActivityFilter = params.get('activity_id') || '';
   let selectedStatusFilter = '';
+  let currentOffset = 0;
+  let hasMorePages = false;
+  const draftSubmission = {
+    activity_id: params.get('activity_id') || '',
+    title: '',
+    submission_url: ''
+  };
 
   function esc(value) {
     return String(value === undefined || value === null ? '' : value)
@@ -165,11 +174,19 @@
     return '';
   }
 
+  function hostMatches(hostname, domain) {
+    return hostname === domain || hostname.endsWith('.' + domain);
+  }
+
   function linkKindMeta(url) {
-    const lower = String(url || '').toLowerCase();
-    if (lower.includes('github.com')) return { icon: 'fa-brands fa-github', label: 'GitHub Repository' };
-    if (lower.includes('figma.com')) return { icon: 'fa-brands fa-figma', label: 'Figma Mockup' };
-    if (lower.includes('gitlab.com')) return { icon: 'fa-brands fa-gitlab', label: 'GitLab Repository' };
+    try {
+      const host = new URL(String(url || '')).hostname.toLowerCase();
+      if (hostMatches(host, 'github.com')) return { icon: 'fa-brands fa-github', label: 'GitHub Repository' };
+      if (hostMatches(host, 'figma.com')) return { icon: 'fa-brands fa-figma', label: 'Figma Mockup' };
+      if (hostMatches(host, 'gitlab.com')) return { icon: 'fa-brands fa-gitlab', label: 'GitLab Repository' };
+    } catch (_) {
+      /* ignore invalid URL */
+    }
     return { icon: 'fa-solid fa-arrow-up-right-from-square', label: 'Project Link' };
   }
 
@@ -299,7 +316,7 @@
           })
         });
         dialog.close('saved');
-        await loadAndRender('Grade and feedback published. Student notified.');
+        await refreshSubmissions('Grade and feedback published. Student notified.');
       } catch (err) {
         gradeErrorBox.textContent = err.message;
         gradeErrorBox.classList.remove('hidden');
@@ -324,38 +341,72 @@
           '<i class="fa-solid fa-link text-teal-500 text-4xl" aria-hidden="true"></i>' +
           '<h3 class="text-xl font-bold text-gray-900 dark:text-gray-100">Sign in to submit or grade assignments</h3>' +
           '<p class="text-sm text-gray-600 dark:text-gray-400 max-w-md mx-auto">Students can submit project URLs and track grades; instructors can review links and publish encrypted feedback.</p>' +
-          '<a href="/login?redirect=' + encodeURIComponent('/grade-links' + location.search) + '" class="bg-teal-600 hover:bg-teal-700 text-white font-semibold px-5 py-2.5 rounded-lg inline-flex items-center text-sm">' +
+          '<a href="/login?next=' + encodeURIComponent('/grade-links' + location.search) + '" class="bg-teal-600 hover:bg-teal-700 text-white font-semibold px-5 py-2.5 rounded-lg inline-flex items-center text-sm">' +
             '<i class="fa-solid fa-right-to-bracket mr-2" aria-hidden="true"></i>Sign in' +
           '</a>' +
         '</div>' +
       '</div>';
   }
 
-  function renderApp(bannerMsg) {
-    const totalCount = cachedSubmissions.length;
+  function mergeFilterActivities(activitiesList, dashboardRes, submissionsList) {
+    const map = new Map();
+    const add = function (id, title) {
+      if (!id) return;
+      if (!map.has(id)) map.set(id, { id: id, title: title || id });
+    };
+    (activitiesList || []).forEach(function (a) { add(a.id, a.title); });
+    if (dashboardRes) {
+      (dashboardRes.hosted || []).forEach(function (a) { add(a.id, a.title); });
+      (dashboardRes.joined || []).forEach(function (a) { add(a.id, a.title); });
+    }
+    (filterActivities || []).forEach(function (a) { add(a.id, a.title); });
+    (submissionsList || []).forEach(function (s) { add(s.activity_id, s.activity_title || s.activity_id); });
+    filterActivities = Array.from(map.values());
+  }
+
+  function buildGradeLinksPath() {
+    const q = new URLSearchParams();
+    q.set('limit', String(PAGE_SIZE));
+    q.set('offset', String(currentOffset));
+    if (selectedActivityFilter) q.set('activity_id', selectedActivityFilter);
+    if (selectedStatusFilter) q.set('status', selectedStatusFilter);
+    return '/api/grade-links?' + q.toString();
+  }
+
+  function captureDraftFromDom() {
+    const actEl = document.getElementById('gl-activity');
+    const titleEl = document.getElementById('gl-title');
+    const urlEl = document.getElementById('gl-url');
+    if (actEl) draftSubmission.activity_id = actEl.value;
+    if (titleEl) draftSubmission.title = titleEl.value;
+    if (urlEl) draftSubmission.submission_url = urlEl.value;
+  }
+
+  function renderSubmissionsSection() {
+    const totalShown = cachedSubmissions.length;
     const pendingCount = cachedSubmissions.filter(function (s) { return s.status === 'submitted'; }).length;
     const gradedCount = cachedSubmissions.filter(function (s) { return s.status === 'graded' || s.status === 'returned'; }).length;
 
-    const activityOptions = cachedActivities.map(function (a) {
-      const sel = selectedActivityFilter === a.id ? ' selected' : '';
-      return '<option value="' + esc(a.id) + '"' + sel + '>' + esc(a.title) + '</option>';
-    }).join('');
+    const totalEl = document.getElementById('gl-stat-total');
+    const pendingEl = document.getElementById('gl-stat-pending');
+    const gradedEl = document.getElementById('gl-stat-graded');
+    if (totalEl) totalEl.textContent = String(totalShown);
+    if (pendingEl) pendingEl.textContent = String(pendingCount);
+    if (gradedEl) gradedEl.textContent = String(gradedCount);
 
-    const submitActivityOptions = cachedActivities.length
-      ? cachedActivities.map(function (a) {
-          const sel = selectedActivityFilter === a.id ? ' selected' : '';
-          return '<option value="' + esc(a.id) + '"' + sel + '>' + esc(a.title) + '</option>';
-        }).join('')
-      : '<option value="">No activities available</option>';
+    const filterSelect = document.getElementById('gl-filter-activity');
+    if (filterSelect) {
+      filterSelect.innerHTML = '<option value="">All activities</option>' + filterActivities.map(function (a) {
+        const sel = selectedActivityFilter === a.id ? ' selected' : '';
+        return '<option value="' + esc(a.id) + '"' + sel + '>' + esc(a.title) + '</option>';
+      }).join('');
+    }
 
-    const filtered = cachedSubmissions.filter(function (s) {
-      if (selectedActivityFilter && s.activity_id !== selectedActivityFilter) return false;
-      if (selectedStatusFilter && s.status !== selectedStatusFilter) return false;
-      return true;
-    });
+    const container = document.getElementById('gl-submissions-container');
+    if (!container) return;
 
-    const listHtml = filtered.length
-      ? '<div class="space-y-4">' + filtered.map(function (item) {
+    const listHtml = cachedSubmissions.length
+      ? '<div class="space-y-4">' + cachedSubmissions.map(function (item) {
           const href = safeHref(item.submission_url);
           const meta = linkKindMeta(item.submission_url);
           const linkEl = href
@@ -423,6 +474,95 @@
           '<p class="text-sm">Submit a project or homework URL above to get instructor feedback.</p>' +
         '</div>';
 
+    const pageNum = Math.floor(currentOffset / PAGE_SIZE) + 1;
+    const paginationHtml = (currentOffset > 0 || hasMorePages)
+      ? '<nav aria-label="Submissions pagination" class="flex items-center justify-between pt-4 border-t border-gray-200 dark:border-gray-700">' +
+          '<button type="button" id="gl-prev-page" ' + (currentOffset <= 0 ? 'disabled ' : '') + 'class="px-4 py-2 rounded-lg border border-gray-300 dark:border-gray-600 text-sm font-medium text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 disabled:opacity-40 disabled:cursor-not-allowed">' +
+            '<i class="fa-solid fa-arrow-left mr-1.5" aria-hidden="true"></i>Previous' +
+          '</button>' +
+          '<span class="text-xs text-gray-600 dark:text-gray-400">Page ' + pageNum + '</span>' +
+          '<button type="button" id="gl-next-page" ' + (!hasMorePages ? 'disabled ' : '') + 'class="px-4 py-2 rounded-lg border border-gray-300 dark:border-gray-600 text-sm font-medium text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 disabled:opacity-40 disabled:cursor-not-allowed">' +
+            'Next<i class="fa-solid fa-arrow-right ml-1.5" aria-hidden="true"></i>' +
+          '</button>' +
+        '</nav>'
+      : '';
+
+    container.innerHTML =
+      '<h3 class="text-lg font-bold text-gray-900 dark:text-gray-100">Submissions (' + cachedSubmissions.length + (hasMorePages ? '+' : '') + ')</h3>' +
+      listHtml +
+      paginationHtml;
+
+    container.querySelectorAll('[data-grade-id]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        const id = btn.getAttribute('data-grade-id');
+        const found = cachedSubmissions.find(function (s) { return s.id === id; });
+        if (found) openGradeDialog(found);
+      });
+    });
+
+    container.querySelectorAll('[data-delete-id]').forEach(function (btn) {
+      btn.addEventListener('click', async function () {
+        const id = btn.getAttribute('data-delete-id');
+        if (!confirm('Delete this submission link?')) return;
+        btn.disabled = true;
+        try {
+          await api('/api/grade-links/' + encodeURIComponent(id), { method: 'DELETE' });
+          await refreshSubmissions('Submission deleted.');
+        } catch (err) {
+          showBanner(err.message, true);
+          btn.disabled = false;
+        }
+      });
+    });
+
+    const prevBtn = document.getElementById('gl-prev-page');
+    const nextBtn = document.getElementById('gl-next-page');
+    if (prevBtn) {
+      prevBtn.addEventListener('click', function () {
+        if (currentOffset > 0) {
+          currentOffset = Math.max(0, currentOffset - PAGE_SIZE);
+          refreshSubmissions();
+        }
+      });
+    }
+    if (nextBtn) {
+      nextBtn.addEventListener('click', function () {
+        if (hasMorePages) {
+          currentOffset += PAGE_SIZE;
+          refreshSubmissions();
+        }
+      });
+    }
+  }
+
+  async function refreshSubmissions(bannerMsg) {
+    try {
+      const res = await api(buildGradeLinksPath());
+      cachedSubmissions = res.grade_links || [];
+      hasMorePages = Boolean(res.has_more);
+      mergeFilterActivities(cachedActivities, null, cachedSubmissions);
+      renderSubmissionsSection();
+      if (bannerMsg) showBanner(bannerMsg, false);
+    } catch (err) {
+      showBanner(err.message, true);
+    }
+  }
+
+  function renderApp(bannerMsg) {
+    captureDraftFromDom();
+
+    const activityOptions = filterActivities.map(function (a) {
+      const sel = selectedActivityFilter === a.id ? ' selected' : '';
+      return '<option value="' + esc(a.id) + '"' + sel + '>' + esc(a.title) + '</option>';
+    }).join('');
+
+    const submitActivityOptions = cachedActivities.length
+      ? cachedActivities.map(function (a) {
+          const sel = draftSubmission.activity_id === a.id ? ' selected' : '';
+          return '<option value="' + esc(a.id) + '"' + sel + '>' + esc(a.title) + '</option>';
+        }).join('')
+      : '<option value="">No activities available</option>';
+
     app.innerHTML =
       '<div class="space-y-6">' +
         '<div class="flex flex-wrap justify-between items-start gap-4 pb-4 border-b border-gray-200 dark:border-gray-700">' +
@@ -433,16 +573,16 @@
           '</div>' +
           '<div class="grid grid-cols-3 gap-3 text-center">' +
             '<div class="rounded-lg bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 px-3 py-2">' +
-              '<span class="block text-xs text-gray-500 dark:text-gray-400">Total</span>' +
-              '<span class="text-xl font-black text-gray-900 dark:text-gray-100">' + totalCount + '</span>' +
+              '<span class="block text-xs text-gray-500 dark:text-gray-400">Shown</span>' +
+              '<span id="gl-stat-total" class="text-xl font-black text-gray-900 dark:text-gray-100">0</span>' +
             '</div>' +
             '<div class="rounded-lg bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 px-3 py-2">' +
               '<span class="block text-xs text-gray-500 dark:text-gray-400">Pending</span>' +
-              '<span class="text-xl font-black text-amber-600 dark:text-amber-400">' + pendingCount + '</span>' +
+              '<span id="gl-stat-pending" class="text-xl font-black text-amber-600 dark:text-amber-400">0</span>' +
             '</div>' +
             '<div class="rounded-lg bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 px-3 py-2">' +
               '<span class="block text-xs text-gray-500 dark:text-gray-400">Graded</span>' +
-              '<span class="text-xl font-black text-emerald-600 dark:text-emerald-400">' + gradedCount + '</span>' +
+              '<span id="gl-stat-graded" class="text-xl font-black text-emerald-600 dark:text-emerald-400">0</span>' +
             '</div>' +
           '</div>' +
         '</div>' +
@@ -465,14 +605,14 @@
               '</div>' +
               '<div>' +
                 '<label for="gl-title" class="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-1">Assignment Title <span aria-hidden="true">*</span></label>' +
-                '<input type="text" id="gl-title" name="title" required maxlength="200" enterkeyhint="next" aria-invalid="false" data-error="gl-title-error" placeholder="e.g. Week 3 REST API Project" class="gl-input w-full rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 px-3 py-2 text-base text-gray-900 dark:text-gray-100">' +
+                '<input type="text" id="gl-title" name="title" required maxlength="200" enterkeyhint="next" aria-invalid="false" data-error="gl-title-error" value="' + esc(draftSubmission.title) + '" placeholder="e.g. Week 3 REST API Project" class="gl-input w-full rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 px-3 py-2 text-base text-gray-900 dark:text-gray-100">' +
                 '<div id="gl-title-error" class="gl-error text-xs text-red-600 dark:text-red-400 mt-1">Please enter an assignment title.</div>' +
               '</div>' +
             '</div>' +
             '<div>' +
               '<label for="gl-url" class="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-1">Submission URL <span aria-hidden="true">*</span></label>' +
               '<p id="gl-url-hint" class="text-xs text-gray-500 dark:text-gray-400 mb-1">Must begin with https:// or http:// (e.g. https://github.com/username/repo or https://www.figma.com/file/...).</p>' +
-              '<input type="url" id="gl-url" name="submission_url" required maxlength="2048" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="done" aria-describedby="gl-url-hint" aria-invalid="false" data-error="gl-url-error" placeholder="https://github.com/your-handle/project-repo" class="gl-input w-full rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 px-3 py-2 text-base text-gray-900 dark:text-gray-100">' +
+              '<input type="url" id="gl-url" name="submission_url" required maxlength="2048" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="done" aria-describedby="gl-url-hint" aria-invalid="false" data-error="gl-url-error" value="' + esc(draftSubmission.submission_url) + '" placeholder="https://github.com/your-handle/project-repo" class="gl-input w-full rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 px-3 py-2 text-base text-gray-900 dark:text-gray-100">' +
               '<div id="gl-url-error" class="gl-error text-xs text-red-600 dark:text-red-400 mt-1">Please enter a valid http:// or https:// URL.</div>' +
             '</div>' +
             '<div class="flex justify-end">' +
@@ -507,23 +647,26 @@
         '</search>' +
 
         '<!-- Submissions List -->' +
-        '<div class="space-y-3">' +
-          '<h3 class="text-lg font-bold text-gray-900 dark:text-gray-100">Submissions (' + filtered.length + ')</h3>' +
-          listHtml +
-        '</div>' +
+        '<div id="gl-submissions-container" class="space-y-3"></div>' +
       '</div>';
 
+    renderSubmissionsSection();
     if (bannerMsg) {
       showBanner(bannerMsg, false);
     }
 
     const submitForm = document.getElementById('submit-grade-link-form');
     wireValidation(submitForm);
+    document.getElementById('gl-activity').addEventListener('change', captureDraftFromDom);
+    document.getElementById('gl-title').addEventListener('input', captureDraftFromDom);
+    document.getElementById('gl-url').addEventListener('input', captureDraftFromDom);
+
     submitForm.addEventListener('submit', async function (e) {
       e.preventDefault();
-      const actId = document.getElementById('gl-activity').value.trim();
-      const title = document.getElementById('gl-title').value.trim();
-      const url = document.getElementById('gl-url').value.trim();
+      captureDraftFromDom();
+      const actId = draftSubmission.activity_id.trim();
+      const title = draftSubmission.title.trim();
+      const url = draftSubmission.submission_url.trim();
       const btn = document.getElementById('gl-submit-btn');
 
       if (!actId) {
@@ -544,9 +687,15 @@
           method: 'POST',
           body: JSON.stringify({ title: title, submission_url: url })
         });
-        await loadAndRender('Submission link saved for instructor review.');
+        draftSubmission.title = '';
+        draftSubmission.submission_url = '';
+        document.getElementById('gl-title').value = '';
+        document.getElementById('gl-url').value = '';
+        currentOffset = 0;
+        await refreshSubmissions('Submission link saved for instructor review.');
       } catch (err) {
         showBanner(err.message, true);
+      } finally {
         btn.disabled = false;
         btn.innerHTML = '<i class="fa-solid fa-upload mr-2" aria-hidden="true"></i>Submit Link for Grading';
       }
@@ -556,30 +705,8 @@
       e.preventDefault();
       selectedActivityFilter = document.getElementById('gl-filter-activity').value;
       selectedStatusFilter = document.getElementById('gl-filter-status').value;
-      renderApp();
-    });
-
-    app.querySelectorAll('[data-grade-id]').forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        const id = btn.getAttribute('data-grade-id');
-        const found = cachedSubmissions.find(function (s) { return s.id === id; });
-        if (found) openGradeDialog(found);
-      });
-    });
-
-    app.querySelectorAll('[data-delete-id]').forEach(function (btn) {
-      btn.addEventListener('click', async function () {
-        const id = btn.getAttribute('data-delete-id');
-        if (!confirm('Delete this submission link?')) return;
-        btn.disabled = true;
-        try {
-          await api('/api/grade-links/' + encodeURIComponent(id), { method: 'DELETE' });
-          await loadAndRender('Submission deleted.');
-        } catch (err) {
-          showBanner(err.message, true);
-          btn.disabled = false;
-        }
-      });
+      currentOffset = 0;
+      refreshSubmissions();
     });
   }
 
@@ -591,10 +718,13 @@
     try {
       const results = await Promise.all([
         api('/api/activities'),
-        api('/api/grade-links')
+        api(buildGradeLinksPath()),
+        api('/api/dashboard').catch(function () { return null; })
       ]);
       cachedActivities = results[0].activities || [];
       cachedSubmissions = results[1].grade_links || [];
+      hasMorePages = Boolean(results[1].has_more);
+      mergeFilterActivities(cachedActivities, results[2], cachedSubmissions);
       renderApp(bannerMsg);
     } catch (err) {
       app.innerHTML =
