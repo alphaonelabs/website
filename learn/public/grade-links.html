@@ -1,43 +1,611 @@
 {% extends "base.html" %}
 {% block title %}Grade Links - Alpha One Labs{% endblock %}
-{% block meta_description %}Alpha One Labs - Activity Platform{% endblock %}
+{% block meta_description %}Submit homework, GitHub repositories, and Figma mockups for instructor grading and feedback on Alpha One Labs.{% endblock %}
 {% block body_class %}min-h-screen flex flex-col bg-white text-gray-900 dark:bg-black dark:text-gray-100{% endblock %}
+{% block head %}
+<style>
+  dialog:modal {
+    overscroll-behavior: contain;
+  }
+  dialog::backdrop {
+    background: rgba(0, 0, 0, 0.55);
+    overflow: hidden;
+    overscroll-behavior: contain;
+  }
+  .gl-input:is(:user-invalid, .user-invalid-fallback) {
+    border-color: #dc2626;
+  }
+  .gl-input:is(:user-invalid, .user-invalid-fallback) + .gl-error {
+    display: block;
+  }
+  .gl-error {
+    display: none;
+  }
+</style>
+{% endblock %}
 {% block content %}
 <main class="flex-1 w-full max-w-[90rem] mx-auto px-0 md:px-0">
-    <div class="flex flex-col lg:flex-row min-h-[calc(100vh-4rem)]">
-      <aside class="w-full lg:w-64 xl:w-72 bg-white dark:bg-gray-800 border-r border-gray-200 dark:border-gray-700 p-4 lg:p-6">
-        <div class="mb-6">
-          <h1 class="text-xl font-bold flex items-center text-gray-800 dark:text-gray-100"><i class="fa-solid fa-layer-group text-teal-500 mr-2"></i>Grade Links</h1>
-          <p class="text-sm text-gray-600 dark:text-gray-400 mt-1">Review work</p>
+  <div class="flex flex-col lg:flex-row min-h-[calc(100vh-4rem)]">
+    <!-- Sidebar Navigation -->
+    <aside class="w-full lg:w-64 xl:w-72 bg-white dark:bg-gray-800 border-r border-gray-200 dark:border-gray-700 p-4 lg:p-6">
+      <div class="mb-6">
+        <h1 class="text-xl font-bold flex items-center text-gray-800 dark:text-gray-100">
+          <i class="fa-solid fa-link text-teal-500 mr-2" aria-hidden="true"></i>Grade Links
+        </h1>
+        <p class="text-sm text-gray-600 dark:text-gray-400 mt-1">Assignments &amp; Review</p>
+      </div>
+      <nav class="space-y-2 text-sm" aria-label="Learning sections">
+        <a href="/forum" class="flex items-center py-2 px-3 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg"><i class="fa-solid fa-comments text-teal-500 mr-2" aria-hidden="true"></i>Forum</a>
+        <a href="/blog" class="flex items-center py-2 px-3 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg"><i class="fa-solid fa-blog text-teal-500 mr-2" aria-hidden="true"></i>Blog</a>
+        <a href="/study-groups" class="flex items-center py-2 px-3 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg"><i class="fa-solid fa-users text-teal-500 mr-2" aria-hidden="true"></i>Study Groups</a>
+        <a href="/quizzes" class="flex items-center py-2 px-3 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg"><i class="fa-solid fa-circle-question text-teal-500 mr-2" aria-hidden="true"></i>Quizzes</a>
+        <a href="/surveys" class="flex items-center py-2 px-3 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg"><i class="fa-solid fa-square-poll-vertical text-teal-500 mr-2" aria-hidden="true"></i>Surveys</a>
+        <a href="/challenges" class="flex items-center py-2 px-3 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg"><i class="fa-solid fa-trophy text-teal-500 mr-2" aria-hidden="true"></i>Challenges</a>
+        <a href="/progress" class="flex items-center py-2 px-3 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg"><i class="fa-solid fa-chart-line text-teal-500 mr-2" aria-hidden="true"></i>Progress</a>
+        <a href="/grade-links" aria-current="page" class="flex items-center py-2 px-3 text-teal-700 dark:text-teal-300 bg-teal-50 dark:bg-teal-900/30 rounded-lg font-semibold"><i class="fa-solid fa-link text-teal-500 mr-2" aria-hidden="true"></i>Grade Links</a>
+        <a href="/calendar" class="flex items-center py-2 px-3 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg"><i class="fa-solid fa-calendar-days text-teal-500 mr-2" aria-hidden="true"></i>Calendar</a>
+      </nav>
+    </aside>
+
+    <!-- Main Content Area -->
+    <section class="flex-1 bg-white dark:bg-black p-4 lg:p-6">
+      <div id="grade-links-app" class="max-w-5xl mx-auto space-y-6">
+        <div class="rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-8 text-center text-gray-500 dark:text-gray-400">
+          <i class="fa-solid fa-circle-notch fa-spin text-teal-500 text-2xl mb-2" aria-hidden="true"></i>
+          <p>Loading grade links&hellip;</p>
         </div>
-        <nav class="space-y-2 text-sm">
-          <a href="/forum" class="flex items-center py-2 px-3 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg"><i class="fa-solid fa-comments text-teal-500 mr-2"></i>Forum</a>
-          <a href="/blog" class="flex items-center py-2 px-3 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg"><i class="fa-solid fa-blog text-teal-500 mr-2"></i>Blog</a>
-          <a href="/study-groups" class="flex items-center py-2 px-3 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg"><i class="fa-solid fa-users text-teal-500 mr-2"></i>Study Groups</a>
-          <a href="/quizzes" class="flex items-center py-2 px-3 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg"><i class="fa-solid fa-circle-question text-teal-500 mr-2"></i>Quizzes</a>
-          <a href="/surveys" class="flex items-center py-2 px-3 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg"><i class="fa-solid fa-square-poll-vertical text-teal-500 mr-2"></i>Surveys</a>
-          <a href="/challenges" class="flex items-center py-2 px-3 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg"><i class="fa-solid fa-trophy text-teal-500 mr-2"></i>Challenges</a>
-          <a href="/progress" class="flex items-center py-2 px-3 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg"><i class="fa-solid fa-chart-line text-teal-500 mr-2"></i>Progress</a>
-          <a href="/calendar" class="flex items-center py-2 px-3 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg"><i class="fa-solid fa-calendar-days text-teal-500 mr-2"></i>Calendar</a>
-        </nav>
-      </aside>
-      <section class="flex-1 bg-white dark:bg-black p-4 lg:p-6" data-records-page data-server-rendered="true" data-auth-required="false" data-group="grading" data-models="web.GradeableLink,web.LinkGrade" data-title="Grade Links" data-noun="grade records">
-        <div class="flex flex-wrap justify-between items-start gap-4 mb-6">
-          <div>
-            <p class="text-sm uppercase tracking-wide text-teal-600 dark:text-teal-300 font-bold">Review work</p>
-            <h2 class="text-3xl font-bold mt-1 text-gray-900 dark:text-gray-100">Grade Links</h2>
-            <p class="text-gray-600 dark:text-gray-400 mt-2 max-w-3xl">Submit and grade links using the restored Alpha One Labs workflow.</p>
-          </div>
-          <div class="rounded-lg bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 px-4 py-3 text-sm text-gray-600 dark:text-gray-300">
-            <span id="records-count" class="text-2xl font-black text-teal-600 dark:text-teal-300">{% records_count models="web.GradeableLink,web.LinkGrade" auth_required="false" %}  grade records
-          </div>
-        </div>
-        <div id="records-status" class="hidden mb-4"></div>
-        <div id="records-list" class="space-y-4">
-          {% records_list models="web.GradeableLink,web.LinkGrade" noun="grade records" auth_required="false" %}
-        </div>
-      </section>
+      </div>
+    </section>
+  </div>
+</main>
+
+<!-- Instructor Grading Modal Dialog -->
+<dialog id="grade-dialog" aria-labelledby="grade-dialog-title" closedby="any" class="w-full max-w-lg rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-gray-900 dark:text-gray-100 p-0 shadow-2xl">
+  <div class="p-6 space-y-4">
+    <div class="flex items-start justify-between gap-4 border-b border-gray-200 dark:border-gray-700 pb-3">
+      <div>
+        <h1 id="grade-dialog-title" class="text-xl font-bold text-gray-900 dark:text-gray-100">Grade Submission</h1>
+        <p id="grade-dialog-subtitle" class="text-xs text-gray-600 dark:text-gray-400 mt-1"></p>
+      </div>
+      <button type="button" id="grade-dialog-close" aria-label="Close grading dialog" class="p-2 text-gray-500 hover:text-gray-800 dark:text-gray-400 dark:hover:text-gray-100 rounded-lg">
+        <i class="fa-solid fa-xmark" aria-hidden="true"></i>
+      </button>
     </div>
-  </main>
-<script src="/js/current-records.js" defer></script>
+
+    <div id="grade-dialog-error" class="hidden rounded-lg bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-700 p-3 text-sm text-red-700 dark:text-red-300" role="alert"></div>
+
+    <form id="grade-dialog-form" class="space-y-4">
+      <input type="hidden" id="grade-link-id" name="link_id" value="">
+
+      <div>
+        <label for="grade-score-input" class="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-1">
+          Grade / Score <span aria-hidden="true">*</span>
+        </label>
+        <p id="grade-score-hint" class="text-xs text-gray-500 dark:text-gray-400 mb-1">Enter a numeric score or letter grade (e.g. 95, 95/100, A+).</p>
+        <input
+          type="text"
+          id="grade-score-input"
+          name="grade"
+          required
+          maxlength="32"
+          autofocus
+          aria-describedby="grade-score-hint"
+          aria-invalid="false"
+          data-error="grade-score-error"
+          placeholder="e.g. 95/100"
+          class="gl-input w-full rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 px-3 py-2 text-base text-gray-900 dark:text-gray-100"
+        >
+        <div id="grade-score-error" class="gl-error text-xs text-red-600 dark:text-red-400 mt-1">Please enter a grade or score before publishing.</div>
+      </div>
+
+      <div>
+        <label for="grade-status-select" class="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-1">Status</label>
+        <select id="grade-status-select" name="status" class="w-full rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 px-3 py-2 text-base text-gray-900 dark:text-gray-100">
+          <option value="graded">Graded (Published)</option>
+          <option value="returned">Returned for Revision</option>
+        </select>
+      </div>
+
+      <div>
+        <label for="grade-feedback-input" class="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-1">Instructor Feedback</label>
+        <p id="grade-feedback-hint" class="text-xs text-gray-500 dark:text-gray-400 mb-1">Encrypted at rest and shared privately with the student via notification.</p>
+        <textarea
+          id="grade-feedback-input"
+          name="feedback"
+          rows="4"
+          maxlength="4000"
+          aria-describedby="grade-feedback-hint"
+          placeholder="Share constructive notes on code structure, design, or next steps..."
+          class="w-full rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 px-3 py-2 text-base text-gray-900 dark:text-gray-100"
+        ></textarea>
+      </div>
+
+      <div class="flex items-center justify-end gap-3 pt-2 border-t border-gray-200 dark:border-gray-700">
+        <button type="button" id="grade-dialog-cancel" class="px-4 py-2 rounded-lg border border-gray-300 dark:border-gray-600 text-sm font-medium text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800">Cancel</button>
+        <button type="submit" id="grade-dialog-submit" class="bg-teal-600 hover:bg-teal-700 text-white font-semibold px-5 py-2 rounded-lg text-sm inline-flex items-center">
+          <i class="fa-solid fa-check mr-2" aria-hidden="true"></i>Publish Grade
+        </button>
+      </div>
+    </form>
+  </div>
+</dialog>
+
+<script>
+(function () {
+  const app = document.getElementById('grade-links-app');
+  const dialog = document.getElementById('grade-dialog');
+  const gradeForm = document.getElementById('grade-dialog-form');
+  const gradeErrorBox = document.getElementById('grade-dialog-error');
+  const params = new URLSearchParams(location.search);
+  const token = localStorage.getItem('edu_token');
+  const authHeaders = token ? { Authorization: 'Bearer ' + token } : {};
+
+  let cachedActivities = [];
+  let cachedSubmissions = [];
+  let selectedActivityFilter = params.get('activity_id') || '';
+  let selectedStatusFilter = '';
+
+  function esc(value) {
+    return String(value === undefined || value === null ? '' : value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function safeHref(raw) {
+    try {
+      const u = new URL(String(raw || ''));
+      if (u.protocol === 'http:' || u.protocol === 'https:') {
+        return u.href;
+      }
+    } catch (_) {
+      /* invalid URL */
+    }
+    return '';
+  }
+
+  function linkKindMeta(url) {
+    const lower = String(url || '').toLowerCase();
+    if (lower.includes('github.com')) return { icon: 'fa-brands fa-github', label: 'GitHub Repository' };
+    if (lower.includes('figma.com')) return { icon: 'fa-brands fa-figma', label: 'Figma Mockup' };
+    if (lower.includes('gitlab.com')) return { icon: 'fa-brands fa-gitlab', label: 'GitLab Repository' };
+    return { icon: 'fa-solid fa-arrow-up-right-from-square', label: 'Project Link' };
+  }
+
+  function statusBadge(status) {
+    if (status === 'graded') {
+      return '<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300"><i class="fa-solid fa-circle-check mr-1" aria-hidden="true"></i>Graded</span>';
+    }
+    if (status === 'returned') {
+      return '<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300"><i class="fa-solid fa-rotate-left mr-1" aria-hidden="true"></i>Returned</span>';
+    }
+    return '<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-gray-100 text-gray-800 dark:bg-gray-700 dark:text-gray-200"><i class="fa-solid fa-clock mr-1" aria-hidden="true"></i>Submitted</span>';
+  }
+
+  async function api(path, opts) {
+    opts = opts || {};
+    const headers = Object.assign({}, authHeaders, opts.body ? { 'Content-Type': 'application/json' } : {});
+    const res = await fetch(path, Object.assign({}, opts, { headers }));
+    let body = {};
+    try { body = await res.json(); } catch (_) { /* no json body */ }
+    if (!res.ok) throw new Error(body.error || 'Request failed (' + res.status + ')');
+    return body;
+  }
+
+  // Fallback light dismiss when <dialog closedby="any"> is unsupported
+  if (dialog && !('closedBy' in HTMLDialogElement.prototype)) {
+    const outside = function (e, el) {
+      const r = el.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    let pressedOutside = false;
+    dialog.addEventListener('pointerdown', function (e) { pressedOutside = outside(e, dialog); });
+    dialog.addEventListener('pointerup', function (e) {
+      if (pressedOutside && outside(e, dialog)) dialog.close();
+    });
+  }
+
+  if (dialog) {
+    dialog.addEventListener('close', function () {
+      dialog.returnValue = '';
+    });
+    document.getElementById('grade-dialog-close').addEventListener('click', function () {
+      dialog.close('cancel');
+    });
+    document.getElementById('grade-dialog-cancel').addEventListener('click', function () {
+      dialog.close('cancel');
+    });
+  }
+
+  function wireValidation(root) {
+    const supportsUserInvalid = typeof CSS !== 'undefined' && CSS.supports && CSS.supports('selector(:user-invalid)');
+    const fields = root.querySelectorAll('.gl-input');
+    fields.forEach(function (el) {
+      el.addEventListener('blur', function () {
+        const invalid = supportsUserInvalid ? el.matches(':user-invalid') : !el.validity.valid;
+        el.setAttribute('aria-invalid', invalid ? 'true' : 'false');
+        if (!supportsUserInvalid) {
+          el.classList.toggle('user-invalid-fallback', invalid);
+        }
+      });
+      el.addEventListener('input', function () {
+        if (el.validity.valid) {
+          el.setAttribute('aria-invalid', 'false');
+          el.classList.remove('user-invalid-fallback');
+        }
+      });
+      el.addEventListener('invalid', function () {
+        el.setAttribute('aria-invalid', 'true');
+        if (!supportsUserInvalid) {
+          el.classList.add('user-invalid-fallback');
+        }
+      });
+    });
+  }
+
+  function showBanner(msg, isError) {
+    const el = document.getElementById('grade-links-status');
+    if (!el) return;
+    el.className = isError
+      ? 'rounded-lg border border-red-200 dark:border-red-700 bg-red-50 dark:bg-red-900/20 px-4 py-3 text-sm text-red-700 dark:text-red-300'
+      : 'rounded-lg border border-emerald-200 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-900/20 px-4 py-3 text-sm text-emerald-800 dark:text-emerald-200';
+    el.textContent = msg;
+    el.classList.remove('hidden');
+  }
+
+  function openGradeDialog(item) {
+    gradeErrorBox.classList.add('hidden');
+    gradeErrorBox.textContent = '';
+    document.getElementById('grade-link-id').value = item.id;
+    document.getElementById('grade-dialog-subtitle').textContent =
+      item.title + (item.student_name ? ' — submitted by ' + item.student_name : '');
+    document.getElementById('grade-score-input').value = item.grade || '';
+    document.getElementById('grade-status-select').value = item.status === 'returned' ? 'returned' : 'graded';
+    document.getElementById('grade-feedback-input').value = item.feedback || '';
+    document.getElementById('grade-score-input').setAttribute('aria-invalid', 'false');
+    document.getElementById('grade-score-input').classList.remove('user-invalid-fallback');
+    dialog.showModal();
+  }
+
+  if (gradeForm) {
+    wireValidation(gradeForm);
+    gradeForm.addEventListener('submit', async function (e) {
+      e.preventDefault();
+      gradeErrorBox.classList.add('hidden');
+      const linkId = document.getElementById('grade-link-id').value;
+      const gradeVal = document.getElementById('grade-score-input').value.trim();
+      const statusVal = document.getElementById('grade-status-select').value;
+      const feedbackVal = document.getElementById('grade-feedback-input').value.trim();
+      const submitBtn = document.getElementById('grade-dialog-submit');
+
+      if (!gradeVal) {
+        gradeErrorBox.textContent = 'Grade is required.';
+        gradeErrorBox.classList.remove('hidden');
+        document.getElementById('grade-score-input').focus();
+        return;
+      }
+
+      submitBtn.disabled = true;
+      submitBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin mr-2" aria-hidden="true"></i>Publishing...';
+
+      try {
+        await api('/api/grade-links/' + encodeURIComponent(linkId) + '/grade', {
+          method: 'PATCH',
+          body: JSON.stringify({
+            grade: gradeVal,
+            status: statusVal,
+            feedback: feedbackVal
+          })
+        });
+        dialog.close('saved');
+        await loadAndRender('Grade and feedback published. Student notified.');
+      } catch (err) {
+        gradeErrorBox.textContent = err.message;
+        gradeErrorBox.classList.remove('hidden');
+      } finally {
+        submitBtn.disabled = false;
+        submitBtn.innerHTML = '<i class="fa-solid fa-check mr-2" aria-hidden="true"></i>Publish Grade';
+      }
+    });
+  }
+
+  function renderSignedOut() {
+    app.innerHTML =
+      '<div class="space-y-6">' +
+        '<div class="flex flex-wrap justify-between items-start gap-4 pb-4 border-b border-gray-200 dark:border-gray-700">' +
+          '<div>' +
+            '<p class="text-xs uppercase tracking-wider text-teal-600 dark:text-teal-400 font-extrabold">Homework &amp; Project Review</p>' +
+            '<h2 class="text-3xl font-extrabold text-gray-900 dark:text-gray-100 mt-1">Grade Links</h2>' +
+            '<p class="text-gray-600 dark:text-gray-400 mt-1 max-w-2xl text-sm">Submit GitHub repositories, Figma mockups, and deployed project links for instructor grading and feedback.</p>' +
+          '</div>' +
+        '</div>' +
+        '<div class="rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-8 text-center space-y-4">' +
+          '<i class="fa-solid fa-link text-teal-500 text-4xl" aria-hidden="true"></i>' +
+          '<h3 class="text-xl font-bold text-gray-900 dark:text-gray-100">Sign in to submit or grade assignments</h3>' +
+          '<p class="text-sm text-gray-600 dark:text-gray-400 max-w-md mx-auto">Students can submit project URLs and track grades; instructors can review links and publish encrypted feedback.</p>' +
+          '<a href="/login?redirect=' + encodeURIComponent('/grade-links' + location.search) + '" class="bg-teal-600 hover:bg-teal-700 text-white font-semibold px-5 py-2.5 rounded-lg inline-flex items-center text-sm">' +
+            '<i class="fa-solid fa-right-to-bracket mr-2" aria-hidden="true"></i>Sign in' +
+          '</a>' +
+        '</div>' +
+      '</div>';
+  }
+
+  function renderApp(bannerMsg) {
+    const totalCount = cachedSubmissions.length;
+    const pendingCount = cachedSubmissions.filter(function (s) { return s.status === 'submitted'; }).length;
+    const gradedCount = cachedSubmissions.filter(function (s) { return s.status === 'graded' || s.status === 'returned'; }).length;
+
+    const activityOptions = cachedActivities.map(function (a) {
+      const sel = selectedActivityFilter === a.id ? ' selected' : '';
+      return '<option value="' + esc(a.id) + '"' + sel + '>' + esc(a.title) + '</option>';
+    }).join('');
+
+    const submitActivityOptions = cachedActivities.length
+      ? cachedActivities.map(function (a) {
+          const sel = selectedActivityFilter === a.id ? ' selected' : '';
+          return '<option value="' + esc(a.id) + '"' + sel + '>' + esc(a.title) + '</option>';
+        }).join('')
+      : '<option value="">No activities available</option>';
+
+    const filtered = cachedSubmissions.filter(function (s) {
+      if (selectedActivityFilter && s.activity_id !== selectedActivityFilter) return false;
+      if (selectedStatusFilter && s.status !== selectedStatusFilter) return false;
+      return true;
+    });
+
+    const listHtml = filtered.length
+      ? '<div class="space-y-4">' + filtered.map(function (item) {
+          const href = safeHref(item.submission_url);
+          const meta = linkKindMeta(item.submission_url);
+          const linkEl = href
+            ? '<a href="' + esc(href) + '" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-1.5 text-sm font-medium text-teal-600 dark:text-teal-400 hover:underline break-all">' +
+                '<i class="' + esc(meta.icon) + '" aria-hidden="true"></i><span>' + esc(item.submission_url) + '</span>' +
+              '</a>'
+            : '<span class="text-sm text-gray-500 break-all">' + esc(item.submission_url) + '</span>';
+
+          const gradeBadge = item.grade
+            ? '<span class="inline-flex items-center px-2.5 py-0.5 rounded-md text-xs font-bold bg-teal-50 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-700">Grade: ' + esc(item.grade) + '</span>'
+            : '';
+
+          const studentMeta = item.student_name
+            ? '<span><i class="fa-solid fa-user text-teal-500 mr-1" aria-hidden="true"></i>' + esc(item.student_name) + '</span>'
+            : '';
+
+          const feedbackBox = item.feedback
+            ? '<div class="mt-3 rounded-lg bg-gray-50 dark:bg-gray-900/70 border border-gray-200 dark:border-gray-700 p-3 text-sm">' +
+                '<p class="text-xs font-bold uppercase tracking-wide text-gray-500 dark:text-gray-400 mb-1">Instructor Feedback</p>' +
+                '<p class="text-gray-800 dark:text-gray-200 whitespace-pre-line">' + esc(item.feedback) + '</p>' +
+              '</div>'
+            : '';
+
+          const gradeBtn = item.is_instructor
+            ? '<button type="button" data-grade-id="' + esc(item.id) + '" class="bg-teal-600 hover:bg-teal-700 text-white text-xs font-semibold px-3 py-1.5 rounded-lg inline-flex items-center">' +
+                '<i class="fa-solid fa-pen-to-square mr-1.5" aria-hidden="true"></i>' + (item.grade ? 'Update Grade' : 'Grade Submission') +
+              '</button>'
+            : '';
+
+          const deleteBtn = (!item.is_instructor && item.status === 'submitted') || item.is_instructor
+            ? '<button type="button" data-delete-id="' + esc(item.id) + '" class="text-xs text-red-600 dark:text-red-400 hover:underline px-2 py-1.5 inline-flex items-center">' +
+                '<i class="fa-solid fa-trash mr-1" aria-hidden="true"></i>Delete' +
+              '</button>'
+            : '';
+
+          return '<article class="rounded-xl bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 p-5 shadow-sm">' +
+            '<div class="flex flex-wrap items-start justify-between gap-3">' +
+              '<div class="space-y-1 min-w-0 flex-1">' +
+                '<div class="flex flex-wrap items-center gap-2">' +
+                  '<span class="inline-flex items-center px-2 py-0.5 rounded-md text-xs font-medium bg-teal-50 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300">' +
+                    '<i class="fa-solid fa-graduation-cap mr-1" aria-hidden="true"></i>' + esc(item.activity_title || item.activity_id) +
+                  '</span>' +
+                  statusBadge(item.status) +
+                  gradeBadge +
+                '</div>' +
+                '<h3 class="text-lg font-bold text-gray-900 dark:text-gray-100 pt-1">' + esc(item.title) + '</h3>' +
+                '<div>' + linkEl + '</div>' +
+              '</div>' +
+              '<div class="flex items-center gap-2">' +
+                gradeBtn +
+                deleteBtn +
+              '</div>' +
+            '</div>' +
+            feedbackBox +
+            '<div class="flex flex-wrap items-center gap-4 text-xs text-gray-500 dark:text-gray-400 mt-3 pt-3 border-t border-gray-100 dark:border-gray-700">' +
+              studentMeta +
+              '<span><i class="fa-solid fa-calendar mr-1" aria-hidden="true"></i>Submitted ' + esc(item.created_at || 'recently') + '</span>' +
+              (item.graded_at ? '<span><i class="fa-solid fa-check-double mr-1" aria-hidden="true"></i>Graded ' + esc(item.graded_at) + '</span>' : '') +
+            '</div>' +
+          '</article>';
+        }).join('') + '</div>'
+      : '<div class="rounded-xl border border-dashed border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 p-10 text-center text-gray-500 dark:text-gray-400">' +
+          '<i class="fa-solid fa-inbox text-3xl text-teal-500 mb-3" aria-hidden="true"></i>' +
+          '<h3 class="text-lg font-bold text-gray-900 dark:text-gray-100 mb-1">No submissions match the current filter</h3>' +
+          '<p class="text-sm">Submit a project or homework URL above to get instructor feedback.</p>' +
+        '</div>';
+
+    app.innerHTML =
+      '<div class="space-y-6">' +
+        '<div class="flex flex-wrap justify-between items-start gap-4 pb-4 border-b border-gray-200 dark:border-gray-700">' +
+          '<div>' +
+            '<p class="text-xs uppercase tracking-wider text-teal-600 dark:text-teal-400 font-extrabold">Homework &amp; Project Review</p>' +
+            '<h2 class="text-3xl font-extrabold text-gray-900 dark:text-gray-100 mt-1">Grade Links</h2>' +
+            '<p class="text-gray-600 dark:text-gray-400 mt-1 max-w-2xl text-sm">Submit GitHub repos, Figma mockups, or live project links and review instructor grades and feedback.</p>' +
+          '</div>' +
+          '<div class="grid grid-cols-3 gap-3 text-center">' +
+            '<div class="rounded-lg bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 px-3 py-2">' +
+              '<span class="block text-xs text-gray-500 dark:text-gray-400">Total</span>' +
+              '<span class="text-xl font-black text-gray-900 dark:text-gray-100">' + totalCount + '</span>' +
+            '</div>' +
+            '<div class="rounded-lg bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 px-3 py-2">' +
+              '<span class="block text-xs text-gray-500 dark:text-gray-400">Pending</span>' +
+              '<span class="text-xl font-black text-amber-600 dark:text-amber-400">' + pendingCount + '</span>' +
+            '</div>' +
+            '<div class="rounded-lg bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 px-3 py-2">' +
+              '<span class="block text-xs text-gray-500 dark:text-gray-400">Graded</span>' +
+              '<span class="text-xl font-black text-emerald-600 dark:text-emerald-400">' + gradedCount + '</span>' +
+            '</div>' +
+          '</div>' +
+        '</div>' +
+
+        '<div id="grade-links-status" role="status" aria-live="polite" class="hidden"></div>' +
+
+        '<!-- Student Submission Form -->' +
+        '<section class="rounded-xl bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 p-6 shadow-sm">' +
+          '<h3 id="submit-link-heading" class="text-lg font-bold text-gray-900 dark:text-gray-100 mb-4 flex items-center gap-2">' +
+            '<i class="fa-solid fa-paper-plane text-teal-500" aria-hidden="true"></i>Submit Assignment Link' +
+          '</h3>' +
+          '<form id="submit-grade-link-form" aria-labelledby="submit-link-heading" class="space-y-4">' +
+            '<div class="grid grid-cols-1 md:grid-cols-2 gap-4">' +
+              '<div>' +
+                '<label for="gl-activity" class="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-1">Activity <span aria-hidden="true">*</span></label>' +
+                '<select id="gl-activity" name="activity_id" required aria-invalid="false" data-error="gl-activity-error" class="gl-input w-full rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 px-3 py-2 text-base text-gray-900 dark:text-gray-100">' +
+                  submitActivityOptions +
+                '</select>' +
+                '<div id="gl-activity-error" class="gl-error text-xs text-red-600 dark:text-red-400 mt-1">Please select an activity.</div>' +
+              '</div>' +
+              '<div>' +
+                '<label for="gl-title" class="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-1">Assignment Title <span aria-hidden="true">*</span></label>' +
+                '<input type="text" id="gl-title" name="title" required maxlength="200" enterkeyhint="next" aria-invalid="false" data-error="gl-title-error" placeholder="e.g. Week 3 REST API Project" class="gl-input w-full rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 px-3 py-2 text-base text-gray-900 dark:text-gray-100">' +
+                '<div id="gl-title-error" class="gl-error text-xs text-red-600 dark:text-red-400 mt-1">Please enter an assignment title.</div>' +
+              '</div>' +
+            '</div>' +
+            '<div>' +
+              '<label for="gl-url" class="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-1">Submission URL <span aria-hidden="true">*</span></label>' +
+              '<p id="gl-url-hint" class="text-xs text-gray-500 dark:text-gray-400 mb-1">Must begin with https:// or http:// (e.g. https://github.com/username/repo or https://www.figma.com/file/...).</p>' +
+              '<input type="url" id="gl-url" name="submission_url" required maxlength="2048" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="done" aria-describedby="gl-url-hint" aria-invalid="false" data-error="gl-url-error" placeholder="https://github.com/your-handle/project-repo" class="gl-input w-full rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 px-3 py-2 text-base text-gray-900 dark:text-gray-100">' +
+              '<div id="gl-url-error" class="gl-error text-xs text-red-600 dark:text-red-400 mt-1">Please enter a valid http:// or https:// URL.</div>' +
+            '</div>' +
+            '<div class="flex justify-end">' +
+              '<button type="submit" id="gl-submit-btn" class="bg-teal-600 hover:bg-teal-700 text-white font-semibold px-5 py-2.5 rounded-lg text-sm inline-flex items-center">' +
+                '<i class="fa-solid fa-upload mr-2" aria-hidden="true"></i>Submit Link for Grading' +
+              '</button>' +
+            '</div>' +
+          '</form>' +
+        '</section>' +
+
+        '<!-- Filter Bar -->' +
+        '<search>' +
+          '<form id="gl-filter-form" class="flex flex-wrap items-end gap-4 rounded-xl bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-700 p-4">' +
+            '<div class="flex-1 min-w-[200px]">' +
+              '<label for="gl-filter-activity" class="block text-xs font-semibold uppercase tracking-wide text-gray-600 dark:text-gray-400 mb-1">Filter by Activity</label>' +
+              '<select id="gl-filter-activity" name="activity_id" class="w-full rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 px-3 py-2 text-sm text-gray-900 dark:text-gray-100">' +
+                '<option value="">All activities</option>' +
+                activityOptions +
+              '</select>' +
+            '</div>' +
+            '<div class="w-full sm:w-48">' +
+              '<label for="gl-filter-status" class="block text-xs font-semibold uppercase tracking-wide text-gray-600 dark:text-gray-400 mb-1">Status</label>' +
+              '<select id="gl-filter-status" name="status" class="w-full rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 px-3 py-2 text-sm text-gray-900 dark:text-gray-100">' +
+                '<option value=""' + (selectedStatusFilter === '' ? ' selected' : '') + '>All statuses</option>' +
+                '<option value="submitted"' + (selectedStatusFilter === 'submitted' ? ' selected' : '') + '>Submitted</option>' +
+                '<option value="graded"' + (selectedStatusFilter === 'graded' ? ' selected' : '') + '>Graded</option>' +
+                '<option value="returned"' + (selectedStatusFilter === 'returned' ? ' selected' : '') + '>Returned</option>' +
+              '</select>' +
+            '</div>' +
+            '<button type="submit" class="bg-teal-600 hover:bg-teal-700 text-white font-semibold px-4 py-2 rounded-lg text-sm">Apply</button>' +
+          '</form>' +
+        '</search>' +
+
+        '<!-- Submissions List -->' +
+        '<div class="space-y-3">' +
+          '<h3 class="text-lg font-bold text-gray-900 dark:text-gray-100">Submissions (' + filtered.length + ')</h3>' +
+          listHtml +
+        '</div>' +
+      '</div>';
+
+    if (bannerMsg) {
+      showBanner(bannerMsg, false);
+    }
+
+    const submitForm = document.getElementById('submit-grade-link-form');
+    wireValidation(submitForm);
+    submitForm.addEventListener('submit', async function (e) {
+      e.preventDefault();
+      const actId = document.getElementById('gl-activity').value.trim();
+      const title = document.getElementById('gl-title').value.trim();
+      const url = document.getElementById('gl-url').value.trim();
+      const btn = document.getElementById('gl-submit-btn');
+
+      if (!actId) {
+        showBanner('Please select an activity before submitting.', true);
+        document.getElementById('gl-activity').focus();
+        return;
+      }
+      if (!title || !safeHref(url)) {
+        showBanner('Please enter a title and a valid http:// or https:// URL.', true);
+        return;
+      }
+
+      btn.disabled = true;
+      btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin mr-2" aria-hidden="true"></i>Submitting...';
+
+      try {
+        await api('/api/activities/' + encodeURIComponent(actId) + '/grade-links', {
+          method: 'POST',
+          body: JSON.stringify({ title: title, submission_url: url })
+        });
+        await loadAndRender('Submission link saved for instructor review.');
+      } catch (err) {
+        showBanner(err.message, true);
+        btn.disabled = false;
+        btn.innerHTML = '<i class="fa-solid fa-upload mr-2" aria-hidden="true"></i>Submit Link for Grading';
+      }
+    });
+
+    document.getElementById('gl-filter-form').addEventListener('submit', function (e) {
+      e.preventDefault();
+      selectedActivityFilter = document.getElementById('gl-filter-activity').value;
+      selectedStatusFilter = document.getElementById('gl-filter-status').value;
+      renderApp();
+    });
+
+    app.querySelectorAll('[data-grade-id]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        const id = btn.getAttribute('data-grade-id');
+        const found = cachedSubmissions.find(function (s) { return s.id === id; });
+        if (found) openGradeDialog(found);
+      });
+    });
+
+    app.querySelectorAll('[data-delete-id]').forEach(function (btn) {
+      btn.addEventListener('click', async function () {
+        const id = btn.getAttribute('data-delete-id');
+        if (!confirm('Delete this submission link?')) return;
+        btn.disabled = true;
+        try {
+          await api('/api/grade-links/' + encodeURIComponent(id), { method: 'DELETE' });
+          await loadAndRender('Submission deleted.');
+        } catch (err) {
+          showBanner(err.message, true);
+          btn.disabled = false;
+        }
+      });
+    });
+  }
+
+  async function loadAndRender(bannerMsg) {
+    if (!token) {
+      renderSignedOut();
+      return;
+    }
+    try {
+      const results = await Promise.all([
+        api('/api/activities'),
+        api('/api/grade-links')
+      ]);
+      cachedActivities = results[0].activities || [];
+      cachedSubmissions = results[1].grade_links || [];
+      renderApp(bannerMsg);
+    } catch (err) {
+      app.innerHTML =
+        '<div class="rounded-lg border border-red-200 dark:border-red-700 bg-red-50 dark:bg-red-900/20 p-6 text-red-700 dark:text-red-300">' +
+          '<h3 class="font-bold">Could not load grade links</h3>' +
+          '<p class="text-sm mt-1">' + esc(err.message) + '</p>' +
+        '</div>';
+    }
+  }
+
+  loadAndRender();
+})();
+</script>
 {% endblock %}
