@@ -1,0 +1,8 @@
+# Copy this file to .dev.vars and replace every placeholder.
+# Keep ENCRYPTION_KEY stable: changing it makes existing encrypted D1 data unreadable.
+ENCRYPTION_KEY=replace-with-a-unique-random-value
+JWT_SECRET=replace-with-a-different-unique-random-value
+
+GOOGLE_CLIENT_ID=your-google-oauth-client-id
+GOOGLE_CLIENT_SECRET=your-google-oauth-client-secret
+GOOGLE_REDIRECT_URI=http://localhost:8787/api/auth/google/callback

@@ -1,0 +1,284 @@
+"""Security and account-resolution tests for Google OAuth sign-in."""
+
+import base64
+import hashlib
+import json
+import sqlite3
+import time
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+import pytest
+
+from tests.helpers import MockDB, MockRequest, MockRow, make_env, make_stmt, load_worker
+
+
+worker = load_worker()
+
+
+@pytest.fixture(autouse=True)
+def clear_auth_rate_limit_state():
+    worker._AUTH_RATE_LIMIT_STATE.clear()
+    yield
+    worker._AUTH_RATE_LIMIT_STATE.clear()
+
+
+def _env(db=None):
+    env = make_env(db=db)
+    env.GOOGLE_CLIENT_ID = "google-client-id"
+    env.GOOGLE_CLIENT_SECRET = "google-client-secret"
+    env.GOOGLE_REDIRECT_URI = "http://localhost:8787/api/auth/google/callback"
+    return env
+
+
+def _enc(value):
+    return "v1:" + base64.b64encode(b"\x00" * 12 + value.encode()).decode()
+
+
+def test_google_oauth_migration_adds_provider_columns_and_unique_index():
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE users (id TEXT PRIMARY KEY)")
+    migration = Path(__file__).parents[1] / "migrations" / "0016_google_oauth.sql"
+    db.executescript(migration.read_text())
+    columns = {row[1] for row in db.execute("PRAGMA table_info(users)")}
+    assert {"google_sub_hash", "google_sub"}.issubset(columns)
+    db.execute("INSERT INTO users (id, google_sub_hash) VALUES ('u1', 'subject-hash')")
+    with pytest.raises(sqlite3.IntegrityError):
+        db.execute("INSERT INTO users (id, google_sub_hash) VALUES ('u2', 'subject-hash')")
+
+
+class _FakeResponse:
+    ok = True
+
+    def __init__(self, body):
+        self.body = body
+
+    async def text(self):
+        return self.body
+
+
+class TestGoogleOAuthStart:
+    async def test_redirect_uses_state_nonce_and_pkce(self):
+        response = await worker.api_google_oauth_start(
+            MockRequest(url="http://localhost:8787/api/auth/google",
+                        headers={"CF-Connecting-IP": "127.0.0.1"}), _env()
+        )
+        query = parse_qs(urlparse(response.headers["Location"]).query)
+        cookie_value = response.headers["Set-Cookie"].split("=", 1)[1].split(";", 1)[0]
+        state, verifier, nonce = cookie_value.split(".")
+        assert response.status == 302
+        assert query["state"] == [state]
+        assert query["nonce"] == [nonce]
+        assert query["code_challenge_method"] == ["S256"]
+        assert query["code_challenge"] == [worker._base64url_encode(hashlib.sha256(verifier.encode()).digest())]
+        assert "HttpOnly" in response.headers["Set-Cookie"]
+        assert "Secure" in response.headers["Set-Cookie"]
+        assert "SameSite=Lax" in response.headers["Set-Cookie"]
+        assert "client_secret" not in response.headers["Location"]
+
+    async def test_missing_configuration_is_unavailable(self):
+        response = await worker.api_google_oauth_start(MockRequest(), make_env())
+        assert response.status == 503
+
+
+class TestGoogleOAuthCallback:
+    async def test_rejects_mismatched_state_before_token_exchange(self, monkeypatch):
+        async def unexpected_fetch(*_args, **_kwargs):
+            raise AssertionError("Google must not be contacted for invalid state")
+
+        monkeypatch.setattr(worker.js, "fetch", unexpected_fetch, raising=False)
+        req = MockRequest(
+            url="http://localhost:8787/api/auth/google/callback?code=auth-code&state=attacker",
+            headers={"Cookie": f"{worker._GOOGLE_OAUTH_COOKIE}=expected.verifier.nonce",
+                     "CF-Connecting-IP": "127.0.0.1"},
+        )
+        response = await worker.api_google_oauth_callback(req, _env())
+        assert response.status == 400
+        assert "Max-Age=0" in response.headers["Set-Cookie"]
+
+    async def test_rejects_malformed_identity_token(self):
+        assert await worker._verify_google_id_token("not.a.jwt", "client", "nonce") is None
+
+    async def test_checks_signature_audience_issuer_nonce_and_verified_email(self, monkeypatch):
+        async def fake_fetch(_url, _options=None):
+            return _FakeResponse(json.dumps({"keys": [{"kid": "key-1", "kty": "RSA", "use": "sig"}]}))
+
+        async def fake_import(*_args):
+            return "verified-key"
+
+        async def valid_signature(*_args):
+            return True
+
+        monkeypatch.setattr(worker.js, "fetch", fake_fetch, raising=False)
+        monkeypatch.setattr(worker.js.crypto.subtle, "importKey", fake_import)
+        monkeypatch.setattr(worker.js.crypto.subtle, "verify", valid_signature, raising=False)
+
+        claims = {"iss": "https://accounts.google.com", "aud": "client", "nonce": "nonce",
+                  "sub": "google-subject", "email": "person@example.com", "email_verified": True,
+                  "exp": int(time.time()) + 120, "iat": int(time.time())}
+        header = worker._base64url_encode(json.dumps({"alg": "RS256", "kid": "key-1"}).encode())
+        signature = worker._base64url_encode(b"signature")
+
+        def token_for(token_claims):
+            payload = worker._base64url_encode(json.dumps(token_claims).encode())
+            return f"{header}.{payload}.{signature}"
+
+        assert await worker._verify_google_id_token(token_for(claims), "client", "nonce") == claims
+
+        for field, value in (("aud", "another-client"), ("nonce", "wrong-nonce"),
+                             ("email_verified", False), ("exp", int(time.time()) - 1)):
+            invalid_claims = {**claims, field: value}
+            assert await worker._verify_google_id_token(token_for(invalid_claims), "client", "nonce") is None
+
+        missing_iat = {key: value for key, value in claims.items() if key != "iat"}
+        assert await worker._verify_google_id_token(token_for(missing_iat), "client", "nonce") is None
+
+        async def invalid_signature(*_args):
+            return False
+
+        monkeypatch.setattr(worker.js.crypto.subtle, "verify", invalid_signature, raising=False)
+        assert await worker._verify_google_id_token(token_for(claims), "client", "nonce") is None
+
+    async def test_dispatch_routes_oauth_endpoints(self):
+        start = await worker._dispatch(MockRequest(url="http://localhost/api/auth/google",
+                                                   headers={"CF-Connecting-IP": "127.0.0.1"}), _env())
+        assert start.status == 302
+        invalid = await worker._dispatch(
+            MockRequest(url="http://localhost/api/auth/google/callback?state=bad&code=bad",
+                        headers={"CF-Connecting-IP": "127.0.0.1"}), _env()
+        )
+        assert invalid.status == 400
+
+    async def test_google_subject_login_issues_existing_platform_token(self, monkeypatch):
+        identity = {"sub": "google-subject", "email": "person@example.com",
+                    "email_verified": True, "name": "Person"}
+
+        async def verified_identity(*_args):
+            return identity
+
+        async def google_fetch(url, _options=None):
+            assert url == "https://oauth2.googleapis.com/token"
+            return _FakeResponse(json.dumps({"id_token": "signed-id-token"}))
+
+        monkeypatch.setattr(worker, "_verify_google_id_token", verified_identity)
+        monkeypatch.setattr(worker.js, "fetch", google_fetch, raising=False)
+        row = MockRow(
+            id="user-1", username=_enc("person_abc"), name=_enc("Person"), role=_enc("member"),
+            email_verified=1,
+            email_hash=worker.blind_index("person@example.com", "test-encryption-key"),
+            google_sub_hash=worker.blind_index("google:google-subject", "test-encryption-key"),
+        )
+        db = MockDB([make_stmt(first=row), make_stmt(first=None)])
+        req = MockRequest(
+            url="http://localhost/api/auth/google/callback?state=state&code=authorization-code",
+            headers={"Cookie": f"{worker._GOOGLE_OAUTH_COOKIE}=state.verifier.nonce",
+                     "CF-Connecting-IP": "127.0.0.1"},
+        )
+        response = await worker.api_google_oauth_callback(req, _env(db))
+        assert response.status == 302
+        assert response.headers["Location"].startswith("/login#google_auth=")
+        payload = response.headers["Location"].split("=", 1)[1]
+        auth_data = json.loads(worker._base64url_decode(payload).decode())
+        assert worker.verify_token(auth_data["token"], "test-jwt-secret")["id"] == "user-1"
+
+    async def test_verified_email_can_be_linked_to_existing_account(self, monkeypatch):
+        identity = {"sub": "new-google-subject", "email": "person@example.com",
+                    "email_verified": True, "name": "Person"}
+
+        async def verified_identity(*_args):
+            return identity
+
+        async def google_fetch(_url, _options=None):
+            return _FakeResponse(json.dumps({"id_token": "signed-id-token"}))
+
+        monkeypatch.setattr(worker, "_verify_google_id_token", verified_identity)
+        monkeypatch.setattr(worker.js, "fetch", google_fetch, raising=False)
+        row = MockRow(
+            id="user-1", username=_enc("person"), name=_enc("Person"), role=_enc("member"),
+            email_verified=1, email_hash=worker.blind_index("person@example.com", "test-encryption-key"),
+            google_sub_hash=None,
+        )
+
+        class RecordingDB(MockDB):
+            def __init__(self):
+                sub_hash = worker.blind_index("google:new-google-subject", "test-encryption-key")
+                linked_row = MockRow(google_sub_hash=sub_hash)
+                super().__init__([
+                    make_stmt(first=None), make_stmt(first=row), make_stmt(),
+                    make_stmt(first=linked_row), make_stmt(first=None),
+                ])
+                self.queries = []
+
+            def prepare(self, sql):
+                self.queries.append(sql)
+                return super().prepare(sql)
+
+        db = RecordingDB()
+        req = MockRequest(
+            url="http://localhost/api/auth/google/callback?state=state&code=authorization-code",
+            headers={"Cookie": f"{worker._GOOGLE_OAUTH_COOKIE}=state.verifier.nonce",
+                     "CF-Connecting-IP": "127.0.0.1"},
+        )
+        response = await worker.api_google_oauth_callback(req, _env(db))
+        assert response.status == 302
+        update_sql = next(sql for sql in db.queries if "UPDATE users SET google_sub_hash" in sql)
+        assert "AND google_sub_hash IS NULL" in update_sql
+
+    async def test_refuses_link_to_an_account_with_another_google_subject(self, monkeypatch):
+        identity = {"sub": "attacker-subject", "email": "person@example.com",
+                    "email_verified": True, "name": "Person"}
+
+        async def verified_identity(*_args):
+            return identity
+
+        async def google_fetch(_url, _options=None):
+            return _FakeResponse(json.dumps({"id_token": "signed-id-token"}))
+
+        monkeypatch.setattr(worker, "_verify_google_id_token", verified_identity)
+        monkeypatch.setattr(worker.js, "fetch", google_fetch, raising=False)
+        row = MockRow(
+            id="user-1", email_hash=worker.blind_index("person@example.com", "test-encryption-key"),
+            email_verified=1,
+            google_sub_hash=worker.blind_index("google:trusted-subject", "test-encryption-key"),
+        )
+        db = MockDB([make_stmt(first=None), make_stmt(first=row)])
+        req = MockRequest(
+            url="http://localhost/api/auth/google/callback?state=state&code=authorization-code",
+            headers={"Cookie": f"{worker._GOOGLE_OAUTH_COOKIE}=state.verifier.nonce",
+                     "CF-Connecting-IP": "127.0.0.1"},
+        )
+        response = await worker.api_google_oauth_callback(req, _env(db))
+        assert response.status == 409
+
+    async def test_creates_new_verified_account(self, monkeypatch):
+        identity = {"sub": "new-google-subject", "email": "newperson@example.com",
+                    "email_verified": True, "name": "New Person"}
+
+        async def verified_identity(*_args):
+            return identity
+
+        async def google_fetch(_url, _options=None):
+            return _FakeResponse(json.dumps({"id_token": "signed-id-token"}))
+
+        monkeypatch.setattr(worker, "_verify_google_id_token", verified_identity)
+        monkeypatch.setattr(worker.js, "fetch", google_fetch, raising=False)
+
+        class RecordingDB(MockDB):
+            def __init__(self):
+                super().__init__()
+                self.queries = []
+
+            def prepare(self, sql):
+                self.queries.append(sql)
+                return super().prepare(sql)
+
+        db = RecordingDB()
+        req = MockRequest(
+            url="http://localhost/api/auth/google/callback?state=state&code=authorization-code",
+            headers={"Cookie": f"{worker._GOOGLE_OAUTH_COOKIE}=state.verifier.nonce",
+                     "CF-Connecting-IP": "127.0.0.1"},
+        )
+        response = await worker.api_google_oauth_callback(req, _env(db))
+        assert response.status == 302
+        insert = next(sql for sql in db.queries if sql.startswith("INSERT INTO users"))
+        assert "google_sub_hash" in insert and "email_verified" in insert

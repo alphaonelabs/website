@@ -122,6 +122,12 @@
               <i class="fas fa-arrow-right mr-2"></i>Sign In
             </button>
           </form>
+          <div class="mt-5">
+            <div class="relative mb-4"><div class="absolute inset-0 flex items-center"><div class="w-full border-t border-gray-200 dark:border-gray-700"></div></div><div class="relative flex justify-center"><span class="px-3 bg-white dark:bg-gray-800 text-xs text-gray-500">or continue with</span></div></div>
+            <a href="/api/auth/google" class="w-full flex items-center justify-center gap-3 border border-gray-300 dark:border-gray-600 rounded-xl py-2.5 font-semibold text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-700 transition">
+              <span class="flex h-7 w-7 items-center justify-center rounded bg-white" aria-hidden="true"><img src="https://developers.google.com/static/identity/images/g-logo.png" alt="" width="18" height="18" referrerpolicy="no-referrer"></span>Continue with Google
+            </a>
+          </div>
           <div id="resend-box" class="hidden mt-4 p-4 bg-teal-50 dark:bg-teal-900/20 border border-teal-200 dark:border-teal-800 rounded-lg text-sm space-y-3">
             <p class="text-teal-800 dark:text-teal-200">
               <i class="fas fa-envelope mr-1"></i>Your email address isn't verified yet. Enter it below and we'll send a new verification link.
@@ -219,6 +225,12 @@
               <i class="fas fa-user-check mr-2"></i>Create Account
             </button>
           </form>
+          <div class="mt-5">
+            <div class="relative mb-4"><div class="absolute inset-0 flex items-center"><div class="w-full border-t border-gray-200 dark:border-gray-700"></div></div><div class="relative flex justify-center"><span class="px-3 bg-white dark:bg-gray-800 text-xs text-gray-500">or continue with</span></div></div>
+            <a href="/api/auth/google" class="w-full flex items-center justify-center gap-3 border border-gray-300 dark:border-gray-600 rounded-xl py-2.5 font-semibold text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-700 transition">
+              <span class="flex h-7 w-7 items-center justify-center rounded bg-white" aria-hidden="true"><img src="https://developers.google.com/static/identity/images/g-logo.png" alt="" width="18" height="18" referrerpolicy="no-referrer"></span>Continue with Google
+            </a>
+          </div>
 
           <p class="text-xs text-gray-500 dark:text-gray-400 mt-4 text-center">
             By registering, you agree to our <a href="/terms" class="text-teal-600 dark:text-teal-400 hover:underline font-semibold">Terms of Service</a> and <a href="/privacy" class="text-teal-600 dark:text-teal-400 hover:underline font-semibold">Privacy Policy</a>
@@ -244,7 +256,7 @@
 );
 
 // Check if already logged in
-if (localStorage.getItem('edu_token')) {
+if (localStorage.getItem('edu_token') && !window.location.hash.includes('google_auth=')) {
     window.location.href = '/dashboard';
 }
 
@@ -280,6 +292,22 @@ function storeAuth(data) {
     setTimeout(() => {
         handlePostLoginRedirect();
     }, 500);
+}
+
+// OAuth returns the short-lived platform token in the URL fragment so it is
+// never sent to the server in a request or referrer header.
+const googleAuthFragment = new URLSearchParams(window.location.hash.slice(1));
+const googleAuthPayload = googleAuthFragment.get('google_auth');
+if (googleAuthPayload) {
+    history.replaceState(null, '', window.location.pathname + window.location.search);
+    try {
+        const base64 = googleAuthPayload.replace(/-/g, '+').replace(/_/g, '/');
+        const authData = JSON.parse(decodeURIComponent(Array.from(atob(base64), c => '%' + c.charCodeAt(0).toString(16).padStart(2, '0')).join('')));
+        if (authData.token && authData.user) storeAuth(authData);
+        else throw new Error('Google sign-in response was incomplete.');
+    } catch (_err) {
+        showErr('login-err', 'Google sign-in could not be completed. Please try again.');
+    }
 }
 
 // Show success toast message
