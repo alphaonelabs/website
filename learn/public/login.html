@@ -124,9 +124,9 @@
           </form>
           <div class="mt-5">
             <div class="relative mb-4"><div class="absolute inset-0 flex items-center"><div class="w-full border-t border-gray-200 dark:border-gray-700"></div></div><div class="relative flex justify-center"><span class="px-3 bg-white dark:bg-gray-800 text-xs text-gray-500">or continue with</span></div></div>
-            <a href="/api/auth/google" class="w-full flex items-center justify-center gap-3 border border-gray-300 dark:border-gray-600 rounded-xl py-2.5 font-semibold text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-700 transition">
+            <button type="button" data-google-auth class="w-full flex items-center justify-center gap-3 border border-gray-300 dark:border-gray-600 rounded-xl py-2.5 font-semibold text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-700 transition">
               <span class="flex h-7 w-7 items-center justify-center rounded bg-white" aria-hidden="true"><img src="https://developers.google.com/static/identity/images/g-logo.png" alt="" width="18" height="18" referrerpolicy="no-referrer"></span>Continue with Google
-            </a>
+            </button>
           </div>
           <div id="resend-box" class="hidden mt-4 p-4 bg-teal-50 dark:bg-teal-900/20 border border-teal-200 dark:border-teal-800 rounded-lg text-sm space-y-3">
             <p class="text-teal-800 dark:text-teal-200">
@@ -227,9 +227,9 @@
           </form>
           <div class="mt-5">
             <div class="relative mb-4"><div class="absolute inset-0 flex items-center"><div class="w-full border-t border-gray-200 dark:border-gray-700"></div></div><div class="relative flex justify-center"><span class="px-3 bg-white dark:bg-gray-800 text-xs text-gray-500">or continue with</span></div></div>
-            <a href="/api/auth/google" class="w-full flex items-center justify-center gap-3 border border-gray-300 dark:border-gray-600 rounded-xl py-2.5 font-semibold text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-700 transition">
+            <button type="button" data-google-auth class="w-full flex items-center justify-center gap-3 border border-gray-300 dark:border-gray-600 rounded-xl py-2.5 font-semibold text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-700 transition">
               <span class="flex h-7 w-7 items-center justify-center rounded bg-white" aria-hidden="true"><img src="https://developers.google.com/static/identity/images/g-logo.png" alt="" width="18" height="18" referrerpolicy="no-referrer"></span>Continue with Google
-            </a>
+            </button>
           </div>
 
           <p class="text-xs text-gray-500 dark:text-gray-400 mt-4 text-center">
@@ -294,15 +294,14 @@ function storeAuth(data) {
     }, 500);
 }
 
-document.querySelectorAll('a[href="/api/auth/google"]').forEach(link => {
-    link.addEventListener('click', event => {
-        event.preventDefault();
+document.querySelectorAll('button[data-google-auth]').forEach(button => {
+    button.addEventListener('click', () => {
         if (localStorage.getItem('edu_token')) return;
         const transaction = Array.from(crypto.getRandomValues(new Uint8Array(32)),
             byte => byte.toString(16).padStart(2, '0')).join('');
         sessionStorage.setItem('google_transaction', JSON.stringify({transaction, expires: Date.now() + 600000}));
         const query = new URLSearchParams({transaction});
-        const referral = document.getElementById('r-referral-code').value.trim();
+        const referral = document.getElementById('r-referral-code')?.value.trim();
         if (referral) query.set('referral_code', referral);
         window.location.assign('/api/auth/google?' + query);
     });

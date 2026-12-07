@@ -1912,6 +1912,18 @@ def _base64url_decode(value: str) -> bytes:
     return base64.urlsafe_b64decode(value + "=" * ((4 - len(value) % 4) % 4))
 
 
+def _google_oauth_origin(url):
+    try:
+        parsed = urlparse(url)
+        default_port = {"http": 80, "https": 443}.get(parsed.scheme)
+        if not default_port or not parsed.hostname or parsed.username is not None:
+            return None
+        port = parsed.port
+        return parsed.scheme, parsed.hostname, default_port if port is None else port
+    except ValueError:
+        return None
+
+
 def _google_oauth_config(env):
     client_id = getattr(env, "GOOGLE_CLIENT_ID", "")
     client_secret = getattr(env, "GOOGLE_CLIENT_SECRET", "")
@@ -1922,6 +1934,8 @@ def _google_oauth_config(env):
         client_id.strip(), client_secret.strip(), redirect_uri.strip()
     )
     if not client_id or not client_secret or not redirect_uri:
+        return None
+    if _google_oauth_origin(redirect_uri) is None:
         return None
     parsed_redirect = urlparse(redirect_uri)
     is_local = parsed_redirect.hostname in ("localhost", "127.0.0.1", "::1")
@@ -1954,11 +1968,9 @@ async def api_google_oauth_start(req, env):
     config = _google_oauth_config(env)
     if not config:
         return err("Google sign-in is not configured", 503)
-    callback_url = urlparse(config[2])
-    request_url = urlparse(req.url)
-    if (request_url.scheme, request_url.netloc) != (callback_url.scheme, callback_url.netloc):
+    if _google_oauth_origin(req.url) != _google_oauth_origin(config[2]):
         return err("Open the login page on the configured Google callback origin.", 400)
-    params = parse_qs(request_url.query)
+    params = parse_qs(urlparse(req.url).query)
     transaction = (params.get("transaction") or [""])[0]
     if not re.fullmatch(r"[a-f0-9]{64}", transaction):
         return err("Start Google sign-in from the login page.", 400)
@@ -2060,21 +2072,19 @@ async def _google_issue_platform_token(user_row, env):
 async def api_google_oauth_callback(req, env):
     """Validate the OAuth response, resolve/link the account, then issue a platform token."""
     config = _google_oauth_config(env)
+    if not config:
+        return err("Google sign-in is not configured", 503)
+    if _google_oauth_origin(req.url) != _google_oauth_origin(config[2]):
+        return err("Google callback origin mismatch", 400)
     params = parse_qs(urlparse(req.url).query)
     state = (params.get("state") or [""])[0]
     code = (params.get("code") or [""])[0]
     cookie_parts = _cookie_value(req, _GOOGLE_OAUTH_COOKIE).split(".")
     clear_cookie = _google_oauth_cookie("", 0)
-    if not config:
-        return err("Google sign-in is not configured", 503)
     rate_limit_resp = _check_auth_rate_limit(req, env, "google_oauth_callback")
     if rate_limit_resp:
         return Response("Too many Google sign-in attempts. Please wait and try again.", status=429,
                         headers={"Content-Type": "text/plain", "Set-Cookie": clear_cookie, **_CORS})
-    callback_url = urlparse(config[2])
-    request_url = urlparse(req.url)
-    if (request_url.scheme, request_url.netloc) != (callback_url.scheme, callback_url.netloc):
-        return err("Google callback origin mismatch", 400)
     if (len(cookie_parts) != 4 or not state or not code
             or not _hmac.compare_digest(cookie_parts[0], state)):
         return Response("Invalid or expired Google sign-in request. Please try again.", status=400,
@@ -2157,8 +2167,16 @@ async def api_google_oauth_callback(req, env):
                 await encrypt_aes(username, enc), await encrypt_aes(email, enc),
                 hash_password(_base64url_encode(os.urandom(48)), username), await encrypt_aes("member", enc),
                 sub_hash, await encrypt_aes(claims["sub"], enc)).run()
+            try:
+                await _ensure_user_profile(env, uid, enc, referred_by_user_id)
+            except Exception:
+                # Let signup retry with the referral instead of finding a partial account.
+                try:
+                    await env.DB.prepare("DELETE FROM users WHERE id=?").bind(uid).run()
+                except Exception as cleanup_exc:
+                    await capture_exception(cleanup_exc, req, env, "api_google_oauth_callback.rollback_signup")
+                raise
             await _seed_notification_preferences(env, uid)
-            await _ensure_user_profile(env, uid, enc, referred_by_user_id)
             row = SimpleNamespace(id=uid, username=await encrypt_aes(username, enc),
                                   name=await encrypt_aes((claims.get("name") or username)[:160], enc),
                                   role=await encrypt_aes("member", enc))

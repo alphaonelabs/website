@@ -95,7 +95,7 @@ class TestGoogleOAuthCallback:
         monkeypatch.setattr(worker.js, "fetch", unexpected_fetch, raising=False)
         req = MockRequest(
             url="http://localhost:8787/api/auth/google/callback?code=auth-code&state=attacker",
-            headers={"Cookie": f"{worker._GOOGLE_OAUTH_COOKIE}=expected.verifier.nonce",
+            headers={"Cookie": _cookie(),
                      "CF-Connecting-IP": "127.0.0.1"},
         )
         response = await worker.api_google_oauth_callback(req, _env())
@@ -263,8 +263,10 @@ class TestGoogleOAuthCallback:
         response = await worker.api_google_oauth_callback(req, _env(db))
         assert response.status == 409
 
-    @pytest.mark.parametrize("referral", ["", "INVITE", "INVALID"])
-    async def test_creates_new_verified_account(self, monkeypatch, referral):
+    @pytest.mark.parametrize(("referral", "profile_fails"), [
+        ("", False), ("INVITE", False), ("INVALID", False), ("INVITE", True),
+    ])
+    async def test_creates_new_verified_account(self, monkeypatch, referral, profile_fails):
         identity = {"sub": "new-google-subject", "email": "newperson@example.com",
                     "email_verified": True, "name": "New Person"}
 
@@ -287,10 +289,12 @@ class TestGoogleOAuthCallback:
                 stmt = super().prepare(sql)
                 if sql.startswith("INSERT INTO users"):
                     self.insert_stmt = stmt
+                if sql.startswith("DELETE FROM users"):
+                    self.delete_stmt = stmt
                 return stmt
 
         from unittest.mock import AsyncMock
-        profile = AsyncMock()
+        profile = AsyncMock(side_effect=RuntimeError("profile write failed") if profile_fails else None)
         monkeypatch.setattr(worker, "_ensure_user_profile", profile)
         monkeypatch.setattr(worker, "_referrer_user_id_for_code", AsyncMock(return_value="referrer" if referral == "INVITE" else ""))
         db = RecordingDB()
@@ -303,6 +307,13 @@ class TestGoogleOAuthCallback:
         if referral == "INVALID":
             assert response.status == 400
             assert not any(sql.startswith("INSERT INTO users") for sql in db.queries)
+            return
+        if profile_fails:
+            assert response.status == 500
+            assert "Location" not in response.headers
+            assert profile.call_args.args[3] == "referrer"
+            db.delete_stmt.bind.assert_called_once_with(db.insert_stmt.bind.call_args.args[0])
+            db.delete_stmt.bind.return_value.run.assert_awaited_once()
             return
         assert response.status == 302
         assert profile.call_args.args[3] == ("referrer" if referral else "")
@@ -322,6 +333,22 @@ async def test_rejects_wrong_origin(origin):
         MockRequest(url=origin + "/api/auth/google?transaction=" + "a" * 64), _env())
     assert response.status == 400
     assert "Set-Cookie" not in response.headers
+
+
+async def test_equivalent_origin_keeps_configured_redirect_uri():
+    env = _env()
+    env.GOOGLE_REDIRECT_URI = "https://LEARN.example:443/api/auth/google/callback"
+    headers = {"CF-Connecting-IP": "127.0.0.1"}
+    start = await worker.api_google_oauth_start(MockRequest(
+        url="https://learn.example/api/auth/google?transaction=" + "a" * 64, headers=headers), env)
+    assert start.status == 302
+    assert parse_qs(urlparse(start.headers["Location"]).query)["redirect_uri"] == [env.GOOGLE_REDIRECT_URI]
+
+    callback = await worker.api_google_oauth_callback(MockRequest(
+        url="https://learn.example/api/auth/google/callback?state=state&code=code",
+        headers={**headers, "Cookie": _cookie(expires=time.time() - 1)}), env)
+    assert callback.status == 400
+    assert "Max-Age=0" in callback.headers["Set-Cookie"]
 
 
 async def test_expired_flow_does_not_contact_google(monkeypatch):
@@ -375,3 +402,34 @@ async def test_account_deletion_clears_google_identity():
     assert response.status == 200
     sql = next(call.args[0] for call in env.DB.prepare.call_args_list if call.args[0].startswith("UPDATE users"))
     assert "google_sub_hash=NULL,google_sub=NULL" in sql
+
+
+def test_google_button_starts_transaction_when_referral_input_is_absent():
+    import subprocess
+
+    page = (Path(__file__).parents[1] / "public/login.html").read_text()
+    assert page.count('<button type="button" data-google-auth ') == 2
+    assert 'href="/api/auth/google"' not in page
+    handler = page[page.index("document.querySelectorAll('button[data-google-auth]')"):
+                   page.index("// OAuth returns the short-lived")]
+    script = """
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+for (const referral of [null, {value: ' INVITE '}]) {
+    let pending, target;
+    vm.runInNewContext(HANDLER, {
+        document: {
+            querySelectorAll: () => [{addEventListener: (_event, click) => click()}],
+            getElementById: () => referral,
+        },
+        localStorage: {getItem: () => null},
+        sessionStorage: {setItem: (_key, value) => { pending = JSON.parse(value); }},
+        crypto: require('node:crypto').webcrypto, URLSearchParams,
+        window: {location: {assign: url => { target = new URL(url, 'https://learn.example'); }}},
+    });
+    assert.match(pending.transaction, /^[a-f0-9]{64}$/);
+    assert.equal(target.searchParams.get('transaction'), pending.transaction);
+    assert.equal(target.searchParams.get('referral_code'), referral ? 'INVITE' : null);
+}
+"""
+    subprocess.run(["node", "-e", "const HANDLER=" + json.dumps(handler) + ";" + script], check=True)
