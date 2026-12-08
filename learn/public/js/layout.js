@@ -78,7 +78,7 @@ function updateDarkModeIcon() {
     const isDark = document.documentElement.classList.contains('dark');
     const icon = document.getElementById('darkModeIcon');
     const iconMobile = document.getElementById('darkModeIconMobile');
-    
+
     if (icon) {
         icon.className = isDark ? 'fas fa-sun' : 'fas fa-moon';
         icon.title = isDark ? 'Switch to Light Mode' : 'Switch to Dark Mode';
