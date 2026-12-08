@@ -46,6 +46,10 @@
     let t;
     return function (e) { clearTimeout(t); t = setTimeout(function () { fn(e); }, ms); };
   }
+  function slug(s) {
+    return String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'export';
+  }
+  const EXPORT_BTN = '<i class="fas fa-file-csv mr-2" aria-hidden="true"></i>Export CSV';
 
   async function api(path, opts) {
     opts = opts || {};
@@ -58,9 +62,13 @@
     return body;
   }
 
-  async function download(url, name) {
+    async function download(url, name) {
     const res = await fetch(url, { headers: { Authorization: 'Bearer ' + token } });
-    if (!res.ok) throw new Error('Download failed');
+    if (!res.ok) {
+      let m = 'Download failed';
+      try { m = (await res.json()).error || m; } catch (e) { /* not json */ }
+      throw new Error(m);
+    }
     const href = URL.createObjectURL(await res.blob());
     const a = document.createElement('a');
     a.href = href; a.download = name;
@@ -196,7 +204,9 @@
       view.innerHTML =
         '<div class="flex flex-wrap items-start justify-between gap-3 mb-6"><div><h1 class="text-3xl font-extrabold">' + esc(act.title) + '</h1>' +
         '<p class="text-sm text-gray-500 dark:text-gray-400">Assessment overview</p></div>' +
-        '<a href="/assessments?activity=' + encodeURIComponent(act.id) + '" class="' + BTN_GHOST + '"><i class="fas fa-pen mr-2" aria-hidden="true"></i>Edit assessments</a></div>' +
+        '<div class="flex flex-wrap gap-2">' +
+        '<button type="button" data-act="export" data-kind="activity" data-id="' + esc(act.id) + '" data-name="' + esc(slug(act.title) + '-gradebook.csv') + '" class="' + BTN_GHOST + '">' + EXPORT_BTN + '</button>' +
+        '<a href="/assessments?activity=' + encodeURIComponent(act.id) + '" class="' + BTN_GHOST + '"><i class="fas fa-pen mr-2" aria-hidden="true"></i>Edit assessments</a></div></div>' +
         statGrid([
           statCard('Assessments', actCache.items.length, 'fa-clipboard-check'),
           statCard('Awaiting grading', sum('awaiting_grading'), 'fa-hourglass-half', 'text-amber-500'),
@@ -275,7 +285,8 @@
         bar('Submission rate', s.submitted_students, s.enrolled) +
         bar('Grading progress', s.graded, s.graded + s.awaiting_grading, 'bg-green-500') +
         bar('Pass rate (of decided)', s.passed, s.passed + s.failed, 'bg-teal-500') + '</div>' +
-        '<h2 class="text-xl font-bold mb-3">Students</h2>' +
+        '<div class="flex flex-wrap items-center justify-between gap-3 mb-3"><h2 class="text-xl font-bold">Students</h2>' +
+        '<button type="button" data-act="export" data-kind="assessment" data-id="' + esc(a.id) + '" data-name="' + esc(slug(a.title) + '-grades.csv')+ '" class="' + BTN_GHOST + '">' + EXPORT_BTN + '</button></div>' +
         '<div class="flex flex-wrap gap-3 mb-4"><label class="sr-only" for="ro-q">Search students</label>' +
         '<input id="ro-q" type="search" placeholder="Search students" class="' + INPUT + ' w-full sm:w-64">' +
         '<label class="sr-only" for="ro-state">Filter by status</label><select id="ro-state" class="' + INPUT + '">' +
@@ -374,6 +385,21 @@
         await download('/api/assessments/' + encodeURIComponent(btn.getAttribute('data-aid')) + '/submissions/' + encodeURIComponent(sid) + '/file', btn.getAttribute('data-name'));
         return;
       }
+
+      if (act === 'export') {
+        const kind = btn.getAttribute('data-kind'), eid = encodeURIComponent(btn.getAttribute('data-id'));
+        let url = kind === 'activity' ? '/api/activities/' + eid + '/export.csv' : '/api/assessments/' + eid + '/export.csv';
+        if (kind === 'assessment') {
+          const qs = new URLSearchParams();
+          if (ui.q) qs.set('q', ui.q);
+          if (ui.state) qs.set('state', ui.state);
+          if (qs.toString()) url += '?' + qs.toString();
+        }
+        btn.disabled = true;
+        try { await download(url, btn.getAttribute('data-name')); } finally { btn.disabled = false; }
+        return;
+      }
+
       const feedback = $('fb-' + sid).value;
       const payload = { action: act, feedback: feedback };
       if (act === 'grade') {

@@ -6027,6 +6027,46 @@ _ACTIVITY_STAT_COLS = (
     "   JOIN assessments x ON x.id=s.assessment_id WHERE x.activity_id=a.id AND x.status='published') AS submitted_pairs"
 )
 
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_STATE_LABELS = {
+    "not_started": "Not submitted",
+    "pending": "Awaiting grading",
+    "passed": "Passed",
+    "failed": "Failed",
+    "returned": "Returned for revision",
+}
+
+
+def _csv_cell(value) -> str:
+    """One CSV cell: quoted when needed, and neutralised against spreadsheet formula injection."""
+    if value is None:
+        return ""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return str(value)
+    if isinstance(value, bool):
+        return "Yes" if value else "No"
+    text = str(value)
+    if text and text[0] in _CSV_FORMULA_PREFIXES:
+        text = "'" + text
+    if any(ch in text for ch in (",", '"', "\n", "\r")):
+        text = '"' + text.replace('"', '""') + '"'
+    return text
+
+
+def _csv_response(filename: str, header: list, rows: list):
+    lines = [",".join(_csv_cell(c) for c in header)]
+    lines += [",".join(_csv_cell(c) for c in row) for row in rows]
+    body = "\ufeff" + "\r\n".join(lines) + "\r\n"
+    return Response(
+        body,
+        headers={
+            "Content-Type": "text/csv; charset=utf-8",
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+            **_CORS,
+        },
+    )
 
 async def api_instructor_overview(req, env):
     """GET /api/instructor/overview?q=&page=&page_size= — dashboard cards + paginated activity rows."""
@@ -6122,19 +6162,9 @@ async def api_assessment_analytics(req, env, assessment_id: str):
         "stats": stats.get(row.id),
     })
 
-
-async def api_assessment_roster(req, env, assessment_id: str):
-    """GET /api/assessments/:id/roster?state=&q=&page=&page_size= — one row per enrolled learner."""
-    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
-    row, _h, error_resp = await _assessment_access(env, user, assessment_id, require_host=True)
-    if error_resp:
-        return error_resp
-    params = parse_qs(urlparse(req.url).query)
-    page, size = _page_args(params)
-    state_filter = (params.get("state") or [""])[0]
-    needle = (params.get("q") or [""])[0].strip().lower()
+async def _roster_students(env, row, needle: str = "", state_filter: str = "") -> list:
+    """One entry per enrolled learner, sorted for review. Shared by the roster API and the CSV export."""
     enc = env.ENCRYPTION_KEY
-
     enr = await env.DB.prepare(
         "SELECT e.user_id,u.name AS name_enc FROM enrollments e JOIN users u ON u.id=e.user_id"
         " WHERE e.activity_id=? AND e.status IN ('active','completed') AND e.user_id<>? LIMIT 2000"
@@ -6142,7 +6172,7 @@ async def api_assessment_roster(req, env, assessment_id: str):
     sres = await env.DB.prepare(
         "SELECT id,user_id,attempt_no,status,score,max_score,percent,is_late,submitted_at,graded_at"
         " FROM assessment_submissions WHERE assessment_id=? ORDER BY attempt_no ASC LIMIT 20000"
-    ).bind(assessment_id).all()
+    ).bind(row.id).all()
     by_user = {}
     for s in sres.results or []:
         by_user.setdefault(s.user_id, []).append(s)
@@ -6176,14 +6206,115 @@ async def api_assessment_roster(req, env, assessment_id: str):
         })
     order = {"pending": 0, "returned": 1, "failed": 2, "not_started": 3, "passed": 4}
     students.sort(key=lambda s: (order[s["state"]], s["learner_name"].lower()))
-    total = len(students)
+    return students
+
+async def api_assessment_roster(req, env, assessment_id: str):
+    """GET /api/assessments/:id/roster?state=&q=&page=&page_size= — one row per enrolled learner."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    row, _h, error_resp = await _assessment_access(env, user, assessment_id, require_host=True)
+    if error_resp:
+        return error_resp
+    params = parse_qs(urlparse(req.url).query)
+    page, size = _page_args(params)
+    state_filter = (params.get("state") or [""])[0]
+    needle = (params.get("q") or [""])[0].strip().lower()
+
+    students = await _roster_students(env, row, needle, state_filter)
     start = (page - 1) * size
     return json_resp({
         "assessment_id": assessment_id,
         "students": students[start:start + size],
-        "pagination": _pagination(page, size, total),
-        **_pagination(page, size, total),
+        "pagination": _pagination(page, size, len(students)),
+        **_pagination(page, size, len(students)),
     })
+
+async def api_export_assessment_csv(req, env, assessment_id: str):
+    """GET /api/assessments/:id/export.csv[?state=&q=] — roster for one assessment (host only)."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    row, _h, error_resp = await _assessment_access(env, user, assessment_id, require_host=True)
+    if error_resp:
+        return error_resp
+    params = parse_qs(urlparse(req.url).query)
+    state_filter = (params.get("state") or [""])[0]
+    needle = (params.get("q") or [""])[0].strip().lower()
+
+    students = await _roster_students(env, row, needle, state_filter)
+    header = ["Learner", "Status", "Attempts used", "Latest attempt", "Marks", "Max marks",
+              "Percent", "Late", "Resubmission", "Submitted at (UTC)", "Graded at (UTC)"]
+    rows = [[
+        s["learner_name"],
+        _STATE_LABELS.get(s["state"], s["state"]),
+        s["attempts_used"],
+        s["latest_status"] or "",
+        s["score"],
+        s["max_score"] if s["latest_status"] else None,
+        s["percent"],
+        bool(s["is_late"]) if s["latest_status"] else None,
+        bool(s["is_resubmission"]) if s["latest_status"] else None,
+        s["submitted_at"] or "",
+        s["graded_at"] or "",
+    ] for s in students]
+    today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+    return _csv_response(f"{_safe_filename(row.title)}-{today}.csv", header, rows)
+
+
+async def api_export_activity_csv(req, env, activity_ref: str):
+    """GET /api/activities/:id/export.csv — gradebook: one row per learner, columns per published assessment."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    act, error_resp = await _require_activity_host(env, user, activity_ref)
+    if error_resp:
+        return error_resp
+
+    ares = await env.DB.prepare(
+        "SELECT id,title,is_mandatory,pass_mark FROM assessments"
+        " WHERE activity_id=? AND status='published' ORDER BY display_order ASC, created_at ASC LIMIT 100"
+    ).bind(act.id).all()
+    assessments = list(ares.results or [])
+    if not assessments:
+        return err("This activity has no published assessments to export")
+
+    enr = await env.DB.prepare(
+        "SELECT e.user_id,u.name AS name_enc FROM enrollments e JOIN users u ON u.id=e.user_id"
+        " WHERE e.activity_id=? AND e.status IN ('active','completed') AND e.user_id<>? LIMIT 2000"
+    ).bind(act.id, act.host_id).all()
+    sres = await env.DB.prepare(
+        "SELECT s.assessment_id,s.user_id,s.attempt_no,s.status,s.percent"
+        " FROM assessment_submissions s JOIN assessments a ON a.id=s.assessment_id"
+        " WHERE a.activity_id=? AND a.status='published' LIMIT 20000"
+    ).bind(act.id).all()
+    by = {}
+    for s in sres.results or []:
+        by.setdefault((s.assessment_id, s.user_id), []).append(s)
+
+    enc = env.ENCRYPTION_KEY
+    learners = []
+    for e in enr.results or []:
+        name = await decrypt_aes(e.name_enc or "", enc)
+        learners.append((e.user_id, name if name and name != "[decryption error]" else "Learner"))
+    learners.sort(key=lambda t: t[1].lower())
+
+    header = ["Learner"]
+    for a in assessments:
+        header += [f"{a.title} (status)", f"{a.title} (best %)"]
+    header += ["Mandatory passed", "Mandatory total", "All mandatory passed"]
+
+    mandatory_total = sum(1 for a in assessments if bool(getattr(a, "is_mandatory", 1)))
+    rows = []
+    for uid, name in learners:
+        cells = [name]
+        passed_mandatory = 0
+        for a in assessments:
+            subs = by.get((a.id, uid), [])
+            state = _student_state(subs, a.pass_mark)
+            graded = [float(s.percent) for s in subs if s.status == "graded" and s.percent is not None]
+            cells += [_STATE_LABELS.get(state, state), max(graded) if graded else None]
+            if state == "passed" and bool(getattr(a, "is_mandatory", 1)):
+                passed_mandatory += 1
+        cells += [passed_mandatory, mandatory_total, passed_mandatory == mandatory_total]
+        rows.append(cells)
+
+    today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+    return _csv_response(f"{_safe_filename(act.title)}-gradebook-{today}.csv", header, rows)
 
 LEGACY_FEATURE_GROUPS = {
     "community": {
@@ -10398,6 +10529,14 @@ async def _dispatch(request, env):
         m_assess_roster = re.fullmatch(r"/api/assessments/([A-Za-z0-9_-]+)/roster", path)
         if m_assess_roster and method == "GET":
             return await api_assessment_roster(request, env, m_assess_roster.group(1))
+
+        m_assess_csv = re.fullmatch(r"/api/assessments/([A-Za-z0-9_-]+)/export\.csv", path)
+        if m_assess_csv and method == "GET":
+            return await api_export_assessment_csv(request, env, m_assess_csv.group(1))
+
+        m_act_csv = re.fullmatch(r"/api/activities/([A-Za-z0-9_-]+)/export\.csv", path)
+        if m_act_csv and method == "GET":
+            return await api_export_activity_csv(request, env, m_act_csv.group(1))
     
         if path == "/api/init" and method == "POST":
             try:

@@ -425,6 +425,8 @@ class TestRouting:
         ("GET", "/api/activities/act-1/assessment-stats"),
         ("GET", "/api/assessments/as-1/analytics"),
         ("GET", "/api/assessments/as-1/roster"),
+        ("GET", "/api/assessments/as-1/export.csv"),
+        ("GET", "/api/activities/act-1/export.csv"),
     ])
     async def test_routes_exist_and_require_auth(self, method, path):
         req = MockRequest(
@@ -764,3 +766,56 @@ class TestAnalytics:
         data = _parse(await worker.api_assessment_roster(req, env, "as-1"))
         assert data["pagination"]["total"] == 1 and data["students"][0]["learner_name"] == "Ada"
         assert data["students"][0]["is_late"] is True
+
+class TestCsvExport:
+    def test_cell_escaping(self):
+        c = worker._csv_cell
+        assert c("=cmd|' /C calc'!A0").startswith("'=")
+        assert c("+1") == "'+1" and c("@SUM(A1)") == "'@SUM(A1)"
+        assert c("a,b") == '"a,b"'
+        assert c('say "hi"') == '"say ""hi"""'
+        assert c(5) == "5" and c(-3) == "-3" and c(80.0) == "80.0"
+        assert c(None) == "" and c(True) == "Yes" and c(False) == "No"
+
+    def _req(self, path, token):
+        return MockRequest(method="GET", url="http://localhost" + path, headers=_auth(token))
+
+    async def test_assessment_export(self):
+        enrolled = [MockRow(user_id="u1", name_enc=_enc("Ada")), MockRow(user_id="u2", name_enc=_enc("=1+1"))]
+        subs = [MockRow(id="s1", user_id="u1", attempt_no=1, status="graded", score=80, max_score=100,
+                        percent=80.0, is_late=0, submitted_at="2030-01-01 10:00:00", graded_at="2030-01-02 09:00:00")]
+        env = make_env(db=MockDB([make_stmt(first=_assessment_row()), make_stmt(all_results=enrolled),
+                                  make_stmt(all_results=subs)]))
+        r = await worker.api_export_assessment_csv(
+            self._req("/api/assessments/as-1/export.csv", _token()), env, "as-1")
+        assert r.status == 200
+        assert r.headers["Content-Type"].startswith("text/csv")
+        assert ".csv" in r.headers["Content-Disposition"]
+        assert r.body.startswith("\ufeffLearner,Status")
+        assert "Ada,Passed,1,graded,80,100,80.0,No,No," in r.body
+        assert "'=1+1" in r.body                      # formula neutralised
+        assert "Not submitted" in r.body
+
+    async def test_assessment_export_forbidden_for_learner(self):
+        env = make_env(db=MockDB([make_stmt(first=_assessment_row())]))
+        r = await worker.api_export_assessment_csv(
+            self._req("/api/assessments/as-1/export.csv", _token(uid="learner", role="member")), env, "as-1")
+        assert r.status == 403
+
+    async def test_activity_gradebook(self):
+        assessments = [MockRow(id="as-1", title="Essay", is_mandatory=1, pass_mark=60)]
+        enrolled = [MockRow(user_id="u1", name_enc=_enc("Ada"))]
+        subs = [MockRow(assessment_id="as-1", user_id="u1", attempt_no=1, status="graded", percent=80.0)]
+        env = make_env(db=MockDB([make_stmt(first=ACT), make_stmt(all_results=assessments),
+                                  make_stmt(all_results=enrolled), make_stmt(all_results=subs)]))
+        r = await worker.api_export_activity_csv(
+            self._req("/api/activities/act-1/export.csv", _token()), env, "act-1")
+        assert r.status == 200
+        assert "Essay (status),Essay (best %)" in r.body
+        assert "Ada,Passed,80.0,1,1,Yes" in r.body
+
+    async def test_activity_gradebook_needs_published_assessments(self):
+        env = make_env(db=MockDB([make_stmt(first=ACT), make_stmt(all_results=[])]))
+        r = await worker.api_export_activity_csv(
+            self._req("/api/activities/act-1/export.csv", _token()), env, "act-1")
+        assert r.status == 400
