@@ -1,6 +1,6 @@
 <!-- ===== HEADER (Alpha One Labs design system v2: matches <a1-header>) ===== -->
 <header class="a1n fixed top-0 left-0 z-50 w-full">
-    <style>
+  <style>
     .a1n { --n-bg: var(--a1-bg, #fff); --n-fg: var(--a1-text, #101010); --n-muted: var(--a1-text-muted, #4a4a4a); --n-soft: var(--a1-border, #d8d8d8); --n-hard: var(--a1-border-strong, #101010); --n-hover: var(--a1-surface-raised, #f5f5f5); --n-gold: var(--a1-accent-fill, #d4af37); --n-gold-hi: var(--a1-gold-hover, #f0c658);
       background: var(--n-bg); color: var(--n-fg); border-bottom: 1px solid var(--n-soft); font-family: var(--a1-font-body, Inter, system-ui, sans-serif); }
     html.dark .a1n { --n-bg: #000; --n-fg: #fafafa; --n-muted: #c6c6c6; --n-soft: #383838; --n-hard: #e1e1e1; --n-hover: #161616; --n-gold: #e1b746; --n-gold-hi: #f3cc61; }
@@ -75,193 +75,132 @@
       .a1n__bar { gap: 10px; }
     }
     @media (max-width: 359px) { .a1n__word { font-size: 19px; } .a1n__brand { gap: 8px; } .a1n__brand img { width: 28px; } }
-    </style>
-    <div class="a1n__bar">
-        <a href="/" class="a1n__brand" aria-label="Alpha One Labs home">
-            <img src="/images/logo.svg" alt="" width="34" height="38">
-            <span class="a1n__word">Alpha One Labs</span>
-        </a>
-        <span class="a1n__divider" aria-hidden="true"></span>
-        <nav class="a1n__nav" aria-label="Primary navigation">
-            <a href="/activity" class="nav-link">Activities</a>
-            <a href="/classroom_poc?autojoin=1&amp;room=lobby" class="nav-link">Classroom</a>
-            <a href="/teach" class="nav-link">Teach</a>
-            <a href="/forum" class="nav-link">Community</a>
-            <a href="/about" class="nav-link">About</a>
-        </nav>
-        <div class="a1n__end">
-            <a1-sites></a1-sites>
-            <details class="a1n__search a1n__hide-sm">
-                <summary class="a1n__icon"
-                         aria-label="Search activities"
-                         title="Search"
-                         onclick="setTimeout(function(){var i=document.getElementById('site-search');if(i)i.focus();},30)">
-                    <i class="fas fa-search" aria-hidden="true"></i>
-                </summary>
-                <div class="a1n__search-panel">
-                    <form action="/activity" method="get" role="search">
-                        <label class="sr-only" for="site-search">Search activities</label>
-                        <input id="site-search"
-                               type="text"
-                               name="q"
-                               placeholder="What do you want to learn?">
-                        <button type="submit" class="a1n__btn a1n__btn--gold" aria-label="Search">Search</button>
-                    </form>
-                </div>
-            </details>
-            <a href="/cart"
-               id="cart-nav-link"
-               class="hidden a1n__icon a1n__hide-sm"
-               aria-label="Cart"
-               title="Cart">
-                <i class="fa-solid fa-shopping-cart" aria-hidden="true"></i>
-                <span id="cart-count-badge" class="hidden a1n__badge a1n__badge--gold"></span>
-            </a>
-            <a href="/notifications"
-               id="notif-bell-link"
-               class="hidden a1n__icon a1n__hide-sm"
-               aria-label="Notifications"
-               title="Notifications">
-                <i class="fas fa-bell" aria-hidden="true"></i>
-                <span id="notif-unread-badge" class="hidden a1n__badge a1n__badge--red"></span>
-            </a>
-            <button type="button"
-                    class="a1n__icon"
-                    title="Toggle light and dark theme"
-                    aria-label="Toggle light and dark theme"
-                    onclick="toggleDarkMode()">
-                <i id="darkModeIcon" class="fas fa-moon" aria-hidden="true"></i>
-            </button>
-            <div id="auth-not-logged-in"
-                 class="a1n__hide-sm"
-                 style="display:flex;
-                        align-items:center;
-                        gap:6px">
-                <a href="/login" class="a1n__btn">Sign in</a>
-            </div>
-            <div id="auth-logged-in"
-                 class="hidden a1n__hide-sm"
-                 style="align-items:center">
-                <div class="relative">
-                    <button type="button"
-                            onclick="toggleProfileDropdown()"
-                            class="a1n__user"
-                            aria-label="Open profile menu"
-                            aria-haspopup="true">
-                        <span id="profile-avatar" class="a1n__avatar"></span>
-                        <span id="profile-greeting"
-                              style="overflow:hidden;
-                                     text-overflow:ellipsis;
-                                     white-space:nowrap"></span>
-                        <i class="fas fa-chevron-down" style="font-size:10px" aria-hidden="true"></i>
-                    </button>
-                    <div id="profile-dropdown" class="hidden a1n__menu">
-                        <div class="a1n__menu-head">
-                            <div class="a1n__avatar" style="width:36px;height:36px">
-                                <span id="dropdown-avatar-initials"></span>
-                                <img id="dropdown-avatar-img"
-                                     class="hidden w-full h-full object-cover"
-                                     alt="" />
-                            </div>
-                            <div style="min-width:0">
-                                <p id="dropdown-username"
-                                   style="font-weight:700;
-                                          font-size:14px;
-                                          overflow:hidden;
-                                          text-overflow:ellipsis;
-                                          white-space:nowrap"></p>
-                                <p id="dropdown-user-role"
-                                   class="a1n__muted"
-                                   style="text-transform:capitalize"></p>
-                            </div>
-                        </div>
-                        <a href="/dashboard"><i class="fas fa-tachometer-alt" aria-hidden="true"></i>Dashboard</a>
-                        <a href="/profile"><i class="fas fa-user" aria-hidden="true"></i>Profile</a>
-                        <a id="dropdown-view-profile-link" href="/users.html"><i class="fas fa-id-badge" aria-hidden="true"></i>My Public Profile</a>
-                        <a href="/notification-preferences"><i class="fas fa-sliders" aria-hidden="true"></i>Notifications</a>
-                        <button type="button" onclick="logout()" class="a1n__logout">
-                            <i class="fas fa-sign-out-alt" aria-hidden="true"></i>Logout
-                        </button>
-                    </div>
-                </div>
-            </div>
-            <a href="/activity" class="a1n__btn a1n__btn--gold a1n__hide-sm">Explore Activities <span aria-hidden="true">&#8599;</span></a>
-            <button type="button"
-                    class="a1n__icon a1n__burger"
-                    onclick="toggleMobileMenu()"
-                    aria-label="Open menu"
-                    aria-expanded="false"
-                    aria-controls="mobile-menu">
-                <i class="fas fa-bars" aria-hidden="true"></i>
-            </button>
+  </style>
+
+  <div class="a1n__bar">
+    <a href="/" class="a1n__brand" aria-label="Alpha One Labs home">
+      <img src="/images/logo.svg" alt="" width="34" height="38">
+      <span class="a1n__word">Alpha One Labs</span>
+    </a>
+    <span class="a1n__divider" aria-hidden="true"></span>
+
+    <nav class="a1n__nav" aria-label="Primary navigation">
+      <a href="/activity" class="nav-link">Activities</a>
+      <a href="/classroom_poc?autojoin=1&amp;room=lobby" class="nav-link">Classroom</a>
+      <a href="/teach" class="nav-link">Teach</a>
+      <a href="/forum" class="nav-link">Community</a>
+      <a href="/about" class="nav-link">About</a>
+    </nav>
+
+    <div class="a1n__end">
+      <a1-sites></a1-sites>
+      <details class="a1n__search a1n__hide-sm">
+        <summary class="a1n__icon" aria-label="Search activities" title="Search" onclick="setTimeout(function(){var i=document.getElementById('site-search');if(i)i.focus();},30)"><i class="fas fa-search" aria-hidden="true"></i></summary>
+        <div class="a1n__search-panel">
+          <form action="/activity" method="get" role="search">
+            <label class="sr-only" for="site-search">Search activities</label>
+            <input id="site-search" type="text" name="q" placeholder="What do you want to learn?">
+            <button type="submit" class="a1n__btn a1n__btn--gold" aria-label="Search">Search</button>
+          </form>
         </div>
-    </div>
-    <div id="mobile-menu" class="hidden mobile-menu-content">
-        <div class="a1n__drawer">
-            <form action="/activity" method="get" role="search">
-                <label class="sr-only" for="mobile-site-search">Search activities</label>
-                <input id="mobile-site-search"
-                       type="text"
-                       name="q"
-                       placeholder="Search activities">
-                <button type="submit" class="a1n__btn" aria-label="Search">
-                    <i class="fas fa-search" aria-hidden="true"></i>
-                </button>
-            </form>
-            <nav class="a1n__drawer-nav" aria-label="Primary navigation (mobile)">
-                <a href="/activity" class="nav-link">Activities</a>
-                <a href="/classroom_poc?autojoin=1&amp;room=lobby" class="nav-link">Classroom</a>
-                <a href="/teach" class="nav-link">Teach</a>
-                <a href="/forum" class="nav-link">Community</a>
-                <a href="/about" class="nav-link">About</a>
-            </nav>
-            <a1-sites inline></a1-sites>
-            <div class="a1n__drawer-sub">
-                <a href="/requests?kind=learn"><i class="fas fa-graduation-cap" aria-hidden="true"></i>Learn requests</a>
-                <a href="/requests?kind=teach"><i class="fas fa-chalkboard-user" aria-hidden="true"></i>Teach requests</a>
-                <a href="/waiting-rooms"><i class="fas fa-door-open" aria-hidden="true"></i>Waiting rooms</a>
-                <a href="/cart"><i class="fas fa-shopping-cart" aria-hidden="true"></i>Cart</a>
-                <a href="#site-footer"><i class="fas fa-compass" aria-hidden="true"></i>All site links</a>
-                <button type="button" onclick="toggleDarkMode()">
-                    <i id="darkModeIconMobile" class="fas fa-moon" aria-hidden="true"></i>Light / dark
-                </button>
+      </details>
+
+      <a href="/cart" id="cart-nav-link" class="hidden a1n__icon a1n__hide-sm" aria-label="Cart" title="Cart">
+        <i class="fa-solid fa-shopping-cart" aria-hidden="true"></i>
+        <span id="cart-count-badge" class="hidden a1n__badge a1n__badge--gold"></span>
+      </a>
+      <a href="/notifications" id="notif-bell-link" class="hidden a1n__icon a1n__hide-sm" aria-label="Notifications" title="Notifications">
+        <i class="fas fa-bell" aria-hidden="true"></i>
+        <span id="notif-unread-badge" class="hidden a1n__badge a1n__badge--red"></span>
+      </a>
+      <button type="button" class="a1n__icon" title="Toggle light and dark theme" aria-label="Toggle light and dark theme" onclick="toggleDarkMode()">
+        <i id="darkModeIcon" class="fas fa-moon" aria-hidden="true"></i>
+      </button>
+
+      <div id="auth-not-logged-in" class="a1n__hide-sm" style="display:flex;align-items:center;gap:6px">
+        <a href="/login" class="a1n__btn">Sign in</a>
+      </div>
+
+      <div id="auth-logged-in" class="hidden a1n__hide-sm" style="align-items:center">
+        <div class="relative">
+          <button type="button" onclick="toggleProfileDropdown()" class="a1n__user" aria-label="Open profile menu" aria-haspopup="true">
+            <span id="profile-avatar" class="a1n__avatar"></span>
+            <span id="profile-greeting" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>
+            <i class="fas fa-chevron-down" style="font-size:10px" aria-hidden="true"></i>
+          </button>
+          <div id="profile-dropdown" class="hidden a1n__menu">
+            <div class="a1n__menu-head">
+              <div class="a1n__avatar" style="width:36px;height:36px">
+                <span id="dropdown-avatar-initials"></span>
+                <img id="dropdown-avatar-img" class="hidden w-full h-full object-cover" alt="" />
+              </div>
+              <div style="min-width:0">
+                <p id="dropdown-username" style="font-weight:700;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></p>
+                <p id="dropdown-user-role" class="a1n__muted" style="text-transform:capitalize"></p>
+              </div>
             </div>
-            <div id="mobile-auth-not-logged-in" class="a1n__drawer-row">
-                <a href="/login" class="a1n__btn">Sign in</a>
-                <a href="/login?tab=register" class="a1n__btn">Create account</a>
-            </div>
-            <a href="/activity"
-               class="a1n__btn a1n__btn--gold"
-               style="min-height:44px">Explore Activities <span aria-hidden="true">&#8599;</span></a>
-            <div id="mobile-auth-logged-in" class="hidden a1n__drawer-user">
-                <div style="display:flex;align-items:center;gap:10px;padding:4px">
-                    <div class="a1n__avatar" style="width:34px;height:34px">
-                        <span id="mobile-avatar-initials"></span>
-                        <img id="mobile-avatar-img"
-                             class="hidden w-full h-full object-cover"
-                             alt="" />
-                    </div>
-                    <div style="min-width:0">
-                        <span id="mobile-profile-greeting"
-                              style="display:block;
-                                     font-weight:700;
-                                     overflow:hidden;
-                                     text-overflow:ellipsis;
-                                     white-space:nowrap"></span>
-                        <span id="mobile-user-role"
-                              class="a1n__muted"
-                              style="display:block;
-                                     text-transform:capitalize"></span>
-                    </div>
-                </div>
-                <a href="/dashboard"><i class="fas fa-tachometer-alt" aria-hidden="true"></i>Dashboard</a>
-                <a href="/profile"><i class="fas fa-user" aria-hidden="true"></i>Profile</a>
-                <a href="/notifications"><i class="fas fa-bell" aria-hidden="true"></i>Notifications</a>
-                <a id="mobile-view-profile-link" href="/users.html"><i class="fas fa-id-badge" aria-hidden="true"></i>My Public Profile</a>
-                <button type="button" onclick="logout()">
-                    <i class="fas fa-sign-out-alt" aria-hidden="true"></i>Logout
-                </button>
-            </div>
+            <a href="/dashboard"><i class="fas fa-tachometer-alt" aria-hidden="true"></i>Dashboard</a>
+            <a href="/profile"><i class="fas fa-user" aria-hidden="true"></i>Profile</a>
+            <a id="dropdown-view-profile-link" href="/users.html"><i class="fas fa-id-badge" aria-hidden="true"></i>My Public Profile</a>
+            <a href="/notification-preferences"><i class="fas fa-sliders" aria-hidden="true"></i>Notifications</a>
+            <button type="button" onclick="logout()" class="a1n__logout"><i class="fas fa-sign-out-alt" aria-hidden="true"></i>Logout</button>
+          </div>
         </div>
+      </div>
+
+      <a href="/activity" class="a1n__btn a1n__btn--gold a1n__hide-sm">Explore Activities <span aria-hidden="true">&#8599;</span></a>
+
+      <button type="button" class="a1n__icon a1n__burger" onclick="toggleMobileMenu()" aria-label="Open menu" aria-expanded="false" aria-controls="mobile-menu">
+        <i class="fas fa-bars" aria-hidden="true"></i>
+      </button>
     </div>
+  </div>
+
+  <div id="mobile-menu" class="hidden mobile-menu-content">
+    <div class="a1n__drawer">
+      <form action="/activity" method="get" role="search">
+        <label class="sr-only" for="mobile-site-search">Search activities</label>
+        <input id="mobile-site-search" type="text" name="q" placeholder="Search activities">
+        <button type="submit" class="a1n__btn" aria-label="Search"><i class="fas fa-search" aria-hidden="true"></i></button>
+      </form>
+      <nav class="a1n__drawer-nav" aria-label="Primary navigation (mobile)">
+        <a href="/activity" class="nav-link">Activities</a>
+        <a href="/classroom_poc?autojoin=1&amp;room=lobby" class="nav-link">Classroom</a>
+        <a href="/teach" class="nav-link">Teach</a>
+        <a href="/forum" class="nav-link">Community</a>
+        <a href="/about" class="nav-link">About</a>
+      </nav>
+      <a1-sites inline></a1-sites>
+      <div class="a1n__drawer-sub">
+        <a href="/requests?kind=learn"><i class="fas fa-graduation-cap" aria-hidden="true"></i>Learn requests</a>
+        <a href="/requests?kind=teach"><i class="fas fa-chalkboard-user" aria-hidden="true"></i>Teach requests</a>
+        <a href="/waiting-rooms"><i class="fas fa-door-open" aria-hidden="true"></i>Waiting rooms</a>
+        <a href="/cart"><i class="fas fa-shopping-cart" aria-hidden="true"></i>Cart</a>
+        <a href="#site-footer"><i class="fas fa-compass" aria-hidden="true"></i>All site links</a>
+        <button type="button" onclick="toggleDarkMode()"><i id="darkModeIconMobile" class="fas fa-moon" aria-hidden="true"></i>Light / dark</button>
+      </div>
+      <div id="mobile-auth-not-logged-in" class="a1n__drawer-row">
+        <a href="/login" class="a1n__btn">Sign in</a>
+        <a href="/login?tab=register" class="a1n__btn">Create account</a>
+      </div>
+      <a href="/activity" class="a1n__btn a1n__btn--gold" style="min-height:44px">Explore Activities <span aria-hidden="true">&#8599;</span></a>
+      <div id="mobile-auth-logged-in" class="hidden a1n__drawer-user">
+        <div style="display:flex;align-items:center;gap:10px;padding:4px">
+          <div class="a1n__avatar" style="width:34px;height:34px">
+            <span id="mobile-avatar-initials"></span>
+            <img id="mobile-avatar-img" class="hidden w-full h-full object-cover" alt="" />
+          </div>
+          <div style="min-width:0">
+            <span id="mobile-profile-greeting" style="display:block;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>
+            <span id="mobile-user-role" class="a1n__muted" style="display:block;text-transform:capitalize"></span>
+          </div>
+        </div>
+        <a href="/dashboard"><i class="fas fa-tachometer-alt" aria-hidden="true"></i>Dashboard</a>
+        <a href="/profile"><i class="fas fa-user" aria-hidden="true"></i>Profile</a>
+        <a href="/notifications"><i class="fas fa-bell" aria-hidden="true"></i>Notifications</a>
+        <a id="mobile-view-profile-link" href="/users.html"><i class="fas fa-id-badge" aria-hidden="true"></i>My Public Profile</a>
+        <button type="button" onclick="logout()"><i class="fas fa-sign-out-alt" aria-hidden="true"></i>Logout</button>
+      </div>
+    </div>
+  </div>
 </header>

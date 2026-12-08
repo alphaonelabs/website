@@ -35,24 +35,25 @@ Static HTML pages (public/) are served via Workers Sites (KV binding).
 """
 
 import base64
+import html as _html
 import datetime
 import hashlib
 import hmac as _hmac
-import html as _html
 import json
 import os
 import re
 import time
 import traceback
-import uuid
 from types import SimpleNamespace
 from typing import Any, Dict, Optional
-from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
+from urllib.parse import urlparse, parse_qs, urlencode, quote, unquote
+
+from workers import Response, DurableObject
 
 import js
-from js import WebSocketPair, WebSocketRequestResponsePair
 from pyodide.ffi import to_js
-from workers import DurableObject, Response
+from js import WebSocketPair, WebSocketRequestResponsePair
+import uuid
 
 _SENTRY_INITIALIZED = False
 _SENTRY_DSN: str = ""
@@ -71,7 +72,6 @@ def init_sentry(env):
     _SENTRY_INITIALIZED = True
     _SENTRY_DSN = getattr(env, "SENTRY_DSN", "") or ""
 
-
 def _redact_url(raw_url: str) -> str:
     """Remove secrets from URLs before logging or sending to Sentry."""
     try:
@@ -82,52 +82,50 @@ def _redact_url(raw_url: str) -> str:
     except Exception:
         return "[redacted-url]"
 
-
 async def _post_to_sentry(exc: Exception, dsn: str, where: str, req=None):
     """Send an exception to Sentry via the HTTP Store API using js.fetch."""
     try:
-        parsed = urlparse(dsn)
+        parsed     = urlparse(dsn)
         public_key = parsed.username
-        host = parsed.hostname
+        host       = parsed.hostname
         project_id = parsed.path.strip("/")
-        endpoint = f"https://{host}/api/{project_id}/store/"
+        endpoint   = f"https://{host}/api/{project_id}/store/"
 
         tb_frames = []
         if exc.__traceback__:
             for fi in traceback.extract_tb(exc.__traceback__):
-                tb_frames.append(
-                    {
-                        "filename": fi.filename,
-                        "function": fi.name,
-                        "lineno": fi.lineno,
-                        "context_line": fi.line or "",
-                    }
-                )
+                tb_frames.append({
+                    "filename":     fi.filename,
+                    "function":     fi.name,
+                    "lineno":       fi.lineno,
+                    "context_line": fi.line or "",
+                })
 
         event: Dict[str, Any] = {
-            "event_id": os.urandom(16).hex(),
-            "level": "error",
-            "logger": where or "worker",
-            "tags": {"where": where or "unknown"},
+            "event_id":  os.urandom(16).hex(),
+            "level":     "error",
+            "logger":    where or "worker",
+            "tags":      {"where": where or "unknown"},
             "exception": {
-                "values": [
-                    {
-                        "type": type(exc).__name__,
-                        "value": str(exc),
-                        "stacktrace": {"frames": tb_frames},
-                    }
-                ]
+                "values": [{
+                    "type":       type(exc).__name__,
+                    "value":      str(exc),
+                    "stacktrace": {"frames": tb_frames},
+                }]
             },
         }
         if req:
             event["request"] = {"url": _redact_url(req.url), "method": req.method}
 
-        auth = f"Sentry sentry_version=7, sentry_key={public_key}," f" sentry_client=cf-worker/1.0"
+        auth = (
+            f"Sentry sentry_version=7, sentry_key={public_key},"
+            f" sentry_client=cf-worker/1.0"
+        )
         options = to_js(
             {
-                "method": "POST",
+                "method":  "POST",
                 "headers": {"Content-Type": "application/json", "X-Sentry-Auth": auth},
-                "body": json.dumps(event),
+                "body":    json.dumps(event),
             },
             dict_converter=js.Object.fromEntries,
         )
@@ -140,17 +138,17 @@ async def capture_exception(exc: Exception, req=None, _env=None, where: str = ""
     """Best-effort exception logging via print + Sentry HTTP Store API."""
     try:
         payload: Dict[str, Any] = {
-            "level": "error",
-            "where": where or "unknown",
+            "level":      "error",
+            "where":      where or "unknown",
             "error_type": type(exc).__name__,
-            "error": str(exc),
-            "traceback": "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)),
+            "error":      str(exc),
+            "traceback":  "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)),
         }
         if req:
             payload["request"] = {
                 "method": req.method,
-                "url": _redact_url(req.url),
-                "path": urlparse(req.url).path,
+                "url":    _redact_url(req.url),
+                "path":   urlparse(req.url).path,
             }
         print(json.dumps(payload))
 
@@ -165,12 +163,11 @@ async def capture_exception(exc: Exception, req=None, _env=None, where: str = ""
 # ID generation
 # ---------------------------------------------------------------------------
 
-
 def new_id() -> str:
     """Generate a random UUID v4 using os.urandom."""
     b = bytearray(os.urandom(16))
-    b[6] = (b[6] & 0x0F) | 0x40  # version 4
-    b[8] = (b[8] & 0x3F) | 0x80  # RFC 4122 variant
+    b[6] = (b[6] & 0x0F) | 0x40   # version 4
+    b[8] = (b[8] & 0x3F) | 0x80   # RFC 4122 variant
     h = b.hex()
     return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}"
 
@@ -178,7 +175,6 @@ def new_id() -> str:
 # ---------------------------------------------------------------------------
 # Encryption helpers - AES-256-GCM via Web Crypto API (js.crypto.subtle)
 # ---------------------------------------------------------------------------
-
 
 def _derive_key(secret: str) -> bytes:
     """Derive a 32-byte key from an arbitrary secret string via SHA-256."""
@@ -198,8 +194,8 @@ def _derive_aes_key_bytes(secret: str) -> bytes:
 async def _import_aes_key(key_bytes: bytes) -> object:
     """Import raw bytes as a Web Crypto AES-GCM CryptoKey."""
     key_buf = to_js(key_bytes, create_pyproxies=False)
-    algo = to_js({"name": "AES-GCM"}, dict_converter=js.Object.fromEntries)
-    usages = to_js(["encrypt", "decrypt"])
+    algo    = to_js({"name": "AES-GCM"}, dict_converter=js.Object.fromEntries)
+    usages  = to_js(["encrypt", "decrypt"])
     return await js.crypto.subtle.importKey("raw", key_buf, algo, False, usages)
 
 
@@ -225,15 +221,15 @@ async def encrypt_aes(plaintext: str, secret: str) -> str:
     try:
         crypto_key = await _get_aes_crypto_key(secret)
 
-        iv_array = js.Uint8Array.new(12)
+        iv_array   = js.Uint8Array.new(12)
         js.crypto.getRandomValues(iv_array)
-        iv = bytes(iv_array)
+        iv         = bytes(iv_array)
 
         # Pass algo as a plain dict; Web Crypto accepts both JS objects and plain dicts
-        algo = to_js({"name": "AES-GCM", "iv": iv_array}, dict_converter=js.Object.fromEntries)
-        data = to_js(plaintext.encode("utf-8"), create_pyproxies=False)
-        ct_buf = await js.crypto.subtle.encrypt(algo, crypto_key, data)
-        ct = bytes(js.Uint8Array.new(ct_buf))
+        algo       = to_js({"name": "AES-GCM", "iv": iv_array}, dict_converter=js.Object.fromEntries)
+        data       = to_js(plaintext.encode("utf-8"), create_pyproxies=False)
+        ct_buf     = await js.crypto.subtle.encrypt(algo, crypto_key, data)
+        ct         = bytes(js.Uint8Array.new(ct_buf))
         return "v1:" + base64.b64encode(iv + ct).decode("ascii")
     except Exception as exc:
         await capture_exception(exc, where="encrypt_aes")
@@ -249,17 +245,17 @@ async def decrypt_aes(ciphertext: str, secret: str) -> str:
     if not ciphertext.startswith("v1:"):
         return _decrypt_xor(ciphertext, secret)
     try:
-        raw = base64.b64decode(ciphertext[3:])
-        iv, ct = raw[:12], raw[12:]
+        raw        = base64.b64decode(ciphertext[3:])
+        iv, ct     = raw[:12], raw[12:]
     except Exception as exc:
         await capture_exception(exc, where="decrypt_aes.decode")
         return "[decryption error]"
     try:
         crypto_key = await _get_aes_crypto_key(secret)
-        iv_array = to_js(iv, create_pyproxies=False)
-        algo = to_js({"name": "AES-GCM", "iv": iv_array}, dict_converter=js.Object.fromEntries)
-        data = to_js(ct, create_pyproxies=False)
-        pt_buf = await js.crypto.subtle.decrypt(algo, crypto_key, data)
+        iv_array   = to_js(iv, create_pyproxies=False)
+        algo       = to_js({"name": "AES-GCM", "iv": iv_array}, dict_converter=js.Object.fromEntries)
+        data       = to_js(ct, create_pyproxies=False)
+        pt_buf     = await js.crypto.subtle.decrypt(algo, crypto_key, data)
         return bytes(js.Uint8Array.new(pt_buf)).decode("utf-8")
     except Exception as exc:
         await capture_exception(exc, where="decrypt_aes.auth")
@@ -296,9 +292,9 @@ def _encrypt_xor(plaintext: str, secret: str) -> str:
     """Legacy XOR stream cipher — kept for backward compatibility only."""
     if not plaintext:
         return ""
-    key = _derive_key(secret)
+    key  = _derive_key(secret)
     data = plaintext.encode("utf-8")
-    ks = (key * (len(data) // len(key) + 1))[: len(data)]
+    ks   = (key * (len(data) // len(key) + 1))[: len(data)]
     return base64.b64encode(bytes(a ^ b for a, b in zip(data, ks))).decode("ascii")
 
 
@@ -309,7 +305,7 @@ def _decrypt_xor(ciphertext: str, secret: str) -> str:
     try:
         key = _derive_key(secret)
         raw = base64.b64decode(ciphertext)
-        ks = (key * (len(raw) // len(key) + 1))[: len(raw)]
+        ks  = (key * (len(raw) // len(key) + 1))[: len(raw)]
         return bytes(a ^ b for a, b in zip(raw, ks)).decode("utf-8")
     except Exception:
         return "[decryption error]"
@@ -325,7 +321,6 @@ def decrypt(ciphertext: str, secret: str) -> str:
     """Deprecated sync shim — raises to force migration to await decrypt_aes()."""
     raise RuntimeError("decrypt() is deprecated — use await decrypt_aes() instead")
 
-
 def blind_index(value: str, secret: str) -> str:
     """
     HMAC-SHA256 deterministic hash of value used as a blind index.
@@ -333,7 +328,9 @@ def blind_index(value: str, secret: str) -> str:
     Allows finding a row by plaintext value without decrypting every row.
     The value is lower-cased before hashing so lookups are case-insensitive.
     """
-    return _hmac.new(secret.encode("utf-8"), value.lower().encode("utf-8"), hashlib.sha256).hexdigest()
+    return _hmac.new(
+        secret.encode("utf-8"), value.lower().encode("utf-8"), hashlib.sha256
+    ).hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -343,7 +340,7 @@ def blind_index(value: str, secret: str) -> str:
 # ⚠️  For production, derive the pepper from a secret stored via
 #     `wrangler secret put PEPPER` and pass it to _user_salt() at runtime.
 #     Rotating the pepper requires re-hashing all stored passwords.
-_PEPPER = b"edu-platform-cf-pepper-2024"
+_PEPPER    = b"edu-platform-cf-pepper-2024"
 _PBKDF2_IT = 100_000
 
 
@@ -354,7 +351,9 @@ def _user_salt(username: str) -> bytes:
 
 def hash_password(password: str, username: str) -> str:
     """PBKDF2-SHA256 with per-user derived salt."""
-    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), _user_salt(username), _PBKDF2_IT)
+    dk = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), _user_salt(username), _PBKDF2_IT
+    )
     return base64.b64encode(dk).decode("ascii")
 
 
@@ -377,7 +376,9 @@ def _verify_django_password(password: str, stored: str) -> bool:
         else:
             return False
         iterations = int(iterations_raw)
-        dk = hashlib.pbkdf2_hmac(digest, password.encode("utf-8"), salt.encode("utf-8"), iterations)
+        dk = hashlib.pbkdf2_hmac(
+            digest, password.encode("utf-8"), salt.encode("utf-8"), iterations
+        )
         calculated = base64.b64encode(dk).decode("ascii").strip()
         return _hmac.compare_digest(calculated, encoded)
     except Exception:
@@ -407,8 +408,12 @@ def create_token(
         "iat": now,
         "exp": now + int(ttl_seconds),
     }
-    encoded_payload = base64.b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("ascii")
-    sig = _hmac.new(secret.encode("utf-8"), encoded_payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    encoded_payload = base64.b64encode(
+        json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    ).decode("ascii")
+    sig = _hmac.new(
+        secret.encode("utf-8"), encoded_payload.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
     return f"{encoded_payload}.{sig}"
 
 
@@ -418,11 +423,13 @@ def verify_token(raw: str, secret: str, leeway_seconds: int = 60) -> Optional[Di
         return None
     try:
         token = raw.removeprefix("Bearer ").strip()
-        dot = token.rfind(".")
+        dot   = token.rfind(".")
         if dot == -1:
             return None
-        p, sig = token[:dot], token[dot + 1 :]
-        expected_sig = _hmac.new(secret.encode("utf-8"), p.encode("utf-8"), hashlib.sha256).hexdigest()
+        p, sig = token[:dot], token[dot + 1:]
+        expected_sig = _hmac.new(
+            secret.encode("utf-8"), p.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
         if not _hmac.compare_digest(sig, expected_sig):
             return None
         padding = (4 - len(p) % 4) % 4
@@ -458,7 +465,7 @@ def verify_token(raw: str, secret: str, leeway_seconds: int = 60) -> Optional[Di
 # ---------------------------------------------------------------------------
 
 _CORS = {
-    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Origin":  "*",
     "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Guest-Cart",
 }
@@ -573,11 +580,9 @@ async def _unique_activity_slug(env, title: str, activity_id: str) -> str:
     slug = base
     suffix = 2
     while True:
-        row = (
-            await env.DB.prepare("SELECT id FROM activities WHERE slug=? AND id<>? LIMIT 1")
-            .bind(slug, activity_id)
-            .first()
-        )
+        row = await env.DB.prepare(
+            "SELECT id FROM activities WHERE slug=? AND id<>? LIMIT 1"
+        ).bind(slug, activity_id).first()
         if not row:
             return slug
         tail = f"-{suffix}"
@@ -596,11 +601,9 @@ def _random_referral_code() -> str:
 async def _unique_referral_code(env, enc: str) -> str:
     for _ in range(20):
         code = _random_referral_code()
-        row = (
-            await env.DB.prepare("SELECT user_id FROM user_profiles WHERE referral_code_hash=? LIMIT 1")
-            .bind(_referral_code_hash(code, enc))
-            .first()
-        )
+        row = await env.DB.prepare(
+            "SELECT user_id FROM user_profiles WHERE referral_code_hash=? LIMIT 1"
+        ).bind(_referral_code_hash(code, enc)).first()
         if not row:
             return code
     return hashlib.sha256(os.urandom(16)).hexdigest()[:8].upper()
@@ -610,22 +613,16 @@ async def _referrer_user_id_for_code(env, enc: str, code: str) -> str:
     code = (code or "").strip()
     if not code:
         return ""
-    row = (
-        await env.DB.prepare("SELECT user_id FROM user_profiles WHERE referral_code_hash=? LIMIT 1")
-        .bind(_referral_code_hash(code, enc))
-        .first()
-    )
+    row = await env.DB.prepare(
+        "SELECT user_id FROM user_profiles WHERE referral_code_hash=? LIMIT 1"
+    ).bind(_referral_code_hash(code, enc)).first()
     return row.user_id if row else ""
 
 
 async def _ensure_user_profile(env, user_id: str, enc: str, referred_by_user_id: str = ""):
-    row = (
-        await env.DB.prepare(
-            "SELECT referral_code,referral_code_hash,referral_earnings_cents,referred_by_user_id FROM user_profiles WHERE user_id=?"
-        )
-        .bind(user_id)
-        .first()
-    )
+    row = await env.DB.prepare(
+        "SELECT referral_code,referral_code_hash,referral_earnings_cents,referred_by_user_id FROM user_profiles WHERE user_id=?"
+    ).bind(user_id).first()
     if row:
         code = await decrypt_aes(getattr(row, "referral_code", "") or "", enc)
         if not code or code == "[decryption error]":
@@ -686,13 +683,15 @@ def _auth_rate_limit_env_value(env, name: str, default: int) -> int:
 
 
 def _check_auth_rate_limit(req, env, route: str):
-    window_seconds = max(
-        1, _auth_rate_limit_env_value(env, "AUTH_RATE_LIMIT_WINDOW_SECONDS", _AUTH_RATE_LIMIT_WINDOW_SECONDS)
-    )
-    max_attempts = max(
-        1, _auth_rate_limit_env_value(env, "AUTH_RATE_LIMIT_MAX_ATTEMPTS", _AUTH_RATE_LIMIT_MAX_ATTEMPTS)
-    )
-    max_keys = max(1, _auth_rate_limit_env_value(env, "AUTH_RATE_LIMIT_MAX_KEYS", _AUTH_RATE_LIMIT_MAX_KEYS))
+    window_seconds = max(1, _auth_rate_limit_env_value(
+        env, "AUTH_RATE_LIMIT_WINDOW_SECONDS", _AUTH_RATE_LIMIT_WINDOW_SECONDS
+    ))
+    max_attempts = max(1, _auth_rate_limit_env_value(
+        env, "AUTH_RATE_LIMIT_MAX_ATTEMPTS", _AUTH_RATE_LIMIT_MAX_ATTEMPTS
+    ))
+    max_keys = max(1, _auth_rate_limit_env_value(
+        env, "AUTH_RATE_LIMIT_MAX_KEYS", _AUTH_RATE_LIMIT_MAX_KEYS
+    ))
 
     # Only CF-Connecting-IP is trusted in Cloudflare Workers.
     client_ip = (req.headers.get("CF-Connecting-IP") or "").strip()
@@ -756,7 +755,6 @@ def _is_basic_auth_valid(req, env) -> bool:
 # Secure token helpers
 # ---------------------------------------------------------------------------
 
-
 def generate_secure_token() -> str:
     """Return a cryptographically secure URL-safe token (256 bits of entropy)."""
     return base64.urlsafe_b64encode(os.urandom(32)).rstrip(b"=").decode("ascii")
@@ -771,12 +769,13 @@ def hash_token(token: str) -> str:
 # Email service (SendGrid / Mailgun)
 # ---------------------------------------------------------------------------
 
-
 async def _send_email_via_sendgrid(to_email: str, subject: str, html: str, env) -> bool:
     """Send a transactional email via SendGrid when SENDGRID_API_KEY is configured."""
     api_key = (getattr(env, "SENDGRID_API_KEY", "") or "").strip()
     from_addr = (
-        getattr(env, "EMAIL_FROM", "") or getattr(env, "DEFAULT_FROM_EMAIL", "") or "info@alphaonelabs.com"
+        getattr(env, "EMAIL_FROM", "")
+        or getattr(env, "DEFAULT_FROM_EMAIL", "")
+        or "info@alphaonelabs.com"
     ).strip()
 
     if not api_key:
@@ -803,20 +802,13 @@ async def _send_email_via_sendgrid(to_email: str, subject: str, html: str, env) 
         resp = await js.fetch("https://api.sendgrid.com/v3/mail/send", options)
         if resp.status not in (200, 201, 202):
             body_text = await resp.text()
-            print(
-                json.dumps(
-                    {
-                        "level": "warn",
-                        "where": "_send_email_via_sendgrid",
-                        "status": resp.status,
-                        "body": body_text[:300],
-                    }
-                )
-            )
+            print(json.dumps({"level": "warn", "where": "_send_email_via_sendgrid",
+                              "status": resp.status, "body": body_text[:300]}))
             return False
         return True
     except Exception as exc:
-        print(json.dumps({"level": "error", "where": "_send_email_via_sendgrid", "error": str(exc)}))
+        print(json.dumps({"level": "error", "where": "_send_email_via_sendgrid",
+                          "error": str(exc)}))
         return False
 
 
@@ -827,54 +819,43 @@ async def _send_email_via_mailgun(to_email: str, subject: str, html: str, env) -
     Endpoint: https://api.mailgun.net/v3/{MAILGUN_DOMAIN}/messages
     Body: application/x-www-form-urlencoded
     """
-    api_key = (
+    api_key   = (
         getattr(env, "MAILGUN_SENDING_KEY", "")
         or getattr(env, "mailgun_sending_key", "")
         or getattr(env, "MAILGUN_API_KEY", "")
         or getattr(env, "mailgun_api_key", "")
         or ""
     ).strip()
-    domain = (getattr(env, "MAILGUN_DOMAIN", "") or getattr(env, "mailgun_domain", "") or "").strip()
-    api_base = (
-        (getattr(env, "MAILGUN_API_BASE", "") or getattr(env, "mailgun_api_base", "") or "https://api.mailgun.net/v3")
-        .strip()
-        .rstrip("/")
-    )
+    domain    = (getattr(env, "MAILGUN_DOMAIN", "") or getattr(env, "mailgun_domain", "") or "").strip()
+    api_base  = (getattr(env, "MAILGUN_API_BASE", "") or getattr(env, "mailgun_api_base", "") or "https://api.mailgun.net/v3").strip().rstrip("/")
     if not re.search(r"/v\d+$", api_base):
         api_base += "/v3"
     from_addr = (
-        getattr(env, "EMAIL_FROM", "") or getattr(env, "DEFAULT_FROM_EMAIL", "") or "info@alphaonelabs.com"
+        getattr(env, "EMAIL_FROM", "")
+        or getattr(env, "DEFAULT_FROM_EMAIL", "")
+        or "info@alphaonelabs.com"
     ).strip()
 
     if not api_key or not domain:
-        print(
-            json.dumps(
-                {
-                    "level": "warn",
-                    "where": "_send_email_via_mailgun",
-                    "msg": "MAILGUN_API_KEY or MAILGUN_DOMAIN not configured — email not sent",
-                }
-            )
-        )
+        print(json.dumps({"level": "warn", "where": "_send_email_via_mailgun",
+                          "msg": "MAILGUN_API_KEY or MAILGUN_DOMAIN not configured — email not sent"}))
         return False
 
-    endpoint = f"{api_base}/{domain}/messages"
+    endpoint    = f"{api_base}/{domain}/messages"
     credentials = base64.b64encode(f"api:{api_key}".encode()).decode()
-    body = urlencode(
-        {
-            "from": from_addr,
-            "to": to_email,
-            "subject": subject,
-            "html": html,
-        }
-    )
+    body        = urlencode({
+        "from":    from_addr,
+        "to":      to_email,
+        "subject": subject,
+        "html":    html,
+    })
 
     try:
         options = to_js(
             {
                 "method": "POST",
                 "headers": {
-                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Content-Type":  "application/x-www-form-urlencoded",
                     "Authorization": f"Basic {credentials}",
                 },
                 "body": body,
@@ -884,20 +865,13 @@ async def _send_email_via_mailgun(to_email: str, subject: str, html: str, env) -
         resp = await js.fetch(endpoint, options)
         if resp.status not in (200, 201):
             body_text = await resp.text()
-            print(
-                json.dumps(
-                    {
-                        "level": "warn",
-                        "where": "_send_email_via_mailgun",
-                        "status": resp.status,
-                        "body": body_text[:300],
-                    }
-                )
-            )
+            print(json.dumps({"level": "warn", "where": "_send_email_via_mailgun",
+                              "status": resp.status, "body": body_text[:300]}))
             return False
         return True
     except Exception as exc:
-        print(json.dumps({"level": "error", "where": "_send_email_via_mailgun", "error": str(exc)}))
+        print(json.dumps({"level": "error", "where": "_send_email_via_mailgun",
+                          "error": str(exc)}))
         return False
 
 
@@ -927,15 +901,8 @@ async def _send_email(to_email: str, subject: str, html: str, env) -> bool:
     if has_sendgrid and await _send_email_via_sendgrid(to_email, subject, html, env):
         return True
 
-    print(
-        json.dumps(
-            {
-                "level": "warn",
-                "where": "_send_email",
-                "msg": "SENDGRID_API_KEY or Mailgun credentials not configured; email not sent",
-            }
-        )
-    )
+    print(json.dumps({"level": "warn", "where": "_send_email",
+                      "msg": "SENDGRID_API_KEY or Mailgun credentials not configured; email not sent"}))
     return False
 
 
@@ -945,10 +912,11 @@ def _frontend_url(env, req=None) -> str:
         if parsed.scheme and parsed.netloc:
             return f"{parsed.scheme}://{parsed.netloc}"
     configured = (
-        (getattr(env, "FRONTEND_URL", "") or getattr(env, "PUBLIC_BASE_URL", "") or getattr(env, "SITE_URL", "") or "")
-        .strip()
-        .rstrip("/")
-    )
+        getattr(env, "FRONTEND_URL", "")
+        or getattr(env, "PUBLIC_BASE_URL", "")
+        or getattr(env, "SITE_URL", "")
+        or ""
+    ).strip().rstrip("/")
     if configured:
         return configured
     return "https://learn.info-cloudflare139.workers.dev"
@@ -967,17 +935,17 @@ def _branded_email_html(frontend_url: str, title: str, intro: str, cta_label: st
         f'<img src="{logo}" alt="Alpha One Labs" width="56" height="56" style="width:56px;height:56px;border-radius:12px;background:#ffffff;padding:6px;margin-bottom:12px;">'
         '<div style="font-size:22px;font-weight:800;letter-spacing:.01em;">Alpha One Labs</div>'
         '<div style="font-size:13px;color:#d4af37;margin-top:4px;">Open Source Education Platform</div>'
-        "</td></tr>"
+        '</td></tr>'
         '<tr><td style="padding:32px;">'
         f'<h1 style="font-size:26px;line-height:1.2;margin:0 0 16px;color:#0f172a;">{title}</h1>'
         f'<p style="font-size:16px;line-height:1.6;margin:0 0 24px;color:#334155;">{intro}</p>'
         f'<p style="margin:0 0 24px;"><a href="{link}" style="display:inline-block;background:#d4af37;color:#080808;text-decoration:none;font-weight:700;padding:13px 20px;border-radius:4px;">{cta_label}</a></p>'
         f'<p style="font-size:13px;line-height:1.5;color:#64748b;margin:0 0 20px;">If the button does not work, copy and paste this link:<br><a href="{link}" style="color:#7a6418;word-break:break-all;">{link}</a></p>'
         f'<p style="font-size:13px;line-height:1.5;color:#64748b;margin:0;">{note}</p>'
-        "</td></tr>"
+        '</td></tr>'
         '<tr><td style="border-top:1px solid #e2e8f0;padding:18px 32px;text-align:center;font-size:12px;color:#94a3b8;">'
-        "Thank you for using Alpha One Labs.<br>alphaonelabs.com"
-        "</td></tr></table></td></tr></table></body></html>"
+        'Thank you for using Alpha One Labs.<br>alphaonelabs.com'
+        '</td></tr></table></td></tr></table></body></html>'
     )
 
 
@@ -1220,7 +1188,9 @@ async def init_db(env):
     # Idempotent migration: add email_verified to existing users table.
     # Fails silently when the column already exists (second run is a no-op).
     try:
-        await env.DB.prepare("ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0").run()
+        await env.DB.prepare(
+            "ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0"
+        ).run()
         # Pre-existing accounts are treated as verified (registered before this feature).
         await env.DB.prepare("UPDATE users SET email_verified=1").run()
         print("[init_db] email_verified column added successfully")
@@ -1552,14 +1522,13 @@ def _empty_d1_result():
 # Sample-data seeding
 # ---------------------------------------------------------------------------
 
-
 async def seed_db(env, enc_key: str):
     # ---- users ---------------------------------------------------------------
     seed_users = [
-        ("alice", "alice@example.com", "password123", "host", "Alice Chen"),
-        ("bob", "bob@example.com", "password123", "host", "Bob Martinez"),
+        ("alice",   "alice@example.com",   "password123", "host",   "Alice Chen"),
+        ("bob",     "bob@example.com",     "password123", "host",   "Bob Martinez"),
         ("charlie", "charlie@example.com", "password123", "member", "Charlie Kim"),
-        ("diana", "diana@example.com", "password123", "member", "Diana Patel"),
+        ("diana",   "diana@example.com",   "password123", "member", "Diana Patel"),
     ]
     uid_map = {}
     for uname, email, pw, role, display in seed_users:
@@ -1574,18 +1543,20 @@ async def seed_db(env, enc_key: str):
                 uid,
                 blind_index(uname, enc_key),
                 blind_index(email, enc_key),
-                await encrypt_aes(display, enc_key),
-                await encrypt_aes(uname, enc_key),
-                await encrypt_aes(email, enc_key),
+                await encrypt_aes(display,  enc_key),
+                await encrypt_aes(uname,    enc_key),
+                await encrypt_aes(email,    enc_key),
                 hash_password(pw, uname),
-                await encrypt_aes(role, enc_key),
+                await encrypt_aes(role,     enc_key),
                 1,
             ).run()
         except Exception:
             pass
         # Ensure existing seed users are always marked as verified
         try:
-            await env.DB.prepare("UPDATE users SET email_verified=1 WHERE id=?").bind(uid).run()
+            await env.DB.prepare(
+                "UPDATE users SET email_verified=1 WHERE id=?"
+            ).bind(uid).run()
         except Exception:
             pass
 
@@ -1596,84 +1567,62 @@ async def seed_db(env, enc_key: str):
 
     tag_rows = [
         ("tag-python", "Python"),
-        ("tag-js", "JavaScript"),
-        ("tag-data", "Data Science"),
-        ("tag-ml", "Machine Learning"),
+        ("tag-js",     "JavaScript"),
+        ("tag-data",   "Data Science"),
+        ("tag-ml",     "Machine Learning"),
         ("tag-webdev", "Web Development"),
-        ("tag-db", "Databases"),
-        ("tag-cloud", "Cloud"),
+        ("tag-db",     "Databases"),
+        ("tag-cloud",  "Cloud"),
     ]
     for tid, tname in tag_rows:
         try:
-            await env.DB.prepare("INSERT INTO tags (id,name) VALUES (?,?)").bind(tid, tname).run()
+            await env.DB.prepare(
+                "INSERT INTO tags (id,name) VALUES (?,?)"
+            ).bind(tid, tname).run()
         except Exception:
             pass
 
     act_rows = [
         (
-            "act-py-begin",
-            "Python for Beginners",
+            "act-py-begin", "Python for Beginners",
             "Learn Python programming from scratch. Master variables, loops, "
             "functions, and object-oriented design in this hands-on course.",
-            "course",
-            "self_paced",
-            "ongoing",
-            aid,
+            "course", "self_paced", "ongoing", aid,
             ["tag-python"],
         ),
         (
-            "act-js-meetup",
-            "JavaScript Developers Meetup",
+            "act-js-meetup", "JavaScript Developers Meetup",
             "Monthly meetup for JavaScript enthusiasts. Share projects, "
             "discuss new frameworks, and network with fellow devs.",
-            "meetup",
-            "live",
-            "recurring",
-            bid,
+            "meetup", "live", "recurring", bid,
             ["tag-js", "tag-webdev"],
         ),
         (
-            "act-ds-workshop",
-            "Data Science Workshop",
+            "act-ds-workshop", "Data Science Workshop",
             "Hands-on workshop covering data wrangling with pandas, "
             "visualisation with matplotlib, and intro to machine learning.",
-            "workshop",
-            "live",
-            "multi_session",
-            aid,
+            "workshop", "live", "multi_session", aid,
             ["tag-data", "tag-python"],
         ),
         (
-            "act-ml-study",
-            "Machine Learning Study Group",
+            "act-ml-study", "Machine Learning Study Group",
             "Collaborative study group working through ML concepts, "
             "reading papers, and implementing algorithms together.",
-            "study_group",
-            "hybrid",
-            "recurring",
-            bid,
+            "study_group", "hybrid", "recurring", bid,
             ["tag-ml", "tag-python"],
         ),
         (
-            "act-webdev",
-            "Web Dev Fundamentals",
+            "act-webdev", "Web Dev Fundamentals",
             "Build modern responsive websites with HTML5, CSS3, and JavaScript. "
             "Covers Flexbox, Grid, fetch API, and accessible design.",
-            "course",
-            "self_paced",
-            "ongoing",
-            aid,
+            "course", "self_paced", "ongoing", aid,
             ["tag-webdev", "tag-js"],
         ),
         (
-            "act-db-design",
-            "Database Design & SQL",
+            "act-db-design", "Database Design & SQL",
             "Design normalised relational schemas, write complex SQL queries, "
             "use indexes for speed, and understand transactions.",
-            "workshop",
-            "live",
-            "one_time",
-            bid,
+            "workshop", "live", "one_time", bid,
             ["tag-db"],
         ),
     ]
@@ -1683,63 +1632,40 @@ async def seed_db(env, enc_key: str):
                 "INSERT INTO activities "
                 "(id,title,description,type,format,schedule_type,host_id)"
                 " VALUES (?,?,?,?,?,?,?)"
-            ).bind(act_id, title, await encrypt_aes(desc, enc_key), atype, fmt, sched, host_id).run()
+            ).bind(
+                act_id, title, await encrypt_aes(desc, enc_key),
+                atype, fmt, sched, host_id
+            ).run()
         except Exception:
             pass
         for tag_id in tags:
             try:
-                await env.DB.prepare("INSERT OR IGNORE INTO activity_tags (activity_id,tag_id)" " VALUES (?,?)").bind(
-                    act_id, tag_id
-                ).run()
+                await env.DB.prepare(
+                    "INSERT OR IGNORE INTO activity_tags (activity_id,tag_id)"
+                    " VALUES (?,?)"
+                ).bind(act_id, tag_id).run()
             except Exception:
                 pass
 
     ses_rows = [
-        (
-            "ses-js-1",
-            "act-js-meetup",
-            "April Meetup",
-            "Q1 retro and React 19 deep-dive",
-            "2024-04-15 18:00",
-            "2024-04-15 21:00",
-            "Tech Hub, 123 Main St, SF",
-        ),
-        (
-            "ses-js-2",
-            "act-js-meetup",
-            "May Meetup",
-            "TypeScript 5.4 and what's new in Node 22",
-            "2024-05-20 18:00",
-            "2024-05-20 21:00",
-            "Tech Hub, 123 Main St, SF",
-        ),
-        (
-            "ses-ds-1",
-            "act-ds-workshop",
-            "Session 1 - Data Wrangling",
-            "Introduction to pandas DataFrames and data cleaning",
-            "2024-06-01 10:00",
-            "2024-06-01 14:00",
-            "Online via Zoom",
-        ),
-        (
-            "ses-ds-2",
-            "act-ds-workshop",
-            "Session 2 - Visualisation",
-            "matplotlib, seaborn, and plotly for data storytelling",
-            "2024-06-08 10:00",
-            "2024-06-08 14:00",
-            "Online via Zoom",
-        ),
-        (
-            "ses-ds-3",
-            "act-ds-workshop",
-            "Session 3 - Intro to ML",
-            "scikit-learn: regression, classification, evaluation",
-            "2024-06-15 10:00",
-            "2024-06-15 14:00",
-            "Online via Zoom",
-        ),
+        ("ses-js-1", "act-js-meetup",
+         "April Meetup", "Q1 retro and React 19 deep-dive",
+         "2024-04-15 18:00", "2024-04-15 21:00", "Tech Hub, 123 Main St, SF"),
+        ("ses-js-2", "act-js-meetup",
+         "May Meetup", "TypeScript 5.4 and what's new in Node 22",
+         "2024-05-20 18:00", "2024-05-20 21:00", "Tech Hub, 123 Main St, SF"),
+        ("ses-ds-1", "act-ds-workshop",
+         "Session 1 - Data Wrangling",
+         "Introduction to pandas DataFrames and data cleaning",
+         "2024-06-01 10:00", "2024-06-01 14:00", "Online via Zoom"),
+        ("ses-ds-2", "act-ds-workshop",
+         "Session 2 - Visualisation",
+         "matplotlib, seaborn, and plotly for data storytelling",
+         "2024-06-08 10:00", "2024-06-08 14:00", "Online via Zoom"),
+        ("ses-ds-3", "act-ds-workshop",
+         "Session 3 - Intro to ML",
+         "scikit-learn: regression, classification, evaluation",
+         "2024-06-15 10:00", "2024-06-15 14:00", "Online via Zoom"),
     ]
     for sid, act_id, title, desc, start, end, loc in ses_rows:
         try:
@@ -1748,29 +1674,27 @@ async def seed_db(env, enc_key: str):
                 "(id,activity_id,title,description,start_time,end_time,location)"
                 " VALUES (?,?,?,?,?,?,?)"
             ).bind(
-                sid,
-                act_id,
-                title,
+                sid, act_id, title,
                 await encrypt_aes(desc, enc_key),
-                start,
-                end,
+                start, end,
                 await encrypt_aes(loc, enc_key),
             ).run()
         except Exception:
             pass
 
     enr_rows = [
-        ("enr-c-py", "act-py-begin", cid, "participant"),
-        ("enr-c-js", "act-js-meetup", cid, "participant"),
-        ("enr-c-ds", "act-ds-workshop", cid, "participant"),
-        ("enr-d-py", "act-py-begin", did, "participant"),
-        ("enr-d-webdev", "act-webdev", did, "participant"),
-        ("enr-b-py", "act-py-begin", bid, "instructor"),
+        ("enr-c-py",     "act-py-begin",    cid, "participant"),
+        ("enr-c-js",     "act-js-meetup",   cid, "participant"),
+        ("enr-c-ds",     "act-ds-workshop", cid, "participant"),
+        ("enr-d-py",     "act-py-begin",    did, "participant"),
+        ("enr-d-webdev", "act-webdev",      did, "participant"),
+        ("enr-b-py",     "act-py-begin",    bid, "instructor"),
     ]
     for eid, act_id, uid, role in enr_rows:
         try:
             await env.DB.prepare(
-                "INSERT OR IGNORE INTO enrollments (id,activity_id,user_id,role)" " VALUES (?,?,?,?)"
+                "INSERT OR IGNORE INTO enrollments (id,activity_id,user_id,role)"
+                " VALUES (?,?,?,?)"
             ).bind(eid, act_id, uid, role).run()
         except Exception:
             pass
@@ -1781,29 +1705,11 @@ async def seed_db(env, enc_key: str):
 # ---------------------------------------------------------------------------
 
 _COMMON_PASSWORDS = {
-    "password1!",
-    "password123!",
-    "password@123",
-    "password1@",
-    "password1#",
-    "password!1",
-    "passw0rd!",
-    "p@ssw0rd",
-    "p@ssword1",
-    "p@ssw0rd1",
-    "p@ssw0rd123",
-    "pa$$w0rd",
-    "pa$$word1",
-    "qwerty123!",
-    "qwerty@123",
-    "welcome1!",
-    "welcome@123",
-    "admin@123",
-    "admin123!",
-    "letmein1!",
-    "abc12345!",
-    "abcd1234!",
-    "changeme1!",
+    "password1!", "password123!", "password@123", "password1@", "password1#",
+    "password!1", "passw0rd!", "p@ssw0rd", "p@ssword1", "p@ssw0rd1",
+    "p@ssw0rd123", "pa$$w0rd", "pa$$word1", "qwerty123!", "qwerty@123",
+    "welcome1!", "welcome@123", "admin@123", "admin123!", "letmein1!",
+    "abc12345!", "abcd1234!", "changeme1!"
 }
 
 
@@ -1840,9 +1746,9 @@ async def api_register(req, env):
         return bad_resp
 
     username = (body.get("username") or "").strip()
-    email = (body.get("email") or "").strip()
-    password = body.get("password") or ""
-    name = (body.get("name") or username).strip()
+    email    = (body.get("email")    or "").strip()
+    password = (body.get("password") or "")
+    name     = (body.get("name")     or username).strip()
     referral_code = (body.get("referral_code") or "").strip()
 
     if not username or not email or not password:
@@ -1868,10 +1774,10 @@ async def api_register(req, env):
         ).bind(
             uid,
             blind_index(username, enc),
-            blind_index(email, enc),
-            await encrypt_aes(name, enc),
+            blind_index(email,    enc),
+            await encrypt_aes(name,     enc),
             await encrypt_aes(username, enc),
-            await encrypt_aes(email, enc),
+            await encrypt_aes(email,    enc),
             hash_password(password, username),
             await encrypt_aes(role, enc),
             0,
@@ -1894,15 +1800,16 @@ async def api_register(req, env):
         return err("Registration failed — please try again", 500)
 
     # Generate email verification token (single-use, 24-hour expiry)
-    v_token = generate_secure_token()
-    v_hash = hash_token(v_token)
-    v_id = new_id()
-    expires_at = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=24)).strftime(
-        "%Y-%m-%d %H:%M:%S"
-    )
+    v_token    = generate_secure_token()
+    v_hash     = hash_token(v_token)
+    v_id       = new_id()
+    expires_at = (
+        datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=24)
+    ).strftime("%Y-%m-%d %H:%M:%S")
     try:
         await env.DB.prepare(
-            "INSERT INTO email_verification_tokens (id,user_id,token_hash,expires_at)" " VALUES (?,?,?,?)"
+            "INSERT INTO email_verification_tokens (id,user_id,token_hash,expires_at)"
+            " VALUES (?,?,?,?)"
         ).bind(v_id, uid, v_hash, expires_at).run()
     except Exception as e:
         await capture_exception(e, req, env, "api_register.insert_verification_token")
@@ -1931,29 +1838,21 @@ async def api_login(req, env):
         return bad_resp
 
     username = (body.get("username") or "").strip()
-    password = body.get("password") or ""
+    password = (body.get("password") or "")
 
     if not username or not password:
         return err("username and password are required")
 
-    enc = env.ENCRYPTION_KEY
+    enc    = env.ENCRYPTION_KEY
     u_hash = blind_index(username, enc)
-    row = (
-        await env.DB.prepare(
-            "SELECT id,password_hash,role,name,username,email_verified FROM users WHERE username_hash=?"
-        )
-        .bind(u_hash)
-        .first()
-    )
+    row    = await env.DB.prepare(
+        "SELECT id,password_hash,role,name,username,email_verified FROM users WHERE username_hash=?"
+    ).bind(u_hash).first()
     if not row:
         e_hash = blind_index(username, enc)
-        row = (
-            await env.DB.prepare(
-                "SELECT id,password_hash,role,name,username,email_verified FROM users WHERE email_hash=?"
-            )
-            .bind(e_hash)
-            .first()
-        )
+        row = await env.DB.prepare(
+            "SELECT id,password_hash,role,name,username,email_verified FROM users WHERE email_hash=?"
+        ).bind(e_hash).first()
 
     if not row:
         return err("Invalid username or password", 401)
@@ -1973,7 +1872,8 @@ async def api_login(req, env):
     if not row.email_verified:
         return json_resp(
             {
-                "error": "Please verify your email before signing in. " "Check your inbox for the verification link.",
+                "error": "Please verify your email before signing in. "
+                         "Check your inbox for the verification link.",
                 "code": "email_not_verified",
             },
             403,
@@ -1989,18 +1889,14 @@ async def api_login(req, env):
     except (ValueError, TypeError):
         ttl_seconds = DEFAULT_JWT_TTL_SECONDS
     token = create_token(user_id, stored_username, real_role, env.JWT_SECRET, ttl_seconds=ttl_seconds)
-    profile_row = await env.DB.prepare("SELECT avatar_url FROM user_profiles WHERE user_id=?").bind(user_id).first()
+    profile_row = await env.DB.prepare(
+        "SELECT avatar_url FROM user_profiles WHERE user_id=?"
+    ).bind(user_id).first()
     return ok(
-        {
-            "token": token,
-            "user": {
-                "id": user_id,
-                "username": stored_username,
-                "name": real_name,
-                "role": real_role,
-                "avatar_url": (getattr(profile_row, "avatar_url", "") or "") if profile_row else "",
-            },
-        },
+        {"token": token,
+         "user": {"id": user_id, "username": stored_username,
+                  "name": real_name, "role": real_role,
+                  "avatar_url": (getattr(profile_row, "avatar_url", "") or "") if profile_row else ""}},
         "Login successful",
     )
 
@@ -2009,7 +1905,7 @@ async def api_verify_email(req, env):
     """GET /api/verify-email?token=... — consume token and mark account as verified."""
     parsed = urlparse(req.url)
     params = parse_qs(parsed.query)
-    token = (params.get("token") or [None])[0]
+    token  = (params.get("token") or [None])[0]
 
     if not token:
         return err("Verification token is required", 400)
@@ -2017,14 +1913,10 @@ async def api_verify_email(req, env):
     token_hash = hash_token(token)
 
     try:
-        row = (
-            await env.DB.prepare(
-                "SELECT id, user_id FROM email_verification_tokens"
-                " WHERE token_hash=? AND expires_at > datetime('now')"
-            )
-            .bind(token_hash)
-            .first()
-        )
+        row = await env.DB.prepare(
+            "SELECT id, user_id FROM email_verification_tokens"
+            " WHERE token_hash=? AND expires_at > datetime('now')"
+        ).bind(token_hash).first()
     except Exception as exc:
         await capture_exception(exc, req, env, "api_verify_email.lookup")
         return err("Verification failed — please try again", 500)
@@ -2033,8 +1925,12 @@ async def api_verify_email(req, env):
         return err("This verification link is invalid or has expired.", 400)
 
     try:
-        await env.DB.prepare("UPDATE users SET email_verified=1 WHERE id=?").bind(row.user_id).run()
-        await env.DB.prepare("DELETE FROM email_verification_tokens WHERE id=?").bind(row.id).run()
+        await env.DB.prepare(
+            "UPDATE users SET email_verified=1 WHERE id=?"
+        ).bind(row.user_id).run()
+        await env.DB.prepare(
+            "DELETE FROM email_verification_tokens WHERE id=?"
+        ).bind(row.id).run()
     except Exception as exc:
         await capture_exception(exc, req, env, "api_verify_email.update")
         return err("Verification failed — please try again", 500)
@@ -2055,15 +1951,13 @@ async def api_resend_verification(req, env):
     # Generic message to prevent account-existence enumeration.
     _GENERIC_OK = "If an unverified account with that email exists, a new verification link has been sent."
 
-    enc = env.ENCRYPTION_KEY
+    enc        = env.ENCRYPTION_KEY
     email_hash = blind_index(email, enc)
 
     try:
-        user_row = (
-            await env.DB.prepare("SELECT id, username, email, email_verified FROM users WHERE email_hash=?")
-            .bind(email_hash)
-            .first()
-        )
+        user_row = await env.DB.prepare(
+            "SELECT id, username, email, email_verified FROM users WHERE email_hash=?"
+        ).bind(email_hash).first()
     except Exception as exc:
         await capture_exception(exc, req, env, "api_resend_verification.lookup")
         return ok(None, _GENERIC_OK)
@@ -2072,21 +1966,18 @@ async def api_resend_verification(req, env):
     if not user_row or user_row.email_verified:
         return ok(None, _GENERIC_OK)
 
-    username = await decrypt_aes(user_row.username, enc)
-    real_email = await decrypt_aes(user_row.email, enc)
-    if not username or username == "[decryption error]" or not real_email or real_email == "[decryption error]":
+    username   = await decrypt_aes(user_row.username, enc)
+    real_email = await decrypt_aes(user_row.email,    enc)
+    if (not username   or username   == "[decryption error]" or
+            not real_email or real_email == "[decryption error]"):
         return ok(None, _GENERIC_OK)
 
     # Per-account cooldown: abort (fail closed) if the lookup errors or a recent token exists.
     try:
-        recent = (
-            await env.DB.prepare(
-                "SELECT id FROM email_verification_tokens"
-                " WHERE user_id=? AND created_at > datetime('now', '-5 minutes')"
-            )
-            .bind(user_row.id)
-            .first()
-        )
+        recent = await env.DB.prepare(
+            "SELECT id FROM email_verification_tokens"
+            " WHERE user_id=? AND created_at > datetime('now', '-5 minutes')"
+        ).bind(user_row.id).first()
         if recent:
             return ok(None, _GENERIC_OK)
     except Exception as exc:
@@ -2095,20 +1986,23 @@ async def api_resend_verification(req, env):
 
     # Replace any existing token so only the latest link is valid.
     try:
-        await env.DB.prepare("DELETE FROM email_verification_tokens WHERE user_id=?").bind(user_row.id).run()
+        await env.DB.prepare(
+            "DELETE FROM email_verification_tokens WHERE user_id=?"
+        ).bind(user_row.id).run()
     except Exception:
         pass
 
-    v_token = generate_secure_token()
-    v_hash = hash_token(v_token)
-    v_id = new_id()
-    expires_at = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=24)).strftime(
-        "%Y-%m-%d %H:%M:%S"
-    )
+    v_token    = generate_secure_token()
+    v_hash     = hash_token(v_token)
+    v_id       = new_id()
+    expires_at = (
+        datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=24)
+    ).strftime("%Y-%m-%d %H:%M:%S")
 
     try:
         await env.DB.prepare(
-            "INSERT INTO email_verification_tokens (id,user_id,token_hash,expires_at)" " VALUES (?,?,?,?)"
+            "INSERT INTO email_verification_tokens (id,user_id,token_hash,expires_at)"
+            " VALUES (?,?,?,?)"
         ).bind(v_id, user_row.id, v_hash, expires_at).run()
     except Exception as exc:
         await capture_exception(exc, req, env, "api_resend_verification.insert_token")
@@ -2132,13 +2026,13 @@ async def api_forgot_password(req, env):
     # Always return the same message to prevent account-existence enumeration.
     _GENERIC_OK = "If an account with that email exists, a password reset link has been sent."
 
-    enc = env.ENCRYPTION_KEY
+    enc        = env.ENCRYPTION_KEY
     email_hash = blind_index(email, enc)
 
     try:
-        user_row = (
-            await env.DB.prepare("SELECT id, username, email FROM users WHERE email_hash=?").bind(email_hash).first()
-        )
+        user_row = await env.DB.prepare(
+            "SELECT id, username, email FROM users WHERE email_hash=?"
+        ).bind(email_hash).first()
     except Exception as exc:
         await capture_exception(exc, req, env, "api_forgot_password.lookup")
         return ok(None, _GENERIC_OK)
@@ -2146,20 +2040,18 @@ async def api_forgot_password(req, env):
     if not user_row:
         return ok(None, _GENERIC_OK)
 
-    username = await decrypt_aes(user_row.username, enc)
-    real_email = await decrypt_aes(user_row.email, enc)
-    if not username or username == "[decryption error]" or not real_email or real_email == "[decryption error]":
+    username   = await decrypt_aes(user_row.username, enc)
+    real_email = await decrypt_aes(user_row.email,    enc)
+    if (not username   or username   == "[decryption error]" or
+            not real_email or real_email == "[decryption error]"):
         return ok(None, _GENERIC_OK)
 
     # Per-account cooldown: abort (fail closed) if the lookup errors or a recent token exists.
     try:
-        recent = (
-            await env.DB.prepare(
-                "SELECT id FROM password_reset_tokens" " WHERE user_id=? AND created_at > datetime('now', '-5 minutes')"
-            )
-            .bind(user_row.id)
-            .first()
-        )
+        recent = await env.DB.prepare(
+            "SELECT id FROM password_reset_tokens"
+            " WHERE user_id=? AND created_at > datetime('now', '-5 minutes')"
+        ).bind(user_row.id).first()
         if recent:
             return ok(None, _GENERIC_OK)
     except Exception as exc:
@@ -2168,18 +2060,23 @@ async def api_forgot_password(req, env):
 
     # Replace any existing reset token for this user (only one active at a time).
     try:
-        await env.DB.prepare("DELETE FROM password_reset_tokens WHERE user_id=?").bind(user_row.id).run()
+        await env.DB.prepare(
+            "DELETE FROM password_reset_tokens WHERE user_id=?"
+        ).bind(user_row.id).run()
     except Exception:
         pass
 
-    r_token = generate_secure_token()
-    r_hash = hash_token(r_token)
-    r_id = new_id()
-    expires_at = (datetime.datetime.utcnow() + datetime.timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")
+    r_token    = generate_secure_token()
+    r_hash     = hash_token(r_token)
+    r_id       = new_id()
+    expires_at = (
+        datetime.datetime.utcnow() + datetime.timedelta(hours=1)
+    ).strftime("%Y-%m-%d %H:%M:%S")
 
     try:
         await env.DB.prepare(
-            "INSERT INTO password_reset_tokens (id,user_id,token_hash,expires_at)" " VALUES (?,?,?,?)"
+            "INSERT INTO password_reset_tokens (id,user_id,token_hash,expires_at)"
+            " VALUES (?,?,?,?)"
         ).bind(r_id, user_row.id, r_hash, expires_at).run()
     except Exception as exc:
         await capture_exception(exc, req, env, "api_forgot_password.insert_token")
@@ -2196,8 +2093,8 @@ async def api_reset_password(req, env):
     if bad_resp:
         return bad_resp
 
-    token = (body.get("token") or "").strip()
-    new_password = body.get("new_password") or ""
+    token        = (body.get("token")        or "").strip()
+    new_password = (body.get("new_password") or "")
 
     if not token:
         return err("Reset token is required")
@@ -2207,13 +2104,10 @@ async def api_reset_password(req, env):
     token_hash = hash_token(token)
 
     try:
-        row = (
-            await env.DB.prepare(
-                "SELECT id, user_id FROM password_reset_tokens" " WHERE token_hash=? AND expires_at > datetime('now')"
-            )
-            .bind(token_hash)
-            .first()
-        )
+        row = await env.DB.prepare(
+            "SELECT id, user_id FROM password_reset_tokens"
+            " WHERE token_hash=? AND expires_at > datetime('now')"
+        ).bind(token_hash).first()
     except Exception as exc:
         await capture_exception(exc, req, env, "api_reset_password.lookup")
         return err("Password reset failed — please try again", 500)
@@ -2223,7 +2117,9 @@ async def api_reset_password(req, env):
 
     enc = env.ENCRYPTION_KEY
     try:
-        user_row = await env.DB.prepare("SELECT username FROM users WHERE id=?").bind(row.user_id).first()
+        user_row = await env.DB.prepare(
+            "SELECT username FROM users WHERE id=?"
+        ).bind(row.user_id).first()
     except Exception as exc:
         await capture_exception(exc, req, env, "api_reset_password.get_user")
         return err("Password reset failed — please try again", 500)
@@ -2242,10 +2138,12 @@ async def api_reset_password(req, env):
     new_hash = hash_password(new_password, username)
 
     try:
-        await env.DB.prepare("UPDATE users SET password_hash=?, email_verified=1 WHERE id=?").bind(
-            new_hash, row.user_id
-        ).run()
-        await env.DB.prepare("DELETE FROM password_reset_tokens WHERE id=?").bind(row.id).run()
+        await env.DB.prepare(
+            "UPDATE users SET password_hash=?, email_verified=1 WHERE id=?"
+        ).bind(new_hash, row.user_id).run()
+        await env.DB.prepare(
+            "DELETE FROM password_reset_tokens WHERE id=?"
+        ).bind(row.id).run()
     except Exception as exc:
         await capture_exception(exc, req, env, "api_reset_password.update")
         return err("Password reset failed — please try again", 500)
@@ -2276,21 +2174,12 @@ async def api_list_activities_cached(req, env):
     body = json.dumps(await _activity_list_payload(req, env))
     if key is not None:
         try:
-            await cache.put(
-                key,
-                js.Response.new(
-                    body,
-                    to_js(
-                        {
-                            "headers": {
-                                "Content-Type": "application/json",
-                                "Cache-Control": f"public, max-age={_ACTIVITY_LIST_CACHE_SECONDS}",
-                            },
-                        },
-                        dict_converter=js.Object.fromEntries,
-                    ),
-                ),
-            )
+            await cache.put(key, js.Response.new(body, to_js({
+                "headers": {
+                    "Content-Type": "application/json",
+                    "Cache-Control": f"public, max-age={_ACTIVITY_LIST_CACHE_SECONDS}",
+                },
+            }, dict_converter=js.Object.fromEntries)))
         except Exception:
             pass
     return Response(body, headers={"Content-Type": "application/json", "X-Cache": "MISS", **_CORS})
@@ -2303,14 +2192,14 @@ async def api_list_activities(req, env):
 async def _activity_list_payload(req, env):
     parsed = urlparse(req.url)
     params = parse_qs(parsed.query)
-    atype = (params.get("type") or [None])[0]
-    fmt = (params.get("format") or [None])[0]
-    search = (params.get("q") or [None])[0]
-    tag = (params.get("tag") or [None])[0]
+    atype  = (params.get("type")   or [None])[0]
+    fmt    = (params.get("format") or [None])[0]
+    search = (params.get("q")      or [None])[0]
+    tag    = (params.get("tag")    or [None])[0]
     status = (params.get("status") or ["catalog"])[0]
     if status not in {"catalog", "published", "waitlist", "draft", "archived", "all"}:
         status = "catalog"
-    enc = env.ENCRYPTION_KEY
+    enc    = env.ENCRYPTION_KEY
     page_raw = (params.get("page") or [None])[0]
     page_size_raw = (params.get("page_size") or [None])[0]
     try:
@@ -2339,7 +2228,9 @@ async def _activity_list_payload(req, env):
         clauses = []
         binds = []
         if tag:
-            tag_row = await env.DB.prepare("SELECT id FROM tags WHERE name=?").bind(tag).first()
+            tag_row = await env.DB.prepare(
+                "SELECT id FROM tags WHERE name=?"
+            ).bind(tag).first()
             if not tag_row:
                 return _empty_d1_result()
             join = " JOIN activity_tags at2 ON at2.activity_id=a.id"
@@ -2373,15 +2264,11 @@ async def _activity_list_payload(req, env):
     if rows:
         try:
             placeholders = ",".join(["?"] * len(rows))
-            tag_res = (
-                await env.DB.prepare(
-                    "SELECT at2.activity_id,t.name FROM tags t"
-                    " JOIN activity_tags at2 ON at2.tag_id=t.id"
-                    f" WHERE at2.activity_id IN ({placeholders})"
-                )
-                .bind(*[row.id for row in rows])
-                .all()
-            )
+            tag_res = await env.DB.prepare(
+                "SELECT at2.activity_id,t.name FROM tags t"
+                " JOIN activity_tags at2 ON at2.tag_id=t.id"
+                f" WHERE at2.activity_id IN ({placeholders})"
+            ).bind(*[row.id for row in rows]).all()
             for tag_row in tag_res.results or []:
                 tag_map.setdefault(tag_row.activity_id, []).append(tag_row.name)
         except Exception:
@@ -2390,35 +2277,36 @@ async def _activity_list_payload(req, env):
     activities = []
     search_l = (search or "").lower()
     for row in rows:
-        desc = await decrypt_aes(row.description or "", enc)
+        desc      = await decrypt_aes(row.description or "", enc)
         host_name = await decrypt_aes(row.host_name_enc or "", enc)
-        if search_l and (search_l not in (row.title or "").lower() and search_l not in (desc or "").lower()):
+        if search_l and (
+            search_l not in (row.title or "").lower()
+            and search_l not in (desc or "").lower()
+        ):
             continue
 
-        activities.append(
-            {
-                "id": row.id,
-                "title": row.title,
-                "description": desc,
-                "type": row.type,
-                "format": row.format,
-                "schedule_type": row.schedule_type,
-                "status": getattr(row, "status", "published"),
-                "slug": getattr(row, "slug", "") or "",
-                "image_url": getattr(row, "image_url", "") or "",
-                "price_cents": int(getattr(row, "price_cents", 0) or 0),
-                "price_currency": getattr(row, "price_currency", "USD") or "USD",
-                "max_students": getattr(row, "max_students", 0) or 0,
-                "level": getattr(row, "level", "") or "",
-                "is_featured": bool(getattr(row, "is_featured", 0)),
-                "host_name": host_name,
-                "participant_count": row.participant_count,
-                "interest_count": int(getattr(row, "interest_count", 0) or 0),
-                "session_count": row.session_count,
-                "tags": tag_map.get(row.id, []),
-                "created_at": row.created_at,
-            }
-        )
+        activities.append({
+            "id":                row.id,
+            "title":             row.title,
+            "description":       desc,
+            "type":              row.type,
+            "format":            row.format,
+            "schedule_type":     row.schedule_type,
+            "status":            getattr(row, "status", "published"),
+            "slug":              getattr(row, "slug", "") or "",
+            "image_url":         getattr(row, "image_url", "") or "",
+            "price_cents":       int(getattr(row, "price_cents", 0) or 0),
+            "price_currency":    getattr(row, "price_currency", "USD") or "USD",
+            "max_students":      getattr(row, "max_students", 0) or 0,
+            "level":             getattr(row, "level", "") or "",
+            "is_featured":       bool(getattr(row, "is_featured", 0)),
+            "host_name":         host_name,
+            "participant_count": row.participant_count,
+            "interest_count":    int(getattr(row, "interest_count", 0) or 0),
+            "session_count":     row.session_count,
+            "tags":              tag_map.get(row.id, []),
+            "created_at":        row.created_at,
+        })
 
     total = len(activities)
     if page_size:
@@ -2426,7 +2314,7 @@ async def _activity_list_payload(req, env):
         if page > total_pages:
             page = total_pages
         start = (page - 1) * page_size
-        activities = activities[start : start + page_size]
+        activities = activities[start:start + page_size]
     else:
         total_pages = 1
 
@@ -2450,10 +2338,10 @@ async def api_create_activity(req, env):
     if bad_resp:
         return bad_resp
 
-    title = (body.get("title") or "").strip()
-    description = (body.get("description") or "").strip()
-    atype = (body.get("type") or "course").strip()
-    fmt = (body.get("format") or "self_paced").strip()
+    title         = (body.get("title")         or "").strip()
+    description   = (body.get("description")   or "").strip()
+    atype         = (body.get("type")          or "course").strip()
+    fmt           = (body.get("format")        or "self_paced").strip()
     schedule_type = (body.get("schedule_type") or "ongoing").strip()
 
     if not title:
@@ -2465,69 +2353,52 @@ async def api_create_activity(req, env):
     if schedule_type not in ("one_time", "multi_session", "recurring", "ongoing"):
         schedule_type = "ongoing"
 
-    enc = env.ENCRYPTION_KEY
+    enc    = env.ENCRYPTION_KEY
     act_id = new_id()
     try:
-        slug = await _unique_activity_slug(env, title, act_id)
+        slug   = await _unique_activity_slug(env, title, act_id)
         await env.DB.prepare(
             "INSERT INTO activities "
             "(id,title,description,type,format,schedule_type,host_id,slug)"
             " VALUES (?,?,?,?,?,?,?,?)"
         ).bind(
-            act_id,
-            title,
+            act_id, title,
             await encrypt_aes(description, enc) if description else "",
-            atype,
-            fmt,
-            schedule_type,
-            user["id"],
-            slug,
+            atype, fmt, schedule_type, user["id"], slug
         ).run()
     except Exception as e:
         await capture_exception(e, req, env, "api_create_activity.insert_activity")
         return err("Failed to create activity — please try again", 500)
 
-    for tag_name in body.get("tags") or []:
+    for tag_name in (body.get("tags") or []):
         tag_name = tag_name.strip()
         if not tag_name:
             continue
-        t_row = await env.DB.prepare("SELECT id FROM tags WHERE name=?").bind(tag_name).first()
+        t_row = await env.DB.prepare(
+            "SELECT id FROM tags WHERE name=?"
+        ).bind(tag_name).first()
         if t_row:
             tag_id = t_row.id
         else:
             tag_id = new_id()
             try:
-                await env.DB.prepare("INSERT INTO tags (id,name) VALUES (?,?)").bind(tag_id, tag_name).run()
+                await env.DB.prepare(
+                    "INSERT INTO tags (id,name) VALUES (?,?)"
+                ).bind(tag_id, tag_name).run()
             except Exception as e:
-                await capture_exception(
-                    e,
-                    req,
-                    env,
-                    f"api_create_activity.insert_tag: tag_name={tag_name}, tag_id={tag_id}, act_id={act_id}",
-                )
+                await capture_exception(e, req, env, f"api_create_activity.insert_tag: tag_name={tag_name}, tag_id={tag_id}, act_id={act_id}")
                 continue
         try:
-            await env.DB.prepare("INSERT OR IGNORE INTO activity_tags (activity_id,tag_id) VALUES (?,?)").bind(
-                act_id, tag_id
-            ).run()
+            await env.DB.prepare(
+                "INSERT OR IGNORE INTO activity_tags (activity_id,tag_id) VALUES (?,?)"
+            ).bind(act_id, tag_id).run()
         except Exception as e:
-            await capture_exception(
-                e,
-                req,
-                env,
-                f"api_create_activity.insert_activity_tags: tag_name={tag_name}, tag_id={tag_id}, act_id={act_id}",
-            )
+            await capture_exception(e, req, env, f"api_create_activity.insert_activity_tags: tag_name={tag_name}, tag_id={tag_id}, act_id={act_id}")
             pass
 
-    await emit_event(
-        env,
-        "ACTIVITY_CREATED",
-        {
-            "user_id": user["id"],
-            "activity_id": act_id,
-            "title": title,
-        },
-    )
+    await emit_event(env, "ACTIVITY_CREATED", {
+        "user_id": user["id"], "activity_id": act_id, "title": title,
+    })
 
     return ok({"id": act_id, "slug": slug, "title": title}, "Activity created")
 
@@ -2540,14 +2411,12 @@ async def api_classes_near_me(req, env):
     zip_filter = requested_zip or detected_zip
 
     if near_requested and not zip_filter:
-        return json_resp(
-            {
-                "classes": [],
-                "zip": "",
-                "detected_zip": "",
-                "location_lookup_failed": True,
-            }
-        )
+        return json_resp({
+            "classes": [],
+            "zip": "",
+            "detected_zip": "",
+            "location_lookup_failed": True,
+        })
 
     res = await env.DB.prepare(
         "SELECT a.id AS activity_id,a.title,a.type,a.format AS activity_format,"
@@ -2601,118 +2470,86 @@ async def api_classes_near_me(req, env):
             if code not in activity["zip_codes"]:
                 activity["zip_codes"].append(code)
 
-    return json_resp(
-        {
-            "classes": [classes_by_id[activity_id] for activity_id in class_order],
-            "zip": zip_filter,
-            "detected_zip": detected_zip,
-            "location_lookup_failed": False,
-        }
-    )
+    return json_resp({
+        "classes": [classes_by_id[activity_id] for activity_id in class_order],
+        "zip": zip_filter,
+        "detected_zip": detected_zip,
+        "location_lookup_failed": False,
+    })
 
 
 async def api_get_activity(activity_ref: str, req, env):
-    user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
-    enc = env.ENCRYPTION_KEY
+    user    = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+    enc     = env.ENCRYPTION_KEY
 
-    act = (
-        await env.DB.prepare(
+    act = await env.DB.prepare(
+        "SELECT a.*,u.name AS host_name_enc,u.id AS host_uid"
+        " FROM activities a JOIN users u ON a.host_id=u.id"
+        " WHERE a.slug=?"
+    ).bind(activity_ref).first()
+    if not act:
+        act = await env.DB.prepare(
             "SELECT a.*,u.name AS host_name_enc,u.id AS host_uid"
             " FROM activities a JOIN users u ON a.host_id=u.id"
-            " WHERE a.slug=?"
-        )
-        .bind(activity_ref)
-        .first()
-    )
-    if not act:
-        act = (
-            await env.DB.prepare(
-                "SELECT a.*,u.name AS host_name_enc,u.id AS host_uid"
-                " FROM activities a JOIN users u ON a.host_id=u.id"
-                " WHERE a.id=?"
-            )
-            .bind(activity_ref)
-            .first()
-        )
+            " WHERE a.id=?"
+        ).bind(activity_ref).first()
     if not act:
         return err("Activity not found", 404)
     act_id = act.id
 
-    enrollment = None
+    enrollment  = None
     is_enrolled = False
     completion = None
     is_completed = False
     interest = None
     user_interested = False
     if user:
-        enrollment = (
-            await env.DB.prepare("SELECT id,role,status FROM enrollments" " WHERE activity_id=? AND user_id=?")
-            .bind(act_id, user["id"])
-            .first()
-        )
+        enrollment  = await env.DB.prepare(
+            "SELECT id,role,status FROM enrollments"
+            " WHERE activity_id=? AND user_id=?"
+        ).bind(act_id, user["id"]).first()
         is_enrolled = enrollment is not None
-        completion = (
-            await env.DB.prepare(
-                "SELECT id,kind,completed_at FROM activity_completions"
-                " WHERE activity_id=? AND user_id=? ORDER BY completed_at DESC LIMIT 1"
-            )
-            .bind(act_id, user["id"])
-            .first()
-        )
+        completion = await env.DB.prepare(
+            "SELECT id,kind,completed_at FROM activity_completions"
+            " WHERE activity_id=? AND user_id=? ORDER BY completed_at DESC LIMIT 1"
+        ).bind(act_id, user["id"]).first()
         is_completed = completion is not None
-        interest = (
-            await env.DB.prepare(
-                "SELECT id,status,created_at FROM activity_interest" " WHERE activity_id=? AND user_id=?"
-            )
-            .bind(act_id, user["id"])
-            .first()
-        )
+        interest = await env.DB.prepare(
+            "SELECT id,status,created_at FROM activity_interest"
+            " WHERE activity_id=? AND user_id=?"
+        ).bind(act_id, user["id"]).first()
         user_interested = interest is not None
 
     is_host = bool(user and act.host_uid == user["id"])
 
-    ses_res = (
-        await env.DB.prepare(
-            "SELECT id,title,description,start_time,end_time,location,created_at"
-            " FROM sessions WHERE activity_id=? ORDER BY start_time"
-        )
-        .bind(act_id)
-        .all()
-    )
+    ses_res = await env.DB.prepare(
+        "SELECT id,title,description,start_time,end_time,location,created_at"
+        " FROM sessions WHERE activity_id=? ORDER BY start_time"
+    ).bind(act_id).all()
 
     sessions = []
     for s in ses_res.results or []:
-        sessions.append(
-            {
-                "id": s.id,
-                "title": s.title,
-                "description": await decrypt_aes(s.description or "", enc) if (is_enrolled or is_host) else None,
-                "start_time": s.start_time,
-                "end_time": s.end_time,
-                "location": await decrypt_aes(s.location or "", enc) if (is_enrolled or is_host) else None,
-            }
-        )
+        sessions.append({
+            "id":          s.id,
+            "title":       s.title,
+            "description": await decrypt_aes(s.description or "", enc) if (is_enrolled or is_host) else None,
+            "start_time":  s.start_time,
+            "end_time":    s.end_time,
+            "location":    await decrypt_aes(s.location or "", enc) if (is_enrolled or is_host) else None,
+        })
 
-    t_res = (
-        await env.DB.prepare(
-            "SELECT t.name FROM tags t" " JOIN activity_tags at2 ON at2.tag_id=t.id" " WHERE at2.activity_id=?"
-        )
-        .bind(act_id)
-        .all()
-    )
+    t_res = await env.DB.prepare(
+        "SELECT t.name FROM tags t"
+        " JOIN activity_tags at2 ON at2.tag_id=t.id"
+        " WHERE at2.activity_id=?"
+    ).bind(act_id).all()
 
-    count_row = (
-        await env.DB.prepare("SELECT COUNT(*) AS cnt FROM enrollments WHERE activity_id=? AND status='active'")
-        .bind(act_id)
-        .first()
-    )
-    interest_count_row = (
-        await env.DB.prepare(
-            "SELECT COUNT(*) AS cnt FROM activity_interest WHERE activity_id=? AND status='interested'"
-        )
-        .bind(act_id)
-        .first()
-    )
+    count_row = await env.DB.prepare(
+        "SELECT COUNT(*) AS cnt FROM enrollments WHERE activity_id=? AND status='active'"
+    ).bind(act_id).first()
+    interest_count_row = await env.DB.prepare(
+        "SELECT COUNT(*) AS cnt FROM activity_interest WHERE activity_id=? AND status='interested'"
+    ).bind(act_id).first()
 
     legacy_metadata = {}
     raw_metadata = await decrypt_aes(getattr(act, "legacy_metadata", "") or "", enc)
@@ -2724,71 +2561,53 @@ async def api_get_activity(activity_ref: str, req, env):
         except Exception:
             legacy_metadata = {}
 
-    return json_resp(
-        {
-            "activity": {
-                "id": act.id,
-                "title": act.title,
-                "description": await decrypt_aes(act.description or "", enc),
-                "learning_objectives": await decrypt_aes(getattr(act, "learning_objectives", "") or "", enc),
-                "prerequisites": await decrypt_aes(getattr(act, "prerequisites", "") or "", enc),
-                "type": act.type,
-                "format": act.format,
-                "schedule_type": act.schedule_type,
-                "status": getattr(act, "status", "published"),
-                "slug": getattr(act, "slug", "") or "",
-                "image_url": getattr(act, "image_url", "") or "",
-                "price_cents": int(getattr(act, "price_cents", 0) or 0),
-                "price_currency": getattr(act, "price_currency", "USD") or "USD",
-                "max_students": getattr(act, "max_students", 0) or 0,
-                "invite_only": bool(getattr(act, "invite_only", 0)),
-                "allow_individual_sessions": bool(getattr(act, "allow_individual_sessions", 0)),
-                "subject_id": getattr(act, "subject_id", "") or "",
-                "level": getattr(act, "level", "") or "",
-                "is_featured": bool(getattr(act, "is_featured", 0)),
-                "external_url": legacy_metadata.get("video_url")
-                or legacy_metadata.get("external_url")
-                or legacy_metadata.get("url")
-                or "",
-                "host_name": await decrypt_aes(act.host_name_enc or "", enc),
-                "participant_count": count_row.cnt if count_row else 0,
-                "interest_count": interest_count_row.cnt if interest_count_row else 0,
-                "tags": [t.name for t in (t_res.results or [])],
-                "created_at": act.created_at,
-            },
-            "sessions": sessions,
-            "is_enrolled": is_enrolled,
-            "is_host": is_host,
-            "is_completed": is_completed,
-            "user_interested": user_interested,
-            "interest": (
-                {
-                    "status": interest.status,
-                    "created_at": interest.created_at,
-                }
-                if interest
-                else None
-            ),
-            "completion": (
-                {
-                    "kind": completion.kind,
-                    "completed_at": completion.completed_at,
-                }
-                if completion
-                else None
-            ),
-            "enrollment": (
-                {
-                    "role": enrollment.role,
-                    "status": enrollment.status,
-                    "id": enrollment.id,
-                }
-                if enrollment
-                else None
-            ),
-        }
-    )
-
+    return json_resp({
+        "activity": {
+            "id":                act.id,
+            "title":             act.title,
+            "description":       await decrypt_aes(act.description or "", enc),
+            "learning_objectives": await decrypt_aes(getattr(act, "learning_objectives", "") or "", enc),
+            "prerequisites":     await decrypt_aes(getattr(act, "prerequisites", "") or "", enc),
+            "type":              act.type,
+            "format":            act.format,
+            "schedule_type":     act.schedule_type,
+            "status":            getattr(act, "status", "published"),
+            "slug":              getattr(act, "slug", "") or "",
+            "image_url":         getattr(act, "image_url", "") or "",
+            "price_cents":       int(getattr(act, "price_cents", 0) or 0),
+            "price_currency":    getattr(act, "price_currency", "USD") or "USD",
+            "max_students":      getattr(act, "max_students", 0) or 0,
+            "invite_only":       bool(getattr(act, "invite_only", 0)),
+            "allow_individual_sessions": bool(getattr(act, "allow_individual_sessions", 0)),
+            "subject_id":        getattr(act, "subject_id", "") or "",
+            "level":             getattr(act, "level", "") or "",
+            "is_featured":       bool(getattr(act, "is_featured", 0)),
+            "external_url":      legacy_metadata.get("video_url") or legacy_metadata.get("external_url") or legacy_metadata.get("url") or "",
+            "host_name":         await decrypt_aes(act.host_name_enc or "", enc),
+            "participant_count": count_row.cnt if count_row else 0,
+            "interest_count":    interest_count_row.cnt if interest_count_row else 0,
+            "tags":              [t.name for t in (t_res.results or [])],
+            "created_at":        act.created_at,
+        },
+        "sessions":    sessions,
+        "is_enrolled": is_enrolled,
+        "is_host":     is_host,
+        "is_completed": is_completed,
+        "user_interested": user_interested,
+        "interest": {
+            "status": interest.status,
+            "created_at": interest.created_at,
+        } if interest else None,
+        "completion": {
+            "kind": completion.kind,
+            "completed_at": completion.completed_at,
+        } if completion else None,
+        "enrollment":  {
+            "role":   enrollment.role,
+            "status": enrollment.status,
+            "id":     enrollment.id,
+        } if enrollment else None,
+    })
 
 _ACTIVITY_TYPES = ("course", "meetup", "workshop", "seminar", "club", "event", "video", "study_group", "other")
 _ACTIVITY_FORMATS = ("live", "self_paced", "hybrid")
@@ -2806,11 +2625,9 @@ async def api_update_activity(activity_ref: str, req, env):
         return bad_resp
 
     try:
-        act = (
-            await env.DB.prepare("SELECT id,host_id,slug FROM activities WHERE id=? OR slug=? LIMIT 1")
-            .bind(activity_ref, activity_ref)
-            .first()
-        )
+        act = await env.DB.prepare(
+            "SELECT id,host_id,slug FROM activities WHERE id=? OR slug=? LIMIT 1"
+        ).bind(activity_ref, activity_ref).first()
     except Exception as exc:
         await capture_exception(exc, req, env, "api_update_activity.lookup")
         return err("Could not update activity — please try again", 500)
@@ -2879,7 +2696,9 @@ async def api_update_activity(activity_ref: str, req, env):
         try:
             tag_ids = []
             for name in names:
-                await env.DB.prepare("INSERT OR IGNORE INTO tags (id,name) VALUES (?,?)").bind(new_id(), name).run()
+                await env.DB.prepare(
+                    "INSERT OR IGNORE INTO tags (id,name) VALUES (?,?)"
+                ).bind(new_id(), name).run()
                 row = await env.DB.prepare("SELECT id FROM tags WHERE name=?").bind(name).first()
                 if row:
                     tag_ids.append(row.id)
@@ -2893,17 +2712,17 @@ async def api_update_activity(activity_ref: str, req, env):
     stmts = []
     if sets:
         stmts.append(
-            env.DB.prepare("UPDATE activities SET " + ", ".join(sets) + " WHERE id=? AND host_id=?").bind(
-                *binds, act.id, user["id"]
-            )
+            env.DB.prepare(
+                "UPDATE activities SET " + ", ".join(sets) + " WHERE id=? AND host_id=?"
+            ).bind(*binds, act.id, user["id"])
         )
     if tag_ids is not None:
         stmts.append(env.DB.prepare("DELETE FROM activity_tags WHERE activity_id=?").bind(act.id))
         for tag_id in tag_ids:
             stmts.append(
-                env.DB.prepare("INSERT OR IGNORE INTO activity_tags (activity_id,tag_id) VALUES (?,?)").bind(
-                    act.id, tag_id
-                )
+                env.DB.prepare(
+                    "INSERT OR IGNORE INTO activity_tags (activity_id,tag_id) VALUES (?,?)"
+                ).bind(act.id, tag_id)
             )
 
     try:
@@ -2918,7 +2737,6 @@ async def api_update_activity(activity_ref: str, req, env):
 # ---------------------------------------------------------------------------
 # Calendar / iCalendar (RFC 5545) helpers & endpoints
 # ---------------------------------------------------------------------------
-
 
 def _escape_ical_text(text: str) -> str:
     """Escape special characters in iCalendar text values per RFC 5545."""
@@ -3043,25 +2861,17 @@ async def api_activity_calendar_ics(activity_ref: str, req, env):
     token = (params.get("token") or [None])[0] or req.headers.get("Authorization")
     user = verify_token(token or "", jwt_secret) if token and jwt_secret else None
 
-    act = (
-        await env.DB.prepare(
+    act = await env.DB.prepare(
+        "SELECT a.*, u.name AS host_name_enc, u.id AS host_uid"
+        " FROM activities a JOIN users u ON a.host_id=u.id"
+        " WHERE a.slug=?"
+    ).bind(activity_ref).first()
+    if not act:
+        act = await env.DB.prepare(
             "SELECT a.*, u.name AS host_name_enc, u.id AS host_uid"
             " FROM activities a JOIN users u ON a.host_id=u.id"
-            " WHERE a.slug=?"
-        )
-        .bind(activity_ref)
-        .first()
-    )
-    if not act:
-        act = (
-            await env.DB.prepare(
-                "SELECT a.*, u.name AS host_name_enc, u.id AS host_uid"
-                " FROM activities a JOIN users u ON a.host_id=u.id"
-                " WHERE a.id=?"
-            )
-            .bind(activity_ref)
-            .first()
-        )
+            " WHERE a.id=?"
+        ).bind(activity_ref).first()
     if not act:
         return Response(
             "Activity not found\r\n",
@@ -3081,23 +2891,17 @@ async def api_activity_calendar_ics(activity_ref: str, req, env):
     is_host = bool(user and act.host_uid == user.get("id"))
     is_enrolled = False
     if user and user.get("id") and not is_host:
-        enrollment = (
-            await env.DB.prepare("SELECT id FROM enrollments WHERE activity_id=? AND user_id=? AND status='active'")
-            .bind(act_id, user["id"])
-            .first()
-        )
+        enrollment = await env.DB.prepare(
+            "SELECT id FROM enrollments WHERE activity_id=? AND user_id=? AND status='active'"
+        ).bind(act_id, user["id"]).first()
         is_enrolled = enrollment is not None
 
     has_full_access = is_host or is_enrolled
 
-    ses_res = (
-        await env.DB.prepare(
-            "SELECT id, title, description, start_time, end_time, location, created_at"
-            " FROM sessions WHERE activity_id=? ORDER BY start_time ASC"
-        )
-        .bind(act_id)
-        .all()
-    )
+    ses_res = await env.DB.prepare(
+        "SELECT id, title, description, start_time, end_time, location, created_at"
+        " FROM sessions WHERE activity_id=? ORDER BY start_time ASC"
+    ).bind(act_id).all()
 
     origin = urlparse(req.url).scheme + "://" + urlparse(req.url).netloc
     act_url = f"{origin}/activity/{getattr(act, 'slug', None) or act_id}"
@@ -3127,31 +2931,27 @@ async def api_activity_calendar_ics(activity_ref: str, req, env):
             summary = f"{act_title}: {s.title}" if s.title else act_title
             desc = s_desc if s_desc else act_desc
 
-            events.append(
-                {
-                    "uid": f"session-{s.id}@alphaonelabs.com",
-                    "summary": summary,
-                    "description": desc,
-                    "location": s_loc,
-                    "start_time": s.start_time,
-                    "end_time": s.end_time,
-                    "created_at": getattr(s, "created_at", None),
-                    "url": act_url,
-                }
-            )
-    else:
-        events.append(
-            {
-                "uid": f"activity-{act_id}@alphaonelabs.com",
-                "summary": act_title,
-                "description": act_desc,
-                "location": "Online / Alpha One Labs",
-                "start_time": getattr(act, "created_at", None),
-                "end_time": None,
-                "created_at": getattr(act, "created_at", None),
+            events.append({
+                "uid": f"session-{s.id}@alphaonelabs.com",
+                "summary": summary,
+                "description": desc,
+                "location": s_loc,
+                "start_time": s.start_time,
+                "end_time": s.end_time,
+                "created_at": getattr(s, "created_at", None),
                 "url": act_url,
-            }
-        )
+            })
+    else:
+        events.append({
+            "uid": f"activity-{act_id}@alphaonelabs.com",
+            "summary": act_title,
+            "description": act_desc,
+            "location": "Online / Alpha One Labs",
+            "start_time": getattr(act, "created_at", None),
+            "end_time": None,
+            "created_at": getattr(act, "created_at", None),
+            "url": act_url,
+        })
 
     vcal_text = _generate_vcalendar(
         events,
@@ -3192,22 +2992,18 @@ async def api_user_calendar_ics(req, env):
 
     user_id = user["id"]
 
-    rows = (
-        await env.DB.prepare(
-            "SELECT DISTINCT"
-            " s.id AS session_id, s.title AS session_title, s.description AS session_desc,"
-            " s.start_time, s.end_time, s.location AS session_loc, s.created_at AS session_created,"
-            " a.id AS activity_id, a.slug AS activity_slug, a.title AS activity_title, a.description AS activity_desc,"
-            " CASE WHEN a.host_id = ? THEN 'host' ELSE 'participant' END AS user_role"
-            " FROM activities a"
-            " LEFT JOIN enrollments e ON e.activity_id = a.id AND e.user_id = ? AND e.status = 'active'"
-            " LEFT JOIN sessions s ON s.activity_id = a.id"
-            " WHERE (a.host_id = ? OR e.id IS NOT NULL)"
-            " ORDER BY s.start_time ASC"
-        )
-        .bind(user_id, user_id, user_id)
-        .all()
-    )
+    rows = await env.DB.prepare(
+        "SELECT DISTINCT"
+        " s.id AS session_id, s.title AS session_title, s.description AS session_desc,"
+        " s.start_time, s.end_time, s.location AS session_loc, s.created_at AS session_created,"
+        " a.id AS activity_id, a.slug AS activity_slug, a.title AS activity_title, a.description AS activity_desc,"
+        " CASE WHEN a.host_id = ? THEN 'host' ELSE 'participant' END AS user_role"
+        " FROM activities a"
+        " LEFT JOIN enrollments e ON e.activity_id = a.id AND e.user_id = ? AND e.status = 'active'"
+        " LEFT JOIN sessions s ON s.activity_id = a.id"
+        " WHERE (a.host_id = ? OR e.id IS NOT NULL)"
+        " ORDER BY s.start_time ASC"
+    ).bind(user_id, user_id, user_id).all()
 
     origin = urlparse(req.url).scheme + "://" + urlparse(req.url).netloc
     events = []
@@ -3224,18 +3020,16 @@ async def api_user_calendar_ics(req, env):
                         act_desc = await decrypt_aes(r.activity_desc, enc)
                     except Exception:
                         act_desc = r.activity_desc
-                events.append(
-                    {
-                        "uid": uid,
-                        "summary": f"{r.activity_title} ({r.user_role.capitalize()})",
-                        "description": act_desc,
-                        "location": "Online / Alpha One Labs",
-                        "start_time": None,
-                        "end_time": None,
-                        "created_at": None,
-                        "url": f"{origin}/activity/{r.activity_slug or r.activity_id}",
-                    }
-                )
+                events.append({
+                    "uid": uid,
+                    "summary": f"{r.activity_title} ({r.user_role.capitalize()})",
+                    "description": act_desc,
+                    "location": "Online / Alpha One Labs",
+                    "start_time": None,
+                    "end_time": None,
+                    "created_at": None,
+                    "url": f"{origin}/activity/{r.activity_slug or r.activity_id}",
+                })
             continue
 
         uid = f"session-{r.session_id}@alphaonelabs.com"
@@ -3265,18 +3059,16 @@ async def api_user_calendar_ics(req, env):
         if r.user_role == "host":
             summary = f"[Teaching] {summary}"
 
-        events.append(
-            {
-                "uid": uid,
-                "summary": summary,
-                "description": s_desc,
-                "location": s_loc,
-                "start_time": r.start_time,
-                "end_time": r.end_time,
-                "created_at": r.session_created,
-                "url": f"{origin}/activity/{r.activity_slug or r.activity_id}",
-            }
-        )
+        events.append({
+            "uid": uid,
+            "summary": summary,
+            "description": s_desc,
+            "location": s_loc,
+            "start_time": r.start_time,
+            "end_time": r.end_time,
+            "created_at": r.session_created,
+            "url": f"{origin}/activity/{r.activity_slug or r.activity_id}",
+        })
 
     vcal_text = _generate_vcalendar(
         events,
@@ -3301,20 +3093,16 @@ async def api_complete_activity(activity_ref: str, req, env):
     if not user:
         return err("Authentication required", 401)
 
-    act = (
-        await env.DB.prepare("SELECT id,title,type,host_id FROM activities WHERE slug=? OR id=? LIMIT 1")
-        .bind(activity_ref, activity_ref)
-        .first()
-    )
+    act = await env.DB.prepare(
+        "SELECT id,title,type,host_id FROM activities WHERE slug=? OR id=? LIMIT 1"
+    ).bind(activity_ref, activity_ref).first()
     if not act:
         return err("Activity not found", 404)
 
     if act.host_id != user["id"]:
-        enrollment = (
-            await env.DB.prepare("SELECT id FROM enrollments WHERE activity_id=? AND user_id=?")
-            .bind(act.id, user["id"])
-            .first()
-        )
+        enrollment = await env.DB.prepare(
+            "SELECT id FROM enrollments WHERE activity_id=? AND user_id=?"
+        ).bind(act.id, user["id"]).first()
         if not enrollment:
             return err("Join this activity before marking it complete", 403)
 
@@ -3326,13 +3114,10 @@ async def api_complete_activity(activity_ref: str, req, env):
         " ON CONFLICT(activity_id,user_id,kind) DO UPDATE SET completed_at=datetime('now')"
     ).bind(completion_id, act.id, user["id"], kind).run()
 
-    return ok(
-        {
-            "activity_id": act.id,
-            "kind": kind,
-        },
-        "Activity marked " + kind,
-    )
+    return ok({
+        "activity_id": act.id,
+        "kind": kind,
+    }, "Activity marked " + kind)
 
 
 async def api_express_activity_interest(activity_ref: str, req, env):
@@ -3344,11 +3129,9 @@ async def api_express_activity_interest(activity_ref: str, req, env):
     if bad_resp:
         return bad_resp
 
-    act = (
-        await env.DB.prepare("SELECT id,title,host_id FROM activities WHERE slug=? OR id=? LIMIT 1")
-        .bind(activity_ref, activity_ref)
-        .first()
-    )
+    act = await env.DB.prepare(
+        "SELECT id,title,host_id FROM activities WHERE slug=? OR id=? LIMIT 1"
+    ).bind(activity_ref, activity_ref).first()
     if not act:
         return err("Activity not found", 404)
 
@@ -3367,32 +3150,21 @@ async def api_express_activity_interest(activity_ref: str, req, env):
         "interested",
     ).run()
 
-    count_row = (
-        await env.DB.prepare(
-            "SELECT COUNT(*) AS cnt FROM activity_interest WHERE activity_id=? AND status='interested'"
-        )
-        .bind(act.id)
-        .first()
-    )
+    count_row = await env.DB.prepare(
+        "SELECT COUNT(*) AS cnt FROM activity_interest WHERE activity_id=? AND status='interested'"
+    ).bind(act.id).first()
 
-    await emit_event(
-        env,
-        "ACTIVITY_INTEREST_EXPRESSED",
-        {
-            "user_id": user["id"],
-            "activity_id": act.id,
-            "activity_title": act.title,
-            "recipient_ids": [act.host_id],
-        },
-    )
+    await emit_event(env, "ACTIVITY_INTEREST_EXPRESSED", {
+        "user_id": user["id"],
+        "activity_id": act.id,
+        "activity_title": act.title,
+        "recipient_ids": [act.host_id],
+    })
 
-    return ok(
-        {
-            "activity_id": act.id,
-            "interest_count": count_row.cnt if count_row else 1,
-        },
-        "Interest recorded",
-    )
+    return ok({
+        "activity_id": act.id,
+        "interest_count": count_row.cnt if count_row else 1,
+    }, "Interest recorded")
 
 
 async def api_generate_certificate(request, env, target_id):
@@ -3400,24 +3172,18 @@ async def api_generate_certificate(request, env, target_id):
     if not user:
         return err("Authentication required", 401)
 
-    enrollment = (
-        await env.DB.prepare(
-            "SELECT e.*, a.host_id FROM enrollments e " "JOIN activities a ON e.activity_id = a.id " "WHERE e.id = ?"
-        )
-        .bind(target_id)
-        .first()
-    )
+    enrollment = await env.DB.prepare(
+        "SELECT e.*, a.host_id FROM enrollments e "
+        "JOIN activities a ON e.activity_id = a.id "
+        "WHERE e.id = ?"
+    ).bind(target_id).first()
 
     if not enrollment:
-        enrollment = (
-            await env.DB.prepare(
-                "SELECT e.*, a.host_id FROM enrollments e "
-                "JOIN activities a ON e.activity_id = a.id "
-                "WHERE (a.id = ? OR a.slug = ?) AND e.user_id = ?"
-            )
-            .bind(target_id, target_id, user["id"])
-            .first()
-        )
+        enrollment = await env.DB.prepare(
+            "SELECT e.*, a.host_id FROM enrollments e "
+            "JOIN activities a ON e.activity_id = a.id "
+            "WHERE (a.id = ? OR a.slug = ?) AND e.user_id = ?"
+        ).bind(target_id, target_id, user["id"]).first()
 
     if not enrollment:
         return err("Enrollment not found", 404)
@@ -3431,45 +3197,43 @@ async def api_generate_certificate(request, env, target_id):
         return err("Enrollment is cancelled", 400)
 
     if enrollment.status != "completed":
-        comp = (
-            await env.DB.prepare("SELECT id FROM activity_completions WHERE activity_id=? AND user_id=? LIMIT 1")
-            .bind(enrollment.activity_id, enrollment.user_id)
-            .first()
-        )
+        comp = await env.DB.prepare(
+            "SELECT id FROM activity_completions WHERE activity_id=? AND user_id=? LIMIT 1"
+        ).bind(enrollment.activity_id, enrollment.user_id).first()
         if comp:
-            await env.DB.prepare("UPDATE enrollments SET status='completed' WHERE id=?").bind(enrollment_id).run()
+            await env.DB.prepare(
+                "UPDATE enrollments SET status='completed' WHERE id=?"
+            ).bind(enrollment_id).run()
         else:
             return err(
                 "Enrollment is not completed yet. Finish all sessions to earn your certificate.",
                 400,
             )
 
-    existing = await env.DB.prepare("SELECT id FROM certificates WHERE enrollment_id = ?").bind(enrollment_id).first()
+    existing = await env.DB.prepare(
+        "SELECT id FROM certificates WHERE enrollment_id = ?"
+    ).bind(enrollment_id).first()
     if existing:
-        return ok(
-            {
-                "uuid": existing.id,
-                "url": "/certificate.html?uuid=" + existing.id,
-            }
-        )
+        return ok({
+            "uuid": existing.id,
+            "url": "/certificate.html?uuid=" + existing.id,
+        })
 
     cert_uuid = new_id()
     try:
-        await env.DB.prepare("INSERT INTO certificates (id, enrollment_id) VALUES (?, ?)").bind(
-            cert_uuid, enrollment_id
-        ).run()
+        await env.DB.prepare(
+            "INSERT INTO certificates (id, enrollment_id) VALUES (?, ?)"
+        ).bind(cert_uuid, enrollment_id).run()
     except Exception as exc:
         # Handle UNIQUE constraint violation (concurrent duplicate request)
-        existing_after = (
-            await env.DB.prepare("SELECT id FROM certificates WHERE enrollment_id = ?").bind(enrollment_id).first()
-        )
+        existing_after = await env.DB.prepare(
+            "SELECT id FROM certificates WHERE enrollment_id = ?"
+        ).bind(enrollment_id).first()
         if existing_after:
-            return ok(
-                {
-                    "uuid": existing_after.id,
-                    "url": "/certificate.html?uuid=" + existing_after.id,
-                }
-            )
+            return ok({
+                "uuid": existing_after.id,
+                "url": "/certificate.html?uuid=" + existing_after.id,
+            })
         await capture_exception(exc, request, env, "api_generate_certificate.insert")
         return err("Failed to generate certificate", 500)
 
@@ -3483,42 +3247,34 @@ async def api_generate_certificate(request, env, target_id):
         category="system",
     )
 
-    return ok(
-        {
-            "uuid": cert_uuid,
-            "url": "/certificate.html?uuid=" + cert_uuid,
-        }
-    )
+    return ok({
+        "uuid": cert_uuid,
+        "url": "/certificate.html?uuid=" + cert_uuid,
+    })
 
 
 async def api_get_certificate(request, env, cert_uuid):
-    row = (
-        await env.DB.prepare(
-            "SELECT c.id, c.issued_at, c.enrollment_id, "
-            "u.name as student_name_enc, "
-            "a.title as activity_title "
-            "FROM certificates c "
-            "JOIN enrollments e ON c.enrollment_id = e.id "
-            "JOIN users u ON e.user_id = u.id "
-            "JOIN activities a ON e.activity_id = a.id "
-            "WHERE c.id = ?"
-        )
-        .bind(cert_uuid)
-        .first()
-    )
+    row = await env.DB.prepare(
+        "SELECT c.id, c.issued_at, c.enrollment_id, "
+        "u.name as student_name_enc, "
+        "a.title as activity_title "
+        "FROM certificates c "
+        "JOIN enrollments e ON c.enrollment_id = e.id "
+        "JOIN users u ON e.user_id = u.id "
+        "JOIN activities a ON e.activity_id = a.id "
+        "WHERE c.id = ?"
+    ).bind(cert_uuid).first()
     if not row:
         return err("Certificate not found", 404)
 
     student_name = await decrypt_aes(row.student_name_enc, env.ENCRYPTION_KEY)
-    return ok(
-        {
-            "uuid": cert_uuid,
-            "student_name": student_name,
-            "activity_title": row.activity_title,
-            "issued_at": row.issued_at,
-            "enrollment_id": row.enrollment_id,
-        }
-    )
+    return ok({
+        "uuid": cert_uuid,
+        "student_name": student_name,
+        "activity_title": row.activity_title,
+        "issued_at": row.issued_at,
+        "enrollment_id": row.enrollment_id,
+    })
 
 
 async def api_join(req, env):
@@ -3536,13 +3292,10 @@ async def api_join(req, env):
         return err("activity_id is required")
 
     # 1️⃣ Get activity
-    act = (
-        await env.DB.prepare(
-            "SELECT id, title, host_id, status, price_cents, invite_only, max_students" " FROM activities WHERE id=?"
-        )
-        .bind(act_id)
-        .first()
-    )
+    act = await env.DB.prepare(
+        "SELECT id, title, host_id, status, price_cents, invite_only, max_students"
+        " FROM activities WHERE id=?"
+    ).bind(act_id).first()
 
     if not act:
         return err("Activity not found", 404)
@@ -3556,22 +3309,18 @@ async def api_join(req, env):
         return err("This activity is invite-only")
     max_students = int(getattr(act, "max_students", 0) or 0)
     if max_students > 0:
-        count_row = (
-            await env.DB.prepare("SELECT COUNT(*) AS cnt FROM enrollments WHERE activity_id=? AND status='active'")
-            .bind(act_id)
-            .first()
-        )
+        count_row = await env.DB.prepare(
+            "SELECT COUNT(*) AS cnt FROM enrollments WHERE activity_id=? AND status='active'"
+        ).bind(act_id).first()
         if int(getattr(count_row, "cnt", 0) or 0) >= max_students:
             return err("This activity is full")
 
     # 2️⃣ Insert enrollment
     enr_id = new_id()
     try:
-        insert_res = (
-            await env.DB.prepare("INSERT OR IGNORE INTO enrollments (id,activity_id,user_id,role) VALUES (?,?,?,?)")
-            .bind(enr_id, act_id, user["id"], "participant")
-            .run()
-        )
+        insert_res = await env.DB.prepare(
+            "INSERT OR IGNORE INTO enrollments (id,activity_id,user_id,role) VALUES (?,?,?,?)"
+        ).bind(enr_id, act_id, user["id"], "participant").run()
     except Exception as e:
         await capture_exception(e, req, env, "api_join.insert_enrollment")
         return err("Failed to join activity — please try again", 500)
@@ -3596,7 +3345,9 @@ async def api_join(req, env):
 
     if host_id != user["id"]:
         try:
-            u_row = await env.DB.prepare("SELECT name FROM users WHERE id=?").bind(user["id"]).first()
+            u_row = await env.DB.prepare(
+                "SELECT name FROM users WHERE id=?"
+            ).bind(user["id"]).first()
 
             if u_row and u_row.name:
                 dec_name = await decrypt_aes(u_row.name, env.ENCRYPTION_KEY)
@@ -3607,23 +3358,17 @@ async def api_join(req, env):
 
     # 5️⃣ Emit notification
     try:
-        await emit_event(
-            env,
-            "USER_ENROLLED",
-            {
-                "user_id": user["id"],
-                "host_id": host_id,
-                "activity_id": act_id,
-                "activity_title": getattr(act, "title", "Activity"),
-                "participant_name": participant_name,
-            },
-        )
+        await emit_event(env, "USER_ENROLLED", {
+            "user_id": user["id"],
+            "host_id": host_id,
+            "activity_id": act_id,
+            "activity_title": getattr(act, "title", "Activity"),
+            "participant_name": participant_name,
+        })
     except Exception:
         pass
 
     return ok(None, "Joined activity successfully")
-
-
 async def api_dashboard(req, env):
     user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
     if not user:
@@ -3631,84 +3376,66 @@ async def api_dashboard(req, env):
 
     enc = env.ENCRYPTION_KEY
 
-    res = (
-        await env.DB.prepare(
-            "SELECT a.id,a.title,a.description,a.slug,a.type,a.format,a.schedule_type,a.created_at,"
-            "(SELECT COUNT(*) FROM enrollments WHERE activity_id=a.id AND status='active')"
-            " AS participant_count,"
-            "(SELECT COUNT(*) FROM sessions WHERE activity_id=a.id) AS session_count"
-            " FROM activities a WHERE a.host_id=? ORDER BY a.created_at DESC"
-        )
-        .bind(user["id"])
-        .all()
-    )
+    res = await env.DB.prepare(
+        "SELECT a.id,a.title,a.description,a.slug,a.type,a.format,a.schedule_type,a.created_at,"
+        "(SELECT COUNT(*) FROM enrollments WHERE activity_id=a.id AND status='active')"
+        " AS participant_count,"
+        "(SELECT COUNT(*) FROM sessions WHERE activity_id=a.id) AS session_count"
+        " FROM activities a WHERE a.host_id=? ORDER BY a.created_at DESC"
+    ).bind(user["id"]).all()
 
     hosted = []
     for r in res.results or []:
         desc = await decrypt_aes(r.description or "", enc)
-        t_res = (
-            await env.DB.prepare(
-                "SELECT t.name FROM tags t JOIN activity_tags at2 ON at2.tag_id=t.id" " WHERE at2.activity_id=?"
-            )
-            .bind(r.id)
-            .all()
-        )
-        hosted.append(
-            {
-                "id": r.id,
-                "slug": getattr(r, "slug", "") or "",
-                "title": r.title,
-                "description": desc,
-                "type": r.type,
-                "format": r.format,
-                "schedule_type": r.schedule_type,
-                "participant_count": r.participant_count,
-                "session_count": r.session_count,
-                "tags": [t.name for t in (t_res.results or [])],
-                "created_at": r.created_at,
-            }
-        )
+        t_res = await env.DB.prepare(
+            "SELECT t.name FROM tags t JOIN activity_tags at2 ON at2.tag_id=t.id"
+            " WHERE at2.activity_id=?"
+        ).bind(r.id).all()
+        hosted.append({
+            "id":                r.id,
+            "slug":              getattr(r, "slug", "") or "",
+            "title":             r.title,
+            "description":       desc,
+            "type":              r.type,
+            "format":            r.format,
+            "schedule_type":     r.schedule_type,
+            "participant_count": r.participant_count,
+            "session_count":     r.session_count,
+            "tags":              [t.name for t in (t_res.results or [])],
+            "created_at":        r.created_at,
+        })
 
-    res2 = (
-        await env.DB.prepare(
-            "SELECT a.id,a.title,a.description,a.slug,a.type,a.format,a.schedule_type,"
-            "e.role AS enr_role,e.status AS enr_status,e.created_at AS joined_at,"
-            "u.name AS host_name_enc"
-            " FROM enrollments e"
-            " JOIN activities a ON e.activity_id=a.id"
-            " JOIN users u ON a.host_id=u.id"
-            " WHERE e.user_id=? ORDER BY e.created_at DESC"
-        )
-        .bind(user["id"])
-        .all()
-    )
+    res2 = await env.DB.prepare(
+        "SELECT a.id,a.title,a.description,a.slug,a.type,a.format,a.schedule_type,"
+        "e.role AS enr_role,e.status AS enr_status,e.created_at AS joined_at,"
+        "u.name AS host_name_enc"
+        " FROM enrollments e"
+        " JOIN activities a ON e.activity_id=a.id"
+        " JOIN users u ON a.host_id=u.id"
+        " WHERE e.user_id=? ORDER BY e.created_at DESC"
+    ).bind(user["id"]).all()
 
     joined = []
     for r in res2.results or []:
         desc = await decrypt_aes(r.description or "", enc)
-        t_res = (
-            await env.DB.prepare(
-                "SELECT t.name FROM tags t JOIN activity_tags at2 ON at2.tag_id=t.id" " WHERE at2.activity_id=?"
-            )
-            .bind(r.id)
-            .all()
-        )
-        joined.append(
-            {
-                "id": r.id,
-                "slug": getattr(r, "slug", "") or "",
-                "title": r.title,
-                "description": desc,
-                "type": r.type,
-                "format": r.format,
-                "schedule_type": r.schedule_type,
-                "enr_role": r.enr_role,
-                "enr_status": r.enr_status,
-                "host_name": await decrypt_aes(r.host_name_enc or "", enc),
-                "tags": [t.name for t in (t_res.results or [])],
-                "joined_at": r.joined_at,
-            }
-        )
+        t_res = await env.DB.prepare(
+            "SELECT t.name FROM tags t JOIN activity_tags at2 ON at2.tag_id=t.id"
+            " WHERE at2.activity_id=?"
+        ).bind(r.id).all()
+        joined.append({
+            "id":            r.id,
+            "slug":          getattr(r, "slug", "") or "",
+            "title":         r.title,
+            "description":   desc,
+            "type":          r.type,
+            "format":        r.format,
+            "schedule_type": r.schedule_type,
+            "enr_role":      r.enr_role,
+            "enr_status":    r.enr_status,
+            "host_name":     await decrypt_aes(r.host_name_enc or "", enc),
+            "tags":          [t.name for t in (t_res.results or [])],
+            "joined_at":     r.joined_at,
+        })
 
     return json_resp({"user": user, "hosted_activities": hosted, "joined_activities": joined})
 
@@ -3722,43 +3449,33 @@ async def api_profile(req, env):
     await _ensure_user_profile(env, user["id"], enc)
 
     if req.method.upper() == "GET":
-        row = (
-            await env.DB.prepare(
-                "SELECT u.id,u.name,u.username,u.email,u.role,p.bio,p.expertise,p.avatar_url,"
-                "p.discord_username,p.slack_username,p.github_username,p.is_teacher,p.is_profile_public,"
-                "p.how_did_you_hear_about_us,p.referral_code,p.referral_earnings_cents"
-                " FROM users u LEFT JOIN user_profiles p ON p.user_id=u.id WHERE u.id=?"
-            )
-            .bind(user["id"])
-            .first()
-        )
+        row = await env.DB.prepare(
+            "SELECT u.id,u.name,u.username,u.email,u.role,p.bio,p.expertise,p.avatar_url,"
+            "p.discord_username,p.slack_username,p.github_username,p.is_teacher,p.is_profile_public,"
+            "p.how_did_you_hear_about_us,p.referral_code,p.referral_earnings_cents"
+            " FROM users u LEFT JOIN user_profiles p ON p.user_id=u.id WHERE u.id=?"
+        ).bind(user["id"]).first()
         if not row:
             return err("Profile not found", 404)
         referral_code = await decrypt_aes(getattr(row, "referral_code", "") or "", enc)
-        return json_resp(
-            {
-                "profile": {
-                    "id": row.id,
-                    "name": await decrypt_aes(row.name or "", enc),
-                    "username": await decrypt_aes(row.username or "", enc),
-                    "email": await decrypt_aes(row.email or "", enc),
-                    "role": row.role,
-                    "bio": await decrypt_aes(getattr(row, "bio", "") or "", enc),
-                    "expertise": await decrypt_aes(getattr(row, "expertise", "") or "", enc),
-                    "avatar_url": getattr(row, "avatar_url", "") or "",
-                    "discord_username": await decrypt_aes(getattr(row, "discord_username", "") or "", enc),
-                    "slack_username": await decrypt_aes(getattr(row, "slack_username", "") or "", enc),
-                    "github_username": await decrypt_aes(getattr(row, "github_username", "") or "", enc),
-                    "is_teacher": bool(getattr(row, "is_teacher", 0)),
-                    "is_profile_public": bool(getattr(row, "is_profile_public", 0)),
-                    "how_did_you_hear_about_us": await decrypt_aes(
-                        getattr(row, "how_did_you_hear_about_us", "") or "", enc
-                    ),
-                    "referral_code": referral_code if referral_code != "[decryption error]" else "",
-                    "referral_earnings_cents": int(getattr(row, "referral_earnings_cents", 0) or 0),
-                }
-            }
-        )
+        return json_resp({"profile": {
+            "id": row.id,
+            "name": await decrypt_aes(row.name or "", enc),
+            "username": await decrypt_aes(row.username or "", enc),
+            "email": await decrypt_aes(row.email or "", enc),
+            "role": row.role,
+            "bio": await decrypt_aes(getattr(row, "bio", "") or "", enc),
+            "expertise": await decrypt_aes(getattr(row, "expertise", "") or "", enc),
+            "avatar_url": getattr(row, "avatar_url", "") or "",
+            "discord_username": await decrypt_aes(getattr(row, "discord_username", "") or "", enc),
+            "slack_username": await decrypt_aes(getattr(row, "slack_username", "") or "", enc),
+            "github_username": await decrypt_aes(getattr(row, "github_username", "") or "", enc),
+            "is_teacher": bool(getattr(row, "is_teacher", 0)),
+            "is_profile_public": bool(getattr(row, "is_profile_public", 0)),
+            "how_did_you_hear_about_us": await decrypt_aes(getattr(row, "how_did_you_hear_about_us", "") or "", enc),
+            "referral_code": referral_code if referral_code != "[decryption error]" else "",
+            "referral_earnings_cents": int(getattr(row, "referral_earnings_cents", 0) or 0),
+        }})
 
     if req.method.upper() != "PATCH":
         return err("Method not allowed", 405)
@@ -3805,6 +3522,7 @@ async def api_profile(req, env):
 
 
 async def api_change_password(req, env):
+
     """POST /api/profile/password — start a password change.
     The current password is verified here, but the new password is only applied
     after the user confirms via a one-time link sent to their email address.
@@ -3829,9 +3547,9 @@ async def api_change_password(req, env):
 
     enc = env.ENCRYPTION_KEY
     try:
-        row = (
-            await env.DB.prepare("SELECT username, email, password_hash FROM users WHERE id=?").bind(user["id"]).first()
-        )
+        row = await env.DB.prepare(
+            "SELECT username, email, password_hash FROM users WHERE id=?"
+        ).bind(user["id"]).first()
     except Exception as exc:
         await capture_exception(exc, req, env, "api_change_password.lookup")
         return err("Could not change password — please try again", 500)
@@ -3841,7 +3559,8 @@ async def api_change_password(req, env):
 
     username = await decrypt_aes(row.username or "", enc)
     email = await decrypt_aes(row.email or "", enc)
-    if not username or username == "[decryption error]" or not email or email == "[decryption error]":
+    if (not username or username == "[decryption error]"
+            or not email or email == "[decryption error]"):
         return err("Could not change password — please try again", 500)
 
     password_error = validate_password_strength(new_password, username)
@@ -3855,14 +3574,10 @@ async def api_change_password(req, env):
 
     # Per-account cooldown so the inbox can't be flooded with confirmation emails.
     try:
-        recent = (
-            await env.DB.prepare(
-                "SELECT id FROM password_change_requests"
-                " WHERE user_id=? AND created_at > datetime('now', '-2 minutes')"
-            )
-            .bind(user["id"])
-            .first()
-        )
+        recent = await env.DB.prepare(
+            "SELECT id FROM password_change_requests"
+            " WHERE user_id=? AND created_at > datetime('now', '-2 minutes')"
+        ).bind(user["id"]).first()
     except Exception as exc:
         await capture_exception(exc, req, env, "api_change_password.cooldown_check")
         return err("Could not change password — please try again", 500)
@@ -3873,22 +3588,21 @@ async def api_change_password(req, env):
         )
     token = generate_secure_token()
     token_hash = hash_token(token)
-    expires_at = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=1)).strftime(
-        "%Y-%m-%d %H:%M:%S"
-    )
+    expires_at = (
+        datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=1)
+    ).strftime("%Y-%m-%d %H:%M:%S")
 
     try:
         # Only one pending request per user; a new request replaces the old one.
-        await env.DB.prepare("DELETE FROM password_change_requests WHERE user_id=?").bind(user["id"]).run()
+        await env.DB.prepare(
+            "DELETE FROM password_change_requests WHERE user_id=?"
+        ).bind(user["id"]).run()
         await env.DB.prepare(
             "INSERT INTO password_change_requests"
             " (id,user_id,token_hash,new_password_hash,expires_at) VALUES (?,?,?,?,?)"
         ).bind(
-            new_id(),
-            user["id"],
-            token_hash,
-            hash_password(new_password, username),
-            expires_at,
+            new_id(), user["id"], token_hash,
+            hash_password(new_password, username), expires_at,
         ).run()
     except Exception as exc:
         await capture_exception(exc, req, env, "api_change_password.store_request")
@@ -3897,7 +3611,9 @@ async def api_change_password(req, env):
     sent = await send_password_change_email(email, username, token, env, req)
     if not sent:
         try:
-            await env.DB.prepare("DELETE FROM password_change_requests WHERE token_hash=?").bind(token_hash).run()
+            await env.DB.prepare(
+                "DELETE FROM password_change_requests WHERE token_hash=?"
+            ).bind(token_hash).run()
         except Exception:
             pass
         return err("Could not send the confirmation email. Please try again later.", 500)
@@ -3919,14 +3635,10 @@ async def api_confirm_password_change(req, env):
         return err("Confirmation token is required")
 
     try:
-        row = (
-            await env.DB.prepare(
-                "SELECT id, user_id, new_password_hash FROM password_change_requests"
-                " WHERE token_hash=? AND expires_at > datetime('now')"
-            )
-            .bind(hash_token(token))
-            .first()
-        )
+        row = await env.DB.prepare(
+            "SELECT id, user_id, new_password_hash FROM password_change_requests"
+            " WHERE token_hash=? AND expires_at > datetime('now')"
+        ).bind(hash_token(token)).first()
     except Exception as exc:
         await capture_exception(exc, req, env, "api_confirm_password_change.lookup")
         return err("Could not confirm the password change — please try again", 500)
@@ -3935,10 +3647,12 @@ async def api_confirm_password_change(req, env):
         return err("This confirmation link is invalid or has expired.", 400)
 
     try:
-        await env.DB.prepare("UPDATE users SET password_hash=? WHERE id=?").bind(
-            row.new_password_hash, row.user_id
-        ).run()
-        await env.DB.prepare("DELETE FROM password_change_requests WHERE id=?").bind(row.id).run()
+        await env.DB.prepare(
+            "UPDATE users SET password_hash=? WHERE id=?"
+        ).bind(row.new_password_hash, row.user_id).run()
+        await env.DB.prepare(
+            "DELETE FROM password_change_requests WHERE id=?"
+        ).bind(row.id).run()
     except Exception as exc:
         await capture_exception(exc, req, env, "api_confirm_password_change.update")
         return err("Could not confirm the password change — please try again", 500)
@@ -4033,7 +3747,9 @@ async def api_feedback(req, env):
         return err("Feedback message is too long")
 
     async def insert_feedback():
-        await env.DB.prepare("INSERT INTO feedback_messages (id,user_id,name,email,message) VALUES (?,?,?,?,?)").bind(
+        await env.DB.prepare(
+            "INSERT INTO feedback_messages (id,user_id,name,email,message) VALUES (?,?,?,?,?)"
+        ).bind(
             new_id(),
             user["id"] if user else None,
             await encrypt_aes(name, env.ENCRYPTION_KEY),
@@ -4059,32 +3775,24 @@ async def api_get_referral(req, env):
         return err("Authentication required", 401)
     enc = env.ENCRYPTION_KEY
     profile = await _ensure_user_profile(env, user["id"], enc)
-    referred = (
-        await env.DB.prepare("SELECT COUNT(*) AS cnt FROM user_profiles WHERE referred_by_user_id=?")
-        .bind(user["id"])
-        .first()
-    )
-    enrolled = (
-        await env.DB.prepare(
-            "SELECT COUNT(DISTINCT e.id) AS cnt"
-            " FROM user_profiles up JOIN enrollments e ON e.user_id=up.user_id"
-            " WHERE up.referred_by_user_id=? AND e.status IN ('active','approved','completed')"
-        )
-        .bind(user["id"])
-        .first()
-    )
+    referred = await env.DB.prepare(
+        "SELECT COUNT(*) AS cnt FROM user_profiles WHERE referred_by_user_id=?"
+    ).bind(user["id"]).first()
+    enrolled = await env.DB.prepare(
+        "SELECT COUNT(DISTINCT e.id) AS cnt"
+        " FROM user_profiles up JOIN enrollments e ON e.user_id=up.user_id"
+        " WHERE up.referred_by_user_id=? AND e.status IN ('active','approved','completed')"
+    ).bind(user["id"]).first()
     code = profile["referral_code"]
     origin = f"{urlparse(req.url).scheme}://{urlparse(req.url).netloc}"
-    return ok(
-        {
-            "referral_code": code,
-            "referral_link": origin + "/ref/" + quote(code, safe=""),
-            "referral_earnings_cents": int(profile.get("referral_earnings_cents") or 0),
-            "referred_count": int((referred.cnt if referred else 0) or 0),
-            "referred_enrollment_count": int((enrolled.cnt if enrolled else 0) or 0),
-            "referred_by_user_id": profile.get("referred_by_user_id") or "",
-        }
-    )
+    return ok({
+        "referral_code": code,
+        "referral_link": origin + "/ref/" + quote(code, safe=""),
+        "referral_earnings_cents": int(profile.get("referral_earnings_cents") or 0),
+        "referred_count": int((referred.cnt if referred else 0) or 0),
+        "referred_enrollment_count": int((enrolled.cnt if enrolled else 0) or 0),
+        "referred_by_user_id": profile.get("referred_by_user_id") or "",
+    })
 
 
 async def api_referral_leaderboard(req, env):
@@ -4096,42 +3804,36 @@ async def api_referral_leaderboard(req, env):
         limit = 10
 
     enc = env.ENCRYPTION_KEY
-    res = (
-        await env.DB.prepare(
-            "SELECT * FROM ("
-            " SELECT up.user_id,u.name AS name_enc,"
-            " COALESCE(up.referral_earnings_cents,0) AS referral_earnings_cents,"
-            " (SELECT COUNT(*) FROM user_profiles child WHERE child.referred_by_user_id=up.user_id) AS referred_count,"
-            " (SELECT COUNT(DISTINCT e.id)"
-            "    FROM user_profiles child"
-            "    JOIN enrollments e ON e.user_id=child.user_id"
-            "   WHERE child.referred_by_user_id=up.user_id"
-            "     AND e.status IN ('active','approved','completed')) AS referred_enrollment_count"
-            " FROM user_profiles up JOIN users u ON u.id=up.user_id"
-            ") ranked"
-            " WHERE referred_count > 0 OR referred_enrollment_count > 0 OR referral_earnings_cents > 0"
-            " ORDER BY referred_count DESC, referred_enrollment_count DESC, referral_earnings_cents DESC"
-            " LIMIT ?"
-        )
-        .bind(limit)
-        .all()
-    )
+    res = await env.DB.prepare(
+        "SELECT * FROM ("
+        " SELECT up.user_id,u.name AS name_enc,"
+        " COALESCE(up.referral_earnings_cents,0) AS referral_earnings_cents,"
+        " (SELECT COUNT(*) FROM user_profiles child WHERE child.referred_by_user_id=up.user_id) AS referred_count,"
+        " (SELECT COUNT(DISTINCT e.id)"
+        "    FROM user_profiles child"
+        "    JOIN enrollments e ON e.user_id=child.user_id"
+        "   WHERE child.referred_by_user_id=up.user_id"
+        "     AND e.status IN ('active','approved','completed')) AS referred_enrollment_count"
+        " FROM user_profiles up JOIN users u ON u.id=up.user_id"
+        ") ranked"
+        " WHERE referred_count > 0 OR referred_enrollment_count > 0 OR referral_earnings_cents > 0"
+        " ORDER BY referred_count DESC, referred_enrollment_count DESC, referral_earnings_cents DESC"
+        " LIMIT ?"
+    ).bind(limit).all()
 
     leaders = []
     for idx, row in enumerate(res.results or [], 1):
         name = await decrypt_aes(getattr(row, "name_enc", "") or "", enc)
         if not name or name == "[decryption error]":
             name = "Alpha One Labs member"
-        leaders.append(
-            {
-                "rank": idx,
-                "user_id": row.user_id,
-                "name": name,
-                "referred_count": int(getattr(row, "referred_count", 0) or 0),
-                "referred_enrollment_count": int(getattr(row, "referred_enrollment_count", 0) or 0),
-                "referral_earnings_cents": int(getattr(row, "referral_earnings_cents", 0) or 0),
-            }
-        )
+        leaders.append({
+            "rank": idx,
+            "user_id": row.user_id,
+            "name": name,
+            "referred_count": int(getattr(row, "referred_count", 0) or 0),
+            "referred_enrollment_count": int(getattr(row, "referred_enrollment_count", 0) or 0),
+            "referral_earnings_cents": int(getattr(row, "referral_earnings_cents", 0) or 0),
+        })
 
     return json_resp({"leaders": leaders})
 
@@ -4145,17 +3847,19 @@ async def api_create_session(req, env):
     if bad_resp:
         return bad_resp
 
-    act_id = body.get("activity_id")
-    title = (body.get("title") or "").strip()
+    act_id      = body.get("activity_id")
+    title       = (body.get("title")       or "").strip()
     description = (body.get("description") or "").strip()
-    start_time = (body.get("start_time") or "").strip()
-    end_time = (body.get("end_time") or "").strip()
-    location = (body.get("location") or "").strip()
+    start_time  = (body.get("start_time")  or "").strip()
+    end_time    = (body.get("end_time")    or "").strip()
+    location    = (body.get("location")    or "").strip()
 
     if not act_id or not title:
         return err("activity_id and title are required")
 
-    owned = await env.DB.prepare("SELECT id FROM activities WHERE id=? AND host_id=?").bind(act_id, user["id"]).first()
+    owned = await env.DB.prepare(
+        "SELECT id FROM activities WHERE id=? AND host_id=?"
+    ).bind(act_id, user["id"]).first()
     if not owned:
         return err("Activity not found or access denied", 404)
 
@@ -4167,38 +3871,33 @@ async def api_create_session(req, env):
             "(id,activity_id,title,description,start_time,end_time,location)"
             " VALUES (?,?,?,?,?,?,?)"
         ).bind(
-            sid,
-            act_id,
-            title,
+            sid, act_id, title,
             await encrypt_aes(description, enc) if description else "",
-            start_time,
-            end_time,
+            start_time, end_time,
             await encrypt_aes(location, enc) if location else "",
         ).run()
     except Exception as e:
         await capture_exception(e, req, env, "api_create_session.insert_session")
         return err("Failed to create session — please try again", 500)
 
-    act_row = await env.DB.prepare("SELECT title FROM activities WHERE id = ?").bind(act_id).first()
+    act_row = await env.DB.prepare(
+        "SELECT title FROM activities WHERE id = ?"
+    ).bind(act_id).first()
     recipient_ids = await _activity_enrollee_ids(env, act_id, exclude_user_id=user["id"])
 
-    await emit_event(
-        env,
-        "SESSION_CREATED",
-        {
-            "session_id": sid,
-            "session_title": title,
-            "activity_id": act_id,
-            "activity_title": act_row.title if act_row else act_id,
-            "recipient_ids": recipient_ids,
-        },
-    )
+    await emit_event(env, "SESSION_CREATED", {
+        "session_id":    sid,
+        "session_title": title,
+        "activity_id":   act_id,
+        "activity_title": act_row.title if act_row else act_id,
+        "recipient_ids": recipient_ids,
+    })
 
     return ok({"id": sid}, "Session created")
 
 
 async def api_list_tags(_req, env):
-    res = await env.DB.prepare("SELECT id,name FROM tags ORDER BY name").all()
+    res  = await env.DB.prepare("SELECT id,name FROM tags ORDER BY name").all()
     tags = [{"id": r.id, "name": r.name} for r in (res.results or [])]
     return json_resp({"tags": tags})
 
@@ -4206,19 +3905,18 @@ async def api_list_tags(_req, env):
 async def api_list_subjects(_req, env):
     enc = env.ENCRYPTION_KEY
     res = await env.DB.prepare(
-        "SELECT id,name,slug,description,icon,display_order FROM subjects" " ORDER BY display_order ASC, name ASC"
+        "SELECT id,name,slug,description,icon,display_order FROM subjects"
+        " ORDER BY display_order ASC, name ASC"
     ).all()
     subjects = []
     for row in res.results or []:
-        subjects.append(
-            {
-                "id": row.id,
-                "name": row.name,
-                "slug": getattr(row, "slug", "") or "",
-                "description": await decrypt_aes(getattr(row, "description", "") or "", enc),
-                "icon": getattr(row, "icon", "") or "",
-            }
-        )
+        subjects.append({
+            "id": row.id,
+            "name": row.name,
+            "slug": getattr(row, "slug", "") or "",
+            "description": await decrypt_aes(getattr(row, "description", "") or "", enc),
+            "icon": getattr(row, "icon", "") or "",
+        })
     return json_resp({"subjects": subjects})
 
 
@@ -4251,26 +3949,24 @@ async def api_list_surveys(req, env):
         ).all()
         submitted_ids = set()
         if user:
-            sub_res = (
-                await env.DB.prepare("SELECT survey_id FROM survey_responses WHERE user_id=?").bind(user["id"]).all()
-            )
+            sub_res = await env.DB.prepare(
+                "SELECT survey_id FROM survey_responses WHERE user_id=?"
+            ).bind(user["id"]).all()
             submitted_ids = {row.survey_id for row in (sub_res.results or [])}
         surveys = []
         for row in res.results or []:
             author_name = await decrypt_aes(row.author_name or "", env.ENCRYPTION_KEY)
-            surveys.append(
-                {
-                    "id": row.id,
-                    "title": row.title,
-                    "description": row.description or "",
-                    "question_count": int(row.question_count or 0),
-                    "response_count": int(row.response_count or 0),
-                    "author_name": author_name or "Someone",
-                    "is_own": bool(user and user["id"] == row.user_id),
-                    "already_submitted": row.id in submitted_ids,
-                    "created_at": row.created_at,
-                }
-            )
+            surveys.append({
+                "id": row.id,
+                "title": row.title,
+                "description": row.description or "",
+                "question_count": int(row.question_count or 0),
+                "response_count": int(row.response_count or 0),
+                "author_name": author_name or "Someone",
+                "is_own": bool(user and user["id"] == row.user_id),
+                "already_submitted": row.id in submitted_ids,
+                "created_at": row.created_at,
+            })
         return surveys
 
     surveys = await _survey_db(env, run)
@@ -4331,21 +4027,19 @@ async def api_create_survey(req, env):
                 return err(f"Question {idx + 1} scale range is too wide (max span 20)")
             choice_texts = [str(n) for n in range(scale_min, scale_max + 1)]
 
-        prepared_questions.append(
-            {
-                "text": q_text,
-                "type": q_type,
-                "required": q_required,
-                "choices": choice_texts,
-            }
-        )
+        prepared_questions.append({
+            "text": q_text,
+            "type": q_type,
+            "required": q_required,
+            "choices": choice_texts,
+        })
 
     survey_id = new_id()
 
     stmts = [
-        env.DB.prepare("INSERT INTO surveys (id,user_id,title,description) VALUES (?,?,?,?)").bind(
-            survey_id, user["id"], title, description
-        )
+        env.DB.prepare(
+            "INSERT INTO surveys (id,user_id,title,description) VALUES (?,?,?,?)"
+        ).bind(survey_id, user["id"], title, description)
     ]
     for pos, q in enumerate(prepared_questions):
         question_id = new_id()
@@ -4356,9 +4050,9 @@ async def api_create_survey(req, env):
         )
         for cpos, choice_text in enumerate(q["choices"]):
             stmts.append(
-                env.DB.prepare("INSERT INTO survey_choices (id,question_id,text,position) VALUES (?,?,?,?)").bind(
-                    new_id(), question_id, choice_text, cpos
-                )
+                env.DB.prepare(
+                    "INSERT INTO survey_choices (id,question_id,text,position) VALUES (?,?,?,?)"
+                ).bind(new_id(), question_id, choice_text, cpos)
             )
 
     async def run():
@@ -4374,45 +4068,31 @@ async def api_create_survey(req, env):
 
 
 async def _load_survey_detail(env, survey_id: str, user_id: Optional[str]):
-    survey = (
-        await env.DB.prepare(
-            "SELECT s.id,s.title,s.description,s.user_id,s.created_at,u.name AS author_name"
-            " FROM surveys s JOIN users u ON u.id=s.user_id WHERE s.id=?"
-        )
-        .bind(survey_id)
-        .first()
-    )
+    survey = await env.DB.prepare(
+        "SELECT s.id,s.title,s.description,s.user_id,s.created_at,u.name AS author_name"
+        " FROM surveys s JOIN users u ON u.id=s.user_id WHERE s.id=?"
+    ).bind(survey_id).first()
     if not survey:
         return None
 
-    q_res = (
-        await env.DB.prepare(
-            "SELECT id,text,type,required,position FROM survey_questions WHERE survey_id=? ORDER BY position ASC"
-        )
-        .bind(survey_id)
-        .all()
-    )
+    q_res = await env.DB.prepare(
+        "SELECT id,text,type,required,position FROM survey_questions WHERE survey_id=? ORDER BY position ASC"
+    ).bind(survey_id).all()
     questions = q_res.results or []
 
-    c_res = (
-        await env.DB.prepare(
-            "SELECT sc.id,sc.question_id,sc.text,sc.position FROM survey_choices sc"
-            " JOIN survey_questions sq ON sq.id=sc.question_id WHERE sq.survey_id=? ORDER BY sc.position ASC"
-        )
-        .bind(survey_id)
-        .all()
-    )
+    c_res = await env.DB.prepare(
+        "SELECT sc.id,sc.question_id,sc.text,sc.position FROM survey_choices sc"
+        " JOIN survey_questions sq ON sq.id=sc.question_id WHERE sq.survey_id=? ORDER BY sc.position ASC"
+    ).bind(survey_id).all()
     choices_by_question: Dict[str, list] = {}
     for c in c_res.results or []:
         choices_by_question.setdefault(c.question_id, []).append({"id": c.id, "text": c.text})
 
     already_submitted = False
     if user_id:
-        resp = (
-            await env.DB.prepare("SELECT id FROM survey_responses WHERE survey_id=? AND user_id=?")
-            .bind(survey_id, user_id)
-            .first()
-        )
+        resp = await env.DB.prepare(
+            "SELECT id FROM survey_responses WHERE survey_id=? AND user_id=?"
+        ).bind(survey_id, user_id).first()
         already_submitted = bool(resp)
 
     author_name = await decrypt_aes(survey.author_name or "", env.ENCRYPTION_KEY)
@@ -4499,9 +4179,9 @@ async def api_submit_survey(req, env, survey_id: str):
     response_id = new_id()
 
     stmts = [
-        env.DB.prepare("INSERT INTO survey_responses (id,survey_id,user_id) VALUES (?,?,?)").bind(
-            response_id, survey_id, user["id"]
-        )
+        env.DB.prepare(
+            "INSERT INTO survey_responses (id,survey_id,user_id) VALUES (?,?,?)"
+        ).bind(response_id, survey_id, user["id"])
     ]
     for question_id, choice_id, text_value in to_insert:
         enc_text = await encrypt_aes(text_value, env.ENCRYPTION_KEY) if text_value is not None else None
@@ -4531,7 +4211,9 @@ async def api_delete_survey(req, env, survey_id: str):
         return err("Authentication required", 401)
 
     async def run():
-        survey = await env.DB.prepare("SELECT id,user_id FROM surveys WHERE id=?").bind(survey_id).first()
+        survey = await env.DB.prepare(
+            "SELECT id,user_id FROM surveys WHERE id=?"
+        ).bind(survey_id).first()
         if not survey:
             return "not_found"
         if survey.user_id != user["id"]:
@@ -4539,12 +4221,18 @@ async def api_delete_survey(req, env, survey_id: str):
         await env.DB.prepare(
             "DELETE FROM survey_answers WHERE question_id IN (SELECT id FROM survey_questions WHERE survey_id=?)"
         ).bind(survey_id).run()
-        await env.DB.prepare("DELETE FROM survey_responses WHERE survey_id=?").bind(survey_id).run()
+        await env.DB.prepare(
+            "DELETE FROM survey_responses WHERE survey_id=?"
+        ).bind(survey_id).run()
         await env.DB.prepare(
             "DELETE FROM survey_choices WHERE question_id IN (SELECT id FROM survey_questions WHERE survey_id=?)"
         ).bind(survey_id).run()
-        await env.DB.prepare("DELETE FROM survey_questions WHERE survey_id=?").bind(survey_id).run()
-        await env.DB.prepare("DELETE FROM surveys WHERE id=?").bind(survey_id).run()
+        await env.DB.prepare(
+            "DELETE FROM survey_questions WHERE survey_id=?"
+        ).bind(survey_id).run()
+        await env.DB.prepare(
+            "DELETE FROM surveys WHERE id=?"
+        ).bind(survey_id).run()
         return "ok"
 
     result = await _survey_db(env, run)
@@ -4561,44 +4249,36 @@ async def api_survey_results(req, env, survey_id: str):
         return err("Authentication required", 401)
 
     async def run():
-        survey = await env.DB.prepare("SELECT id,title,user_id FROM surveys WHERE id=?").bind(survey_id).first()
+        survey = await env.DB.prepare(
+            "SELECT id,title,user_id FROM surveys WHERE id=?"
+        ).bind(survey_id).first()
         if not survey:
             return None
         is_creator = user["id"] == survey.user_id
 
-        q_res = (
-            await env.DB.prepare(
-                "SELECT id,text,type,required,position FROM survey_questions WHERE survey_id=? ORDER BY position ASC"
-            )
-            .bind(survey_id)
-            .all()
-        )
+        q_res = await env.DB.prepare(
+            "SELECT id,text,type,required,position FROM survey_questions WHERE survey_id=? ORDER BY position ASC"
+        ).bind(survey_id).all()
         questions = q_res.results or []
 
-        c_res = (
-            await env.DB.prepare(
-                "SELECT sc.id,sc.question_id,sc.text,sc.position FROM survey_choices sc"
-                " JOIN survey_questions sq ON sq.id=sc.question_id WHERE sq.survey_id=? ORDER BY sc.position ASC"
-            )
-            .bind(survey_id)
-            .all()
-        )
+        c_res = await env.DB.prepare(
+            "SELECT sc.id,sc.question_id,sc.text,sc.position FROM survey_choices sc"
+            " JOIN survey_questions sq ON sq.id=sc.question_id WHERE sq.survey_id=? ORDER BY sc.position ASC"
+        ).bind(survey_id).all()
         choices_by_question: Dict[str, list] = {}
         for c in c_res.results or []:
             choices_by_question.setdefault(c.question_id, []).append(c)
 
-        resp_res = await env.DB.prepare("SELECT id FROM survey_responses WHERE survey_id=?").bind(survey_id).all()
+        resp_res = await env.DB.prepare(
+            "SELECT id FROM survey_responses WHERE survey_id=?"
+        ).bind(survey_id).all()
         response_ids = [r.id for r in (resp_res.results or [])]
         total_participants = len(response_ids)
 
-        a_res = (
-            await env.DB.prepare(
-                "SELECT sa.question_id,sa.choice_id,sa.text_value,sa.response_id FROM survey_answers sa"
-                " JOIN survey_questions sq ON sq.id=sa.question_id WHERE sq.survey_id=?"
-            )
-            .bind(survey_id)
-            .all()
-        )
+        a_res = await env.DB.prepare(
+            "SELECT sa.question_id,sa.choice_id,sa.text_value,sa.response_id FROM survey_answers sa"
+            " JOIN survey_questions sq ON sq.id=sa.question_id WHERE sq.survey_id=?"
+        ).bind(survey_id).all()
         answers = a_res.results or []
         answers_by_question: Dict[str, list] = {}
         for a in answers:
@@ -4658,8 +4338,7 @@ async def api_survey_results(req, env, survey_id: str):
             if required_ids:
                 response_rate = round(
                     sum(len(v) / len(required_ids) for v in required_answered_per_response.values())
-                    / total_participants
-                    * 100
+                    / total_participants * 100
                 )
             else:
                 response_rate = 100
@@ -4700,7 +4379,6 @@ async def api_survey_results(req, env, survey_id: str):
 # Quiz Data Model & Authoring API
 # ---------------------------------------------------------------------------
 
-
 async def _quiz_db(env, fn):
     """Run quiz DB operation, retrying after init_db if missing tables."""
     try:
@@ -4719,11 +4397,9 @@ async def _require_activity_host(env, user, activity_id: str):
     """
     if not user:
         return None, err("Authentication required", 401)
-    act = (
-        await env.DB.prepare("SELECT id, title, host_id FROM activities WHERE id=? OR slug=? LIMIT 1")
-        .bind(activity_id, activity_id)
-        .first()
-    )
+    act = await env.DB.prepare(
+        "SELECT id, title, host_id FROM activities WHERE id=? OR slug=? LIMIT 1"
+    ).bind(activity_id, activity_id).first()
     if not act:
         return None, err("Activity not found", 404)
     user_id = user.get("id") if isinstance(user, dict) else getattr(user, "id", None)
@@ -4806,16 +4482,14 @@ async def api_create_quiz(req, env, activity_id: str):
                     "INSERT INTO quiz_questions (id, quiz_id, prompt, question_type, options_json, correct_answer_encrypted, display_order, created_at) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))"
                 ).bind(qid, quiz_id, prompt, q_type, options_json, enc_ans, order).run()
-                created_questions.append(
-                    {
-                        "id": qid,
-                        "quiz_id": quiz_id,
-                        "prompt": prompt,
-                        "question_type": q_type,
-                        "options": json.loads(options_json) if options_json else [],
-                        "display_order": order,
-                    }
-                )
+                created_questions.append({
+                    "id": qid,
+                    "quiz_id": quiz_id,
+                    "prompt": prompt,
+                    "question_type": q_type,
+                    "options": json.loads(options_json) if options_json else [],
+                    "display_order": order,
+                })
 
         return {
             "id": quiz_id,
@@ -4833,11 +4507,9 @@ async def api_create_quiz(req, env, activity_id: str):
 
 async def api_list_activity_quizzes(req, env, activity_id: str):
     """GET /api/activities/:id/quizzes — List all quizzes for an activity."""
-    act = (
-        await env.DB.prepare("SELECT id, title, host_id FROM activities WHERE id=? OR slug=? LIMIT 1")
-        .bind(activity_id, activity_id)
-        .first()
-    )
+    act = await env.DB.prepare(
+        "SELECT id, title, host_id FROM activities WHERE id=? OR slug=? LIMIT 1"
+    ).bind(activity_id, activity_id).first()
     if not act:
         return err("Activity not found", 404)
 
@@ -4847,33 +4519,27 @@ async def api_list_activity_quizzes(req, env, activity_id: str):
     is_host = bool(user and (user_id == host_id or user.get("role") == "admin"))
 
     async def run():
-        res = (
-            await env.DB.prepare(
-                "SELECT q.id, q.activity_id, q.title, q.description, q.time_limit_minutes, q.passing_score, q.created_at, q.updated_at, "
-                "(SELECT COUNT(*) FROM quiz_questions qq WHERE qq.quiz_id = q.id) AS question_count "
-                "FROM quizzes q "
-                "WHERE q.activity_id = ? "
-                "ORDER BY q.created_at DESC"
-            )
-            .bind(act.id)
-            .all()
-        )
+        res = await env.DB.prepare(
+            "SELECT q.id, q.activity_id, q.title, q.description, q.time_limit_minutes, q.passing_score, q.created_at, q.updated_at, "
+            "(SELECT COUNT(*) FROM quiz_questions qq WHERE qq.quiz_id = q.id) AS question_count "
+            "FROM quizzes q "
+            "WHERE q.activity_id = ? "
+            "ORDER BY q.created_at DESC"
+        ).bind(act.id).all()
         quizzes = []
-        for r in res.results or []:
-            quizzes.append(
-                {
-                    "id": r.id,
-                    "activity_id": r.activity_id,
-                    "title": r.title,
-                    "description": r.description or "",
-                    "time_limit_minutes": int(r.time_limit_minutes or 0),
-                    "passing_score": int(r.passing_score or 70),
-                    "question_count": int(r.question_count or 0),
-                    "created_at": r.created_at,
-                    "updated_at": getattr(r, "updated_at", None),
-                    "is_host": is_host,
-                }
-            )
+        for r in (res.results or []):
+            quizzes.append({
+                "id": r.id,
+                "activity_id": r.activity_id,
+                "title": r.title,
+                "description": r.description or "",
+                "time_limit_minutes": int(r.time_limit_minutes or 0),
+                "passing_score": int(r.passing_score or 70),
+                "question_count": int(r.question_count or 0),
+                "created_at": r.created_at,
+                "updated_at": getattr(r, "updated_at", None),
+                "is_host": is_host,
+            })
         return quizzes
 
     quizzes = await _quiz_db(env, run)
@@ -4886,16 +4552,12 @@ async def api_add_quiz_questions(req, env, quiz_id: str):
     if not user:
         return err("Authentication required", 401)
 
-    row = (
-        await env.DB.prepare(
-            "SELECT q.id, q.activity_id, a.host_id "
-            "FROM quizzes q "
-            "JOIN activities a ON a.id = q.activity_id "
-            "WHERE q.id = ?"
-        )
-        .bind(quiz_id)
-        .first()
-    )
+    row = await env.DB.prepare(
+        "SELECT q.id, q.activity_id, a.host_id "
+        "FROM quizzes q "
+        "JOIN activities a ON a.id = q.activity_id "
+        "WHERE q.id = ?"
+    ).bind(quiz_id).first()
     if not row:
         return err("Quiz not found", 404)
 
@@ -4959,16 +4621,14 @@ async def api_add_quiz_questions(req, env, quiz_id: str):
                 "VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))"
             ).bind(qid, quiz_id, prompt, q_type, options_json, enc_ans, order).run()
 
-            created_questions.append(
-                {
-                    "id": qid,
-                    "quiz_id": quiz_id,
-                    "prompt": prompt,
-                    "question_type": q_type,
-                    "options": json.loads(options_json) if options_json else [],
-                    "display_order": order,
-                }
-            )
+            created_questions.append({
+                "id": qid,
+                "quiz_id": quiz_id,
+                "prompt": prompt,
+                "question_type": q_type,
+                "options": json.loads(options_json) if options_json else [],
+                "display_order": order,
+            })
         return created_questions
 
     result = await _quiz_db(env, run)
@@ -4977,16 +4637,12 @@ async def api_add_quiz_questions(req, env, quiz_id: str):
 
 async def api_get_quiz_questions(req, env, quiz_id: str):
     """GET /api/quizzes/:id/questions — Retrieve questions for a quiz."""
-    row = (
-        await env.DB.prepare(
-            "SELECT q.id, q.activity_id, a.host_id "
-            "FROM quizzes q "
-            "JOIN activities a ON a.id = q.activity_id "
-            "WHERE q.id = ?"
-        )
-        .bind(quiz_id)
-        .first()
-    )
+    row = await env.DB.prepare(
+        "SELECT q.id, q.activity_id, a.host_id "
+        "FROM quizzes q "
+        "JOIN activities a ON a.id = q.activity_id "
+        "WHERE q.id = ?"
+    ).bind(quiz_id).first()
     if not row:
         return err("Quiz not found", 404)
 
@@ -4997,19 +4653,15 @@ async def api_get_quiz_questions(req, env, quiz_id: str):
     enc = env.ENCRYPTION_KEY
 
     async def run():
-        res = (
-            await env.DB.prepare(
-                "SELECT id, quiz_id, prompt, question_type, options_json, correct_answer_encrypted, display_order, created_at "
-                "FROM quiz_questions "
-                "WHERE quiz_id = ? "
-                "ORDER BY display_order ASC, created_at ASC"
-            )
-            .bind(quiz_id)
-            .all()
-        )
+        res = await env.DB.prepare(
+            "SELECT id, quiz_id, prompt, question_type, options_json, correct_answer_encrypted, display_order, created_at "
+            "FROM quiz_questions "
+            "WHERE quiz_id = ? "
+            "ORDER BY display_order ASC, created_at ASC"
+        ).bind(quiz_id).all()
 
         questions = []
-        for r in res.results or []:
+        for r in (res.results or []):
             try:
                 opts = json.loads(r.options_json) if r.options_json else []
             except Exception:
@@ -5036,17 +4688,13 @@ async def api_get_quiz_questions(req, env, quiz_id: str):
 
 async def api_get_quiz(req, env, quiz_id: str):
     """GET /api/quizzes/:id — Retrieve quiz details with questions."""
-    row = (
-        await env.DB.prepare(
-            "SELECT q.id, q.activity_id, q.title, q.description, q.time_limit_minutes, q.passing_score, q.created_at, q.updated_at, "
-            "a.title AS activity_title, a.host_id "
-            "FROM quizzes q "
-            "JOIN activities a ON a.id = q.activity_id "
-            "WHERE q.id = ?"
-        )
-        .bind(quiz_id)
-        .first()
-    )
+    row = await env.DB.prepare(
+        "SELECT q.id, q.activity_id, q.title, q.description, q.time_limit_minutes, q.passing_score, q.created_at, q.updated_at, "
+        "a.title AS activity_title, a.host_id "
+        "FROM quizzes q "
+        "JOIN activities a ON a.id = q.activity_id "
+        "WHERE q.id = ?"
+    ).bind(quiz_id).first()
     if not row:
         return err("Quiz not found", 404)
 
@@ -5057,19 +4705,15 @@ async def api_get_quiz(req, env, quiz_id: str):
     enc = env.ENCRYPTION_KEY
 
     async def run():
-        res = (
-            await env.DB.prepare(
-                "SELECT id, quiz_id, prompt, question_type, options_json, correct_answer_encrypted, display_order, created_at "
-                "FROM quiz_questions "
-                "WHERE quiz_id = ? "
-                "ORDER BY display_order ASC, created_at ASC"
-            )
-            .bind(quiz_id)
-            .all()
-        )
+        res = await env.DB.prepare(
+            "SELECT id, quiz_id, prompt, question_type, options_json, correct_answer_encrypted, display_order, created_at "
+            "FROM quiz_questions "
+            "WHERE quiz_id = ? "
+            "ORDER BY display_order ASC, created_at ASC"
+        ).bind(quiz_id).all()
 
         questions = []
-        for r in res.results or []:
+        for r in (res.results or []):
             try:
                 opts = json.loads(r.options_json) if r.options_json else []
             except Exception:
@@ -5140,23 +4784,21 @@ async def api_list_quizzes(req, env):
             res = await env.DB.prepare(sql).all()
 
         quizzes = []
-        for r in res.results or []:
+        for r in (res.results or []):
             host_id = getattr(r, "host_id", None)
-            quizzes.append(
-                {
-                    "id": r.id,
-                    "activity_id": r.activity_id,
-                    "activity_title": getattr(r, "activity_title", "") or "",
-                    "title": r.title,
-                    "description": r.description or "",
-                    "time_limit_minutes": int(r.time_limit_minutes or 0),
-                    "passing_score": int(r.passing_score or 70),
-                    "question_count": int(r.question_count or 0),
-                    "created_at": r.created_at,
-                    "updated_at": getattr(r, "updated_at", None),
-                    "is_host": bool(user and (user_id == host_id or user.get("role") == "admin")),
-                }
-            )
+            quizzes.append({
+                "id": r.id,
+                "activity_id": r.activity_id,
+                "activity_title": getattr(r, "activity_title", "") or "",
+                "title": r.title,
+                "description": r.description or "",
+                "time_limit_minutes": int(r.time_limit_minutes or 0),
+                "passing_score": int(r.passing_score or 70),
+                "question_count": int(r.question_count or 0),
+                "created_at": r.created_at,
+                "updated_at": getattr(r, "updated_at", None),
+                "is_host": bool(user and (user_id == host_id or user.get("role") == "admin")),
+            })
         return quizzes
 
     quizzes = await _quiz_db(env, run)
@@ -5169,13 +4811,9 @@ async def api_delete_quiz(req, env, quiz_id: str):
     if not user:
         return err("Authentication required", 401)
 
-    row = (
-        await env.DB.prepare(
-            "SELECT q.id, a.host_id FROM quizzes q JOIN activities a ON a.id = q.activity_id WHERE q.id = ?"
-        )
-        .bind(quiz_id)
-        .first()
-    )
+    row = await env.DB.prepare(
+        "SELECT q.id, a.host_id FROM quizzes q JOIN activities a ON a.id = q.activity_id WHERE q.id = ?"
+    ).bind(quiz_id).first()
     if not row:
         return err("Quiz not found", 404)
 
@@ -5198,39 +4836,23 @@ LEGACY_FEATURE_GROUPS = {
     "community": {
         "title": "Community",
         "models": [
-            "web.ForumCategory",
-            "web.ForumTopic",
-            "web.ForumReply",
-            "web.ForumVote",
-            "web.StudyGroup",
-            "web.PeerMessage",
-            "web.BlogPost",
-            "web.SuccessStory",
-            "web.Meme",
-            "web.FeatureVote",
+            "web.ForumCategory", "web.ForumTopic", "web.ForumReply", "web.ForumVote",
+            "web.StudyGroup", "web.PeerMessage", "web.BlogPost", "web.SuccessStory",
+            "web.Meme", "web.FeatureVote",
         ],
     },
     "assessment": {
         "title": "Assessment",
         "models": [
-            "web.Quiz",
-            "web.QuizQuestion",
-            "web.QuizOption",
-            "web.UserQuiz",
-            "web.Survey",
-            "web.Question",
-            "web.Choice",
-            "web.Response",
+            "web.Quiz", "web.QuizQuestion", "web.QuizOption", "web.UserQuiz",
+            "web.Survey", "web.Question", "web.Choice", "web.Response",
             "web.Achievement",
         ],
     },
     "progress": {
         "title": "Progress",
         "models": [
-            "web.CourseProgress",
-            "web.LearningStreak",
-            "web.Points",
-            "web.ProgressTracker",
+            "web.CourseProgress", "web.LearningStreak", "web.Points", "web.ProgressTracker",
         ],
     },
     "challenges": {
@@ -5366,24 +4988,11 @@ SSR_RECORD_PAGES = {
 }
 
 SENSITIVE_RECORD_MODELS = {
-    "web.Message",
-    "web.DirectMessage",
-    "web.PeerMessage",
-    "web.Donation",
-    "web.EventCalendar",
-    "web.TimeSlot",
-    "web.CourseProgress",
-    "web.LearningStreak",
-    "web.Points",
-    "web.ProgressTracker",
-    "web.Quiz",
-    "web.QuizQuestion",
-    "web.QuizOption",
-    "web.UserQuiz",
-    "web.Survey",
-    "web.Question",
-    "web.Choice",
-    "web.Response",
+    "web.Message", "web.DirectMessage", "web.PeerMessage", "web.Donation",
+    "web.EventCalendar", "web.TimeSlot",
+    "web.CourseProgress", "web.LearningStreak", "web.Points", "web.ProgressTracker",
+    "web.Quiz", "web.QuizQuestion", "web.QuizOption", "web.UserQuiz",
+    "web.Survey", "web.Question", "web.Choice", "web.Response",
 }
 FORUM_RECORD_MODELS = {"web.ForumCategory", "web.ForumTopic", "web.ForumReply", "web.ForumVote"}
 BLOG_RECORD_MODELS = {"web.BlogPost"}
@@ -5502,15 +5111,9 @@ def _language_prefixed_target(path: str) -> Optional[str]:
 
     if route in LEGACY_LANGUAGE_ROUTE_ALIASES:
         return LEGACY_LANGUAGE_ROUTE_ALIASES[route]
-    for old_prefix, new_prefix in (
-        ("/courses/", "/activity/"),
-        ("/course/", "/activity/"),
-        ("/classes/", "/activity/"),
-        ("/study-groups/", "/activity/"),
-        ("/study-group/", "/activity/"),
-    ):
+    for old_prefix, new_prefix in (("/courses/", "/activity/"), ("/course/", "/activity/"), ("/classes/", "/activity/"), ("/study-groups/", "/activity/"), ("/study-group/", "/activity/")):
         if route.startswith(old_prefix):
-            return new_prefix + route[len(old_prefix) :]
+            return new_prefix + route[len(old_prefix):]
 
     if route in STATIC_CLEAN_ROUTES or route in SSR_RECORD_PAGES:
         return route
@@ -5550,12 +5153,12 @@ async def render_404(req, env, requested_path: str = ""):
                 if navbar:
                     content = content.replace(
                         '<div id="site-navbar"></div>',
-                        '<div id="site-navbar" data-inline="true">' + navbar + "</div>",
+                        '<div id="site-navbar" data-inline="true">' + navbar + '</div>',
                     )
                 if footer:
                     content = content.replace(
                         '<div id="site-footer"></div>',
-                        '<div id="site-footer" data-inline="true">' + footer + "</div>",
+                        '<div id="site-footer" data-inline="true">' + footer + '</div>',
                     )
         except Exception as exc:
             await capture_exception(exc, req, env, "render_404.template")
@@ -5571,16 +5174,18 @@ async def render_404(req, env, requested_path: str = ""):
     return Response(
         content,
         status=404,
-        headers={
-            "Content-Type": "text/html; charset=utf-8",
-            "Cache-Control": "public, max-age=60, s-maxage=300",
-            **_CORS,
-        },
+        headers={"Content-Type": "text/html; charset=utf-8", "Cache-Control": "public, max-age=60, s-maxage=300", **_CORS},
     )
 
 
 def _html_escape(value: Any) -> str:
-    return str(value or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+    return (
+        str(value or "")
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )
 
 
 def _legacy_pick(fields: Dict[str, Any], names) -> str:
@@ -5636,83 +5241,27 @@ def _legacy_feature_summary(record: Dict[str, Any]) -> Dict[str, Any]:
     pk = _legacy_text(record.get("pk"), "")
     fields = record.get("fields") or {}
     title = _legacy_pick(fields, ("title", "name", "caption", "question_text", "text", "link_type", "subject"))
-    description = _legacy_pick(
-        fields,
-        (
-            "caption",
-            "description",
-            "excerpt",
-            "summary",
-            "content",
-            "body",
-            "message",
-            "notes",
-            "submission_text",
-            "comment",
-            "url",
-            "video_url",
-        ),
-    )
+    description = _legacy_pick(fields, (
+        "caption", "description", "excerpt", "summary", "content", "body", "message", "notes", "submission_text",
+        "comment", "url", "video_url",
+    ))
     if not title:
         title = model.rsplit(".", 1)[-1] + (f" #{pk}" if pk else "")
     if len(description) > 700:
         description = description[:697] + "..."
-    amount = _legacy_pick(
-        fields,
-        (
-            "amount",
-            "grade",
-            "score",
-            "points_awarded",
-            "points",
-            "current_streak",
-            "longest_streak",
-        ),
-    )
-    image_url = _legacy_public_media_url(
-        _legacy_pick(
-            fields,
-            (
-                "featured_image",
-                "image",
-                "thumbnail",
-                "cover_image",
-                "photo",
-                "picture",
-            ),
-        )
-    )
-    created_at = _legacy_pick(
-        fields,
-        (
-            "published_at",
-            "created_at",
-            "updated_at",
-            "uploaded_at",
-            "awarded_at",
-            "submitted_at",
-            "start_date",
-            "joined_at",
-        ),
-    )
-    parent_ref = _legacy_pick(
-        fields,
-        (
-            "topic",
-            "post",
-            "blog_post",
-            "category",
-            "calendar",
-            "quiz",
-            "survey",
-            "question",
-            "enrollment",
-            "user",
-            "creator",
-            "author",
-            "student",
-        ),
-    )
+    amount = _legacy_pick(fields, (
+        "amount", "grade", "score", "points_awarded", "points", "current_streak", "longest_streak",
+    ))
+    image_url = _legacy_public_media_url(_legacy_pick(fields, (
+        "featured_image", "image", "thumbnail", "cover_image", "photo", "picture",
+    )))
+    created_at = _legacy_pick(fields, (
+        "published_at", "created_at", "updated_at", "uploaded_at", "awarded_at",
+        "submitted_at", "start_date", "joined_at",
+    ))
+    parent_ref = _legacy_pick(fields, (
+        "topic", "post", "blog_post", "category", "calendar", "quiz", "survey", "question", "enrollment", "user", "creator", "author", "student",
+    ))
     category_ref = _legacy_pick(fields, ("category", "forum_category"))
     return {
         "model": model,
@@ -5754,37 +5303,37 @@ def _is_test_success_story_record(record: Dict[str, Any]) -> bool:
 # matching public/base.html) and the theme sync with the cross-site a1-theme cookie.
 _SSR_BRAND_HEAD = (
     '<link rel="stylesheet" href="https://design.alphaonelabs.com/brand.css">'
-    "<style>body{font-family:var(--a1-font-body,Inter,system-ui,sans-serif)}"
+    '<style>body{font-family:var(--a1-font-body,Inter,system-ui,sans-serif)}'
     'h1,h2{font-family:var(--a1-font-display,"Barlow Condensed","Arial Narrow",Impact,sans-serif);font-weight:800;letter-spacing:-.005em}'
-    ":focus-visible{outline:3px solid #d4af37;outline-offset:2px}html.dark :focus-visible{outline-color:#e1b746}"
-    "a.rounded-full,button.rounded-full,input.rounded-full{border-radius:4px}"
-    ".a1s{background:#fff;color:#101010;border-bottom:1px solid #d8d8d8;font-family:var(--a1-font-body,Inter,sans-serif)}"
-    "html.dark .a1s{background:#000;color:#fafafa;border-bottom-color:#383838}"
-    ".a1s a{color:inherit;text-decoration:none}"
-    ".a1s__bar{max-width:1280px;margin:0 auto;min-height:76px;padding:0 clamp(16px,4vw,48px);display:flex;align-items:center;gap:18px}"
-    ".a1s__brand{display:flex;align-items:center;gap:12px;flex:none}.a1s__brand img{width:34px;height:auto}"
+    ':focus-visible{outline:3px solid #d4af37;outline-offset:2px}html.dark :focus-visible{outline-color:#e1b746}'
+    'a.rounded-full,button.rounded-full,input.rounded-full{border-radius:4px}'
+    '.a1s{background:#fff;color:#101010;border-bottom:1px solid #d8d8d8;font-family:var(--a1-font-body,Inter,sans-serif)}'
+    'html.dark .a1s{background:#000;color:#fafafa;border-bottom-color:#383838}'
+    '.a1s a{color:inherit;text-decoration:none}'
+    '.a1s__bar{max-width:1280px;margin:0 auto;min-height:76px;padding:0 clamp(16px,4vw,48px);display:flex;align-items:center;gap:18px}'
+    '.a1s__brand{display:flex;align-items:center;gap:12px;flex:none}.a1s__brand img{width:34px;height:auto}'
     '.a1s__word{font:900 26px/1 var(--a1-font-display,"Barlow Condensed",sans-serif);text-transform:uppercase;white-space:nowrap}'
-    ".a1s__div{width:1px;align-self:stretch;margin:20px 2px;background:#d8d8d8}html.dark .a1s__div{background:#383838}"
-    ".a1s__nav{display:flex;gap:22px}.a1s__nav a{font:700 14px/1 var(--a1-font-body,Inter,sans-serif);padding:8px 0;border-bottom:2px solid transparent}"
-    ".a1s__nav a:hover{border-bottom-color:#d4af37}"
-    ".a1s__end{margin-left:auto;display:flex;align-items:center;gap:6px}"
-    ".a1s__btn{display:inline-flex;align-items:center;gap:6px;min-height:40px;padding:0 14px;border:1px solid currentColor;border-radius:4px;background:none;color:inherit;font:800 13px/1 var(--a1-font-body,Inter,sans-serif);white-space:nowrap;cursor:pointer}"
-    ".a1s__btn--gold{background:#d4af37;border-color:#d4af37;color:#080808!important}html.dark .a1s__btn--gold{background:#e1b746;border-color:#e1b746}"
-    ".a1s__icon{display:inline-grid;place-items:center;width:40px;height:40px;border:1px solid transparent;border-radius:2px;background:none;color:inherit;cursor:pointer;list-style:none}"
-    ".a1s__icon::-webkit-details-marker{display:none}"
-    ".a1s__menu{display:none}.a1s details[open] .a1s__drawer{display:grid}"
-    ".a1s__drawer{display:none;position:absolute;left:0;right:0;top:77px;z-index:50;padding:12px clamp(16px,4vw,48px) 20px;background:var(--a1-bg,#fff);border-bottom:1px solid #d8d8d8;max-height:calc(100dvh - 77px);overflow-y:auto}"
-    "html.dark .a1s__drawer{border-bottom-color:#383838}"
+    '.a1s__div{width:1px;align-self:stretch;margin:20px 2px;background:#d8d8d8}html.dark .a1s__div{background:#383838}'
+    '.a1s__nav{display:flex;gap:22px}.a1s__nav a{font:700 14px/1 var(--a1-font-body,Inter,sans-serif);padding:8px 0;border-bottom:2px solid transparent}'
+    '.a1s__nav a:hover{border-bottom-color:#d4af37}'
+    '.a1s__end{margin-left:auto;display:flex;align-items:center;gap:6px}'
+    '.a1s__btn{display:inline-flex;align-items:center;gap:6px;min-height:40px;padding:0 14px;border:1px solid currentColor;border-radius:4px;background:none;color:inherit;font:800 13px/1 var(--a1-font-body,Inter,sans-serif);white-space:nowrap;cursor:pointer}'
+    '.a1s__btn--gold{background:#d4af37;border-color:#d4af37;color:#080808!important}html.dark .a1s__btn--gold{background:#e1b746;border-color:#e1b746}'
+    '.a1s__icon{display:inline-grid;place-items:center;width:40px;height:40px;border:1px solid transparent;border-radius:2px;background:none;color:inherit;cursor:pointer;list-style:none}'
+    '.a1s__icon::-webkit-details-marker{display:none}'
+    '.a1s__menu{display:none}.a1s details[open] .a1s__drawer{display:grid}'
+    '.a1s__drawer{display:none;position:absolute;left:0;right:0;top:77px;z-index:50;padding:12px clamp(16px,4vw,48px) 20px;background:var(--a1-bg,#fff);border-bottom:1px solid #d8d8d8;max-height:calc(100dvh - 77px);overflow-y:auto}'
+    'html.dark .a1s__drawer{border-bottom-color:#383838}'
     '.a1s__drawer a{padding:12px 0;border-bottom:1px solid #d8d8d8;font:900 24px/1 var(--a1-font-display,"Barlow Condensed",sans-serif);text-transform:uppercase}'
-    "html.dark .a1s__drawer a{border-bottom-color:#383838}"
-    ".a1s__end>a1-sites{width:72px}"
-    "@media(max-width:1179px){.a1s__nav,.a1s__div,.a1s__end>a1-sites{display:none}.a1s__menu{display:block}}"
-    "@media(max-width:767px){.a1s__hide-sm{display:none}.a1s__word{font-size:22px}}"
-    "a1-footer{display:block;min-height:280px;background:#000}html:not(.dark) a1-footer{background:#fff}</style>"
+    'html.dark .a1s__drawer a{border-bottom-color:#383838}'
+    '.a1s__end>a1-sites{width:72px}'
+    '@media(max-width:1179px){.a1s__nav,.a1s__div,.a1s__end>a1-sites{display:none}.a1s__menu{display:block}}'
+    '@media(max-width:767px){.a1s__hide-sm{display:none}.a1s__word{font-size:22px}}'
+    'a1-footer{display:block;min-height:280px;background:#000}html:not(.dark) a1-footer{background:#fff}</style>'
     '<script>(function(){var g={50:"#fbf8ee",100:"#f6efd9",200:"#ecdeb0",300:"#e2c66a",400:"#c7ab4f",500:"#9a8236",600:"#7c692e",700:"#685721",800:"#524520",900:"#3a3117",950:"#221d0d"};'
     'var r2={sm:"2px",DEFAULT:"4px",md:"4px",lg:"4px",xl:"6px","2xl":"6px","3xl":"8px"},sh={sm:"none",DEFAULT:"none",md:"none",lg:"none",xl:"none","2xl":"none"};'
     'tailwind.config={darkMode:"class",theme:{extend:{colors:{teal:g,cyan:g,gold:g},borderRadius:r2,boxShadow:sh,fontFamily:{display:["Barlow Condensed","Arial Narrow","sans-serif"]}}}};'
-    "var r=document.documentElement,d=false;"
+    'var r=document.documentElement,d=false;'
     'try{var c=(document.cookie.match(/(?:^|; )a1-theme=(light|dark)/)||[])[1],st=localStorage.getItem("darkMode");'
     'if(c){d=c==="dark";localStorage.setItem("darkMode",String(d));}else if(st==="true"||st==="false"){d=st==="true";}'
     'else{d=!!(window.matchMedia&&matchMedia("(prefers-color-scheme: dark)").matches);}}catch(e){}'
@@ -5793,7 +5342,7 @@ _SSR_BRAND_HEAD = (
     'try{localStorage.setItem("darkMode",String(dk));}catch(e){}'
     'if(window.A1Theme&&window.A1Theme.set){window.A1Theme.set(dk?"dark":"light");}else{r.setAttribute("data-a1-theme",dk?"dark":"light");}};'
     'document.addEventListener("a1-themechange",function(e){var t=e&&e.detail&&e.detail.theme;if(t==="dark"||t==="light"){r.classList.toggle("dark",t==="dark");}});'
-    "})();</script>"
+    '})();</script>'
 )
 
 
@@ -5817,17 +5366,17 @@ def _ssr_nav() -> str:
         '<span class="a1s__div" aria-hidden="true"></span>'
         f'<nav class="a1s__nav" aria-label="Primary navigation">{nav_links}</nav>'
         '<div class="a1s__end">'
-        "<a1-sites></a1-sites>"
+        '<a1-sites></a1-sites>'
         '<a href="/activity" class="a1s__icon a1s__hide-sm" aria-label="Search activities"><i class="fas fa-search" aria-hidden="true"></i></a>'
         '<button type="button" class="a1s__icon" aria-label="Toggle light and dark theme" onclick="a1SsrToggleTheme()"><i class="fas fa-circle-half-stroke" aria-hidden="true"></i></button>'
         '<a href="/login" class="a1s__btn a1s__hide-sm">Sign in</a>'
         '<a href="/activity" class="a1s__btn a1s__btn--gold a1s__hide-sm">Explore Activities <span aria-hidden="true">&#8599;</span></a>'
         '<details class="a1s__menu"><summary class="a1s__icon" aria-label="Open menu"><i class="fas fa-bars" aria-hidden="true"></i></summary>'
         f'<nav class="a1s__drawer" aria-label="Primary navigation (mobile)">{nav_links}'
-        "<a1-sites inline></a1-sites>"
+        '<a1-sites inline></a1-sites>'
         '<a href="/login">Sign in</a></nav></details>'
-        "</div></div>"
-        "</header>"
+        '</div></div>'
+        '</header>'
     )
 
 
@@ -5842,9 +5391,9 @@ def _ssr_footer() -> str:
         '<a href="/terms" class="hover:text-black dark:hover:text-[#e2c66a]">Terms</a>'
         '<a href="/privacy" class="hover:text-black dark:hover:text-[#e2c66a]">Privacy</a>'
         '<a href="/cookies" class="hover:text-black dark:hover:text-[#e2c66a]">Cookies</a>'
-        "</div></nav>"
+        '</div></nav>'
         '<a1-footer source="learn"></a1-footer>'
-        "</div>"
+        '</div>'
         '<script src="/js/a1-chrome.js" defer></script>'
     )
 
@@ -5906,36 +5455,28 @@ def _ssr_record_card(record: Dict[str, Any]) -> str:
     if route_url:
         pills += f'<a href="{route_url}" class="rounded-full bg-cyan-100 dark:bg-cyan-900/30 px-3 py-1 text-cyan-700 dark:text-cyan-300 hover:underline">Open page</a>'
     date_html = f"<span>{date}</span>" if date else ""
-    desc_html = (
-        f'<p class="text-sm text-gray-600 dark:text-gray-300 leading-relaxed whitespace-pre-wrap">{desc}</p>'
-        if desc
-        else ""
-    )
+    desc_html = f'<p class="text-sm text-gray-600 dark:text-gray-300 leading-relaxed whitespace-pre-wrap">{desc}</p>' if desc else ""
     pills_html = f'<div class="mt-3 flex flex-wrap gap-2 text-xs">{pills}</div>' if pills else ""
     image_html = (
         f'<a href="{route_url or url or "#"}" class="block sm:w-44 shrink-0 rounded-xl overflow-hidden bg-gray-100 dark:bg-gray-900 border border-gray-100 dark:border-gray-700">'
         f'<img src="{image_url}" alt="{title}" class="w-full aspect-video sm:aspect-square object-cover" loading="lazy" onerror="this.closest(\'a\').remove();"></a>'
-        if image_url
-        else f'<div class="hidden sm:flex w-11 h-11 rounded-full bg-teal-100 dark:bg-teal-900 items-center justify-center text-teal-600 dark:text-teal-300 shrink-0"><i class="fa-solid {icon}"></i></div>'
+        if image_url else
+        f'<div class="hidden sm:flex w-11 h-11 rounded-full bg-teal-100 dark:bg-teal-900 items-center justify-center text-teal-600 dark:text-teal-300 shrink-0"><i class="fa-solid {icon}"></i></div>'
     )
-    title_html = (
-        f'<a href="{route_url}" class="hover:text-teal-700 dark:hover:text-teal-300">{title}</a>'
-        if route_url
-        else title
-    )
+    title_html = f'<a href="{route_url}" class="hover:text-teal-700 dark:hover:text-teal-300">{title}</a>' if route_url else title
     return (
         '<article class="bg-white dark:bg-gray-800 rounded-2xl shadow-sm border border-gray-200 dark:border-gray-700 p-4 hover:bg-gray-50 dark:hover:bg-gray-700 transition-colors">'
         '<div class="flex flex-col sm:flex-row items-start gap-4">'
-        f"{image_html}"
+        f'{image_html}'
         '<div class="min-w-0 flex-1">'
         '<div class="flex flex-wrap items-center justify-between gap-2 mb-1 text-xs text-gray-500 dark:text-gray-400">'
         f'<span class="font-medium text-teal-600 dark:text-teal-300">{model}</span>'
-        f"{date_html}"
-        "</div>"
+        f'{date_html}'
+        '</div>'
         f'<h2 class="text-lg font-bold text-gray-900 dark:text-gray-100 mb-2">{title_html}</h2>'
-        f"{desc_html}"
-        f"{pills_html}"
-        "</div></div></article>"
+        f'{desc_html}'
+        f'{pills_html}'
+        '</div></div></article>'
     )
 
 
@@ -5952,28 +5493,22 @@ def _ssr_meme_grid_html(records: list) -> str:
         image_html = (
             '<div class="w-full h-56 bg-gray-100 dark:bg-gray-900 flex items-center justify-center overflow-hidden">'
             f'<img src="{image_url}" alt="{title}" class="max-w-full max-h-full object-contain" loading="lazy" onerror="this.closest(\'a\').classList.add(\'hidden\');">'
-            "</div>"
-            if image_url
-            else '<div class="w-full h-56 flex items-center justify-center text-teal-700 dark:text-teal-200 a1s-icontile"><i class="fa-solid fa-face-smile text-4xl"></i></div>'
+            '</div>'
+            if image_url else
+            '<div class="w-full h-56 flex items-center justify-center text-teal-700 dark:text-teal-200 a1s-icontile"><i class="fa-solid fa-face-smile text-4xl"></i></div>'
         )
         cards.append(
             f'<a href="{href}" class="group bg-white dark:bg-gray-800 rounded-2xl shadow-sm border border-gray-200 dark:border-gray-700 overflow-hidden transition-all duration-300 hover:shadow-xl hover:-translate-y-0.5">'
-            f"{image_html}"
+            f'{image_html}'
             '<div class="p-4">'
             f'<h3 class="text-lg font-black text-gray-900 dark:text-white group-hover:text-teal-700 dark:group-hover:text-teal-300">{title}</h3>'
-            + (
-                f'<p class="text-sm text-gray-600 dark:text-gray-300 mt-2 line-clamp-2">{caption}</p>'
-                if caption
-                else ""
-            )
-            + '<div class="mt-4 flex items-center justify-between gap-3 text-xs text-gray-500 dark:text-gray-400">'
+            + (f'<p class="text-sm text-gray-600 dark:text-gray-300 mt-2 line-clamp-2">{caption}</p>' if caption else '') +
+            '<div class="mt-4 flex items-center justify-between gap-3 text-xs text-gray-500 dark:text-gray-400">'
             '<span class="inline-flex items-center rounded-full bg-teal-100 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300 px-3 py-1 font-bold"><i class="fa-solid fa-face-smile mr-1"></i>Edu Meme</span>'
-            + (f"<span>{date}</span>" if date else "")
-            + "</div></div></a>"
+            + (f'<span>{date}</span>' if date else '') +
+            '</div></div></a>'
         )
-    return (
-        '<div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-6">' + "".join(cards) + "</div>"
-    )
+    return '<div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-6">' + "".join(cards) + '</div>'
 
 
 def _legacy_record_matches_ref(record: Dict[str, Any], ref: str) -> bool:
@@ -6000,49 +5535,40 @@ async def render_meme_detail(req, env, ref: str):
     image_html = (
         '<div class="bg-gray-100 dark:bg-gray-950 rounded-2xl p-4 md:p-6 flex items-center justify-center">'
         f'<img src="{image_url}" alt="{title}" class="max-w-full max-h-[75vh] object-contain rounded-xl" loading="eager">'
-        "</div>"
-        if image_url
-        else '<div class="bg-gray-100 dark:bg-gray-950 rounded-2xl p-16 text-center text-teal-600 dark:text-teal-300"><i class="fa-solid fa-face-smile text-6xl"></i></div>'
+        '</div>'
+        if image_url else
+        '<div class="bg-gray-100 dark:bg-gray-950 rounded-2xl p-16 text-center text-teal-600 dark:text-teal-300"><i class="fa-solid fa-face-smile text-6xl"></i></div>'
     )
     html = (
         '<!DOCTYPE html><html lang="en" class="scroll-smooth"><head>'
         '<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">'
-        f"<title>{title} - Edu Meme</title>"
+        f'<title>{title} - Edu Meme</title>'
         '<link rel="icon" type="image/svg+xml" href="/images/logo.svg">'
         '<script src="https://cdn.tailwindcss.com"></script>'
         '<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css">'
-        + _SSR_BRAND_HEAD
-        + ""
+        + _SSR_BRAND_HEAD + ''
         '</head><body class="min-h-screen flex flex-col bg-gray-50 text-gray-900 dark:bg-black dark:text-gray-100">'
-        f"{_ssr_nav()}"
+        f'{_ssr_nav()}'
         '<main class="flex-1 w-full max-w-5xl mx-auto px-4 py-8 md:py-12">'
         '<article class="bg-white dark:bg-gray-800 rounded-3xl shadow-lg border border-gray-200 dark:border-gray-700 overflow-hidden">'
         '<div class="p-5 md:p-8">'
         '<div class="flex flex-col md:flex-row md:items-start md:justify-between gap-4 mb-6">'
-        "<div>"
+        '<div>'
         f'<h1 class="text-3xl font-black text-gray-900 dark:text-white">{title}</h1>'
         '<div class="mt-3 flex flex-wrap items-center gap-2 text-sm text-gray-500 dark:text-gray-400">'
         '<span class="rounded-full bg-teal-100 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300 px-3 py-1 font-bold"><i class="fa-solid fa-face-smile mr-1"></i>Edu Meme</span>'
-        + (f"<span>{date}</span>" if date else "")
-        + "</div></div>"
+        + (f'<span>{date}</span>' if date else '') +
+        '</div></div>'
         '<a href="/memes" class="inline-flex items-center text-teal-700 dark:text-teal-300 hover:underline font-semibold"><i class="fa-solid fa-arrow-left mr-2"></i>Back to memes</a>'
-        "</div>"
-        f"{image_html}"
-        + (
-            f'<section class="mt-6"><h2 class="text-lg font-bold text-gray-900 dark:text-white mb-2">Caption</h2><p class="text-gray-700 dark:text-gray-300 leading-relaxed">{caption}</p></section>'
-            if caption
-            else ""
-        )
-        + '<div class="mt-6 flex flex-wrap gap-3">'
+        '</div>'
+        f'{image_html}'
+        + (f'<section class="mt-6"><h2 class="text-lg font-bold text-gray-900 dark:text-white mb-2">Caption</h2><p class="text-gray-700 dark:text-gray-300 leading-relaxed">{caption}</p></section>' if caption else '') +
+        '<div class="mt-6 flex flex-wrap gap-3">'
         '<button onclick="navigator.clipboard&&navigator.clipboard.writeText(location.href)" class="inline-flex items-center px-4 py-2 rounded-lg bg-teal-600 hover:bg-teal-700 text-white font-bold"><i class="fa-solid fa-share-alt mr-2"></i>Share</button>'
-        + (
-            f'<a href="{image_url}" download class="inline-flex items-center px-4 py-2 rounded-lg bg-gray-200 hover:bg-gray-300 dark:bg-gray-700 dark:hover:bg-gray-600 text-gray-900 dark:text-white font-bold"><i class="fa-solid fa-download mr-2"></i>Save</a>'
-            if image_url
-            else ""
-        )
-        + "</div></div></article></main>"
-        f"{_ssr_footer()}"
-        "</body></html>"
+        + (f'<a href="{image_url}" download class="inline-flex items-center px-4 py-2 rounded-lg bg-gray-200 hover:bg-gray-300 dark:bg-gray-700 dark:hover:bg-gray-600 text-gray-900 dark:text-white font-bold"><i class="fa-solid fa-download mr-2"></i>Save</a>' if image_url else '') +
+        '</div></div></article></main>'
+        f'{_ssr_footer()}'
+        '</body></html>'
     )
     return Response(html, headers={"Content-Type": "text/html; charset=utf-8", **_CORS})
 
@@ -6098,15 +5624,7 @@ async def _server_forum_payload(env) -> Dict[str, Any]:
         ref = str(vote.get("parent_ref") or vote.get("category_ref") or "")
         if ref:
             vote_scores[ref] = vote_scores.get(ref, 0) + int(vote.get("vote_value") or 0)
-    return {
-        "records": records,
-        "categories": categories,
-        "topics": topics,
-        "replies": replies,
-        "votes": votes,
-        "reply_counts": reply_counts,
-        "vote_scores": vote_scores,
-    }
+    return {"records": records, "categories": categories, "topics": topics, "replies": replies, "votes": votes, "reply_counts": reply_counts, "vote_scores": vote_scores}
 
 
 async def _server_forum_records_html(env) -> str:
@@ -6125,23 +5643,15 @@ async def _server_forum_records_html(env) -> str:
             desc = _html_escape(cat.get("description") or "")
             count = sum(1 for t in topics if str(t.get("category_ref") or "") == str(cat.get("legacy_pk") or ""))
             rows.append(
-                '<a href="'
-                + href
-                + '" class="rounded-2xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-5 shadow-sm hover:border-teal-400 hover:-translate-y-0.5 transition">'
+                '<a href="' + href + '" class="rounded-2xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-5 shadow-sm hover:border-teal-400 hover:-translate-y-0.5 transition">'
                 '<p class="text-xs font-bold uppercase tracking-[0.22em] text-teal-600 dark:text-teal-300">Category</p>'
-                '<h3 class="mt-2 text-lg font-black text-gray-900 dark:text-white">'
-                + title
-                + "</h3>"
-                + (('<p class="mt-2 text-sm text-gray-600 dark:text-gray-300">' + desc + "</p>") if desc else "")
-                + '<p class="mt-4 text-xs font-bold text-gray-500 dark:text-gray-400">'
-                + str(count)
-                + " topics</p></a>"
+                '<h3 class="mt-2 text-lg font-black text-gray-900 dark:text-white">' + title + '</h3>'
+                + (('<p class="mt-2 text-sm text-gray-600 dark:text-gray-300">' + desc + '</p>') if desc else '') +
+                '<p class="mt-4 text-xs font-bold text-gray-500 dark:text-gray-400">' + str(count) + ' topics</p></a>'
             )
-        rows.append("</section>")
+        rows.append('</section>')
     if not topics:
-        rows.append(
-            '<div class="rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-8 text-center text-gray-500 dark:text-gray-400">No forum topics found yet.</div>'
-        )
+        rows.append('<div class="rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-8 text-center text-gray-500 dark:text-gray-400">No forum topics found yet.</div>')
         return "".join(rows)
     rows.append('<section class="space-y-4">')
     for topic in topics:
@@ -6158,31 +5668,15 @@ async def _server_forum_records_html(env) -> str:
             '<article class="rounded-2xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-5 shadow-sm hover:bg-gray-50 dark:hover:bg-gray-700 transition">'
             '<div class="flex flex-col md:flex-row md:items-start justify-between gap-4">'
             '<div class="min-w-0 flex-1">'
-            '<div class="flex flex-wrap gap-2 text-xs mb-2"><span class="rounded-full bg-teal-100 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300 px-3 py-1 font-bold">'
-            + cat_title
-            + "</span>"
-            + (('<span class="text-gray-500 dark:text-gray-400 px-2 py-1">' + date + "</span>") if date else "")
-            + "</div>"
-            '<h3 class="text-xl font-black text-gray-900 dark:text-white"><a href="'
-            + href
-            + '" class="hover:text-teal-700 dark:hover:text-teal-300">'
-            + title
-            + "</a></h3>"
-            + (
-                ('<p class="mt-2 text-sm text-gray-600 dark:text-gray-300 whitespace-pre-wrap">' + desc + "</p>")
-                if desc
-                else ""
-            )
-            + '</div><div class="flex md:flex-col gap-2 shrink-0 text-sm">'
-            '<span class="rounded-xl bg-teal-100 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300 px-3 py-2 font-black"><i class="fa-solid fa-arrow-up mr-1"></i>'
-            + str(score)
-            + " votes</span>"
-            '<span class="rounded-xl bg-cyan-100 dark:bg-cyan-900/30 text-cyan-700 dark:text-cyan-300 px-3 py-2 font-black"><i class="fa-solid fa-reply mr-1"></i>'
-            + str(replies)
-            + " replies</span>"
-            "</div></div></article>"
+            '<div class="flex flex-wrap gap-2 text-xs mb-2"><span class="rounded-full bg-teal-100 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300 px-3 py-1 font-bold">' + cat_title + '</span>' + (('<span class="text-gray-500 dark:text-gray-400 px-2 py-1">' + date + '</span>') if date else '') + '</div>'
+            '<h3 class="text-xl font-black text-gray-900 dark:text-white"><a href="' + href + '" class="hover:text-teal-700 dark:hover:text-teal-300">' + title + '</a></h3>'
+            + (('<p class="mt-2 text-sm text-gray-600 dark:text-gray-300 whitespace-pre-wrap">' + desc + '</p>') if desc else '') +
+            '</div><div class="flex md:flex-col gap-2 shrink-0 text-sm">'
+            '<span class="rounded-xl bg-teal-100 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300 px-3 py-2 font-black"><i class="fa-solid fa-arrow-up mr-1"></i>' + str(score) + ' votes</span>'
+            '<span class="rounded-xl bg-cyan-100 dark:bg-cyan-900/30 text-cyan-700 dark:text-cyan-300 px-3 py-2 font-black"><i class="fa-solid fa-reply mr-1"></i>' + str(replies) + ' replies</span>'
+            '</div></div></article>'
         )
-    rows.append("</section>")
+    rows.append('</section>')
     return "".join(rows)
 
 
@@ -6196,40 +5690,23 @@ async def render_blog_detail(req, env, slug: str):
             break
     if not target:
         return await render_404(req, env, "/blog/" + slug)
-    comments = [
-        c
-        for c in await _server_records_for_models(env, ["web.BlogComment"], limit=250)
-        if str(c.get("parent_ref") or "") == str(target.get("legacy_pk") or "")
-    ]
+    comments = [c for c in await _server_records_for_models(env, ["web.BlogComment"], limit=250) if str(c.get("parent_ref") or "") == str(target.get("legacy_pk") or "")]
     title = _html_escape(target.get("title") or "Blog post")
     desc = _html_escape(target.get("description") or "")
     date = _html_escape((target.get("created_at") or "")[:10])
     image = _html_escape(target.get("image_url") or "")
-    comments_html = (
-        "".join(_ssr_record_card(c) for c in comments)
-        or '<div class="rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-6 text-gray-500 dark:text-gray-400">No comments yet.</div>'
-    )
-    image_html = (
-        f'<img src="{image}" alt="{title}" class="w-full max-h-[32rem] object-cover rounded-3xl border border-gray-200 dark:border-gray-700 shadow-lg mb-8" onerror="this.remove();">'
-        if image
-        else ""
-    )
+    comments_html = "".join(_ssr_record_card(c) for c in comments) or '<div class="rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-6 text-gray-500 dark:text-gray-400">No comments yet.</div>'
+    image_html = f'<img src="{image}" alt="{title}" class="w-full max-h-[32rem] object-cover rounded-3xl border border-gray-200 dark:border-gray-700 shadow-lg mb-8" onerror="this.remove();">' if image else ""
     html = (
         '<!DOCTYPE html><html lang="en" class="scroll-smooth"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">'
         f'<title>{title} - Alpha One Labs</title><link rel="icon" type="image/svg+xml" href="/images/logo.svg"><script src="https://cdn.tailwindcss.com"></script><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css">'
-        + _SSR_BRAND_HEAD
-        + "</head>"
-        '<body class="min-h-screen flex flex-col bg-gray-50 text-gray-900 dark:bg-black dark:text-gray-100">'
-        + _ssr_nav()
-        + '<main class="flex-1 max-w-5xl mx-auto w-full px-4 md:px-6 py-10"><a href="/blog" class="inline-flex items-center text-sm font-bold text-teal-700 dark:text-teal-300 hover:underline mb-6"><i class="fa-solid fa-arrow-left mr-2"></i>Back to blog</a>'
+        + _SSR_BRAND_HEAD + '</head>'
+        '<body class="min-h-screen flex flex-col bg-gray-50 text-gray-900 dark:bg-black dark:text-gray-100">' + _ssr_nav() +
+        '<main class="flex-1 max-w-5xl mx-auto w-full px-4 md:px-6 py-10"><a href="/blog" class="inline-flex items-center text-sm font-bold text-teal-700 dark:text-teal-300 hover:underline mb-6"><i class="fa-solid fa-arrow-left mr-2"></i>Back to blog</a>'
         f'<article class="bg-white dark:bg-gray-900 rounded-3xl border border-gray-200 dark:border-gray-700 p-6 md:p-10 shadow-sm">{image_html}<p class="text-xs font-bold uppercase tracking-[0.24em] text-teal-700 dark:text-teal-300">Blog</p><h1 class="mt-3 text-4xl md:text-5xl font-black text-gray-950 dark:text-white leading-tight">{title}</h1>'
-        + (f'<p class="mt-3 text-sm text-gray-500 dark:text-gray-400">{date}</p>' if date else "")
-        + f'<div class="mt-8 prose prose-lg dark:prose-invert max-w-none text-gray-700 dark:text-gray-200 whitespace-pre-wrap">{desc}</div></article>'
-        '<section class="mt-8"><h2 class="text-2xl font-black mb-4">Comments</h2><div class="space-y-4">'
-        + comments_html
-        + "</div></section></main>"
-        + _ssr_footer()
-        + "</body></html>"
+        + (f'<p class="mt-3 text-sm text-gray-500 dark:text-gray-400">{date}</p>' if date else '') +
+        f'<div class="mt-8 prose prose-lg dark:prose-invert max-w-none text-gray-700 dark:text-gray-200 whitespace-pre-wrap">{desc}</div></article>'
+        '<section class="mt-8"><h2 class="text-2xl font-black mb-4">Comments</h2><div class="space-y-4">' + comments_html + '</div></section></main>' + _ssr_footer() + '</body></html>'
     )
     return Response(html, headers={"Content-Type": "text/html; charset=utf-8", **_CORS})
 
@@ -6245,26 +5722,15 @@ async def render_forum_topic_detail(req, env, topic_ref: str):
     title = _html_escape(topic.get("title") or "Forum topic")
     desc = _html_escape(topic.get("description") or "")
     date = _html_escape((topic.get("created_at") or "")[:10])
-    replies_html = (
-        "".join(_ssr_record_card(r) for r in replies)
-        or '<div class="rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-6 text-gray-500 dark:text-gray-400">No replies yet.</div>'
-    )
+    replies_html = "".join(_ssr_record_card(r) for r in replies) or '<div class="rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-6 text-gray-500 dark:text-gray-400">No replies yet.</div>'
     html = (
         '<!DOCTYPE html><html lang="en" class="scroll-smooth"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">'
         f'<title>{title} - Alpha One Labs Forum</title><link rel="icon" type="image/svg+xml" href="/images/logo.svg"><script src="https://cdn.tailwindcss.com"></script><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css">'
-        + _SSR_BRAND_HEAD
-        + "</head>"
-        '<body class="min-h-screen flex flex-col bg-gray-50 text-gray-900 dark:bg-black dark:text-gray-100">'
-        + _ssr_nav()
-        + '<main class="flex-1 max-w-5xl mx-auto w-full px-4 md:px-6 py-10"><a href="/forum" class="inline-flex items-center text-sm font-bold text-teal-700 dark:text-teal-300 hover:underline mb-6"><i class="fa-solid fa-arrow-left mr-2"></i>Back to forum</a>'
-        f'<article class="bg-white dark:bg-gray-900 rounded-3xl border border-gray-200 dark:border-gray-700 p-6 md:p-10 shadow-sm"><div class="flex flex-wrap gap-2 mb-4"><span class="rounded-full bg-teal-100 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300 px-3 py-1 text-xs font-black"><i class="fa-solid fa-arrow-up mr-1"></i>{votes} votes</span>'
-        + (f'<span class="text-xs text-gray-500 dark:text-gray-400 px-2 py-1">{date}</span>' if date else "")
-        + f'</div><h1 class="text-4xl md:text-5xl font-black text-gray-950 dark:text-white leading-tight">{title}</h1><div class="mt-8 text-gray-700 dark:text-gray-200 whitespace-pre-wrap">{desc}</div></article>'
-        '<section class="mt-8"><h2 class="text-2xl font-black mb-4">Replies</h2><div class="space-y-4">'
-        + replies_html
-        + "</div></section></main>"
-        + _ssr_footer()
-        + "</body></html>"
+        + _SSR_BRAND_HEAD + '</head>'
+        '<body class="min-h-screen flex flex-col bg-gray-50 text-gray-900 dark:bg-black dark:text-gray-100">' + _ssr_nav() +
+        '<main class="flex-1 max-w-5xl mx-auto w-full px-4 md:px-6 py-10"><a href="/forum" class="inline-flex items-center text-sm font-bold text-teal-700 dark:text-teal-300 hover:underline mb-6"><i class="fa-solid fa-arrow-left mr-2"></i>Back to forum</a>'
+        f'<article class="bg-white dark:bg-gray-900 rounded-3xl border border-gray-200 dark:border-gray-700 p-6 md:p-10 shadow-sm"><div class="flex flex-wrap gap-2 mb-4"><span class="rounded-full bg-teal-100 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300 px-3 py-1 text-xs font-black"><i class="fa-solid fa-arrow-up mr-1"></i>{votes} votes</span>' + (f'<span class="text-xs text-gray-500 dark:text-gray-400 px-2 py-1">{date}</span>' if date else '') + f'</div><h1 class="text-4xl md:text-5xl font-black text-gray-950 dark:text-white leading-tight">{title}</h1><div class="mt-8 text-gray-700 dark:text-gray-200 whitespace-pre-wrap">{desc}</div></article>'
+        '<section class="mt-8"><h2 class="text-2xl font-black mb-4">Replies</h2><div class="space-y-4">' + replies_html + '</div></section></main>' + _ssr_footer() + '</body></html>'
     )
     return Response(html, headers={"Content-Type": "text/html; charset=utf-8", **_CORS})
 
@@ -6293,30 +5759,29 @@ async def render_ssr_record_page(req, env, clean_path: str, config: Dict[str, An
     html = (
         '<!DOCTYPE html><html lang="en" class="scroll-smooth"><head>'
         '<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">'
-        f"<title>{title} - Alpha One Labs</title>"
+        f'<title>{title} - Alpha One Labs</title>'
         '<link rel="icon" type="image/svg+xml" href="/images/logo.svg">'
         '<script src="https://cdn.tailwindcss.com"></script>'
         '<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css">'
-        + _SSR_BRAND_HEAD
-        + ""
+        + _SSR_BRAND_HEAD + ''
         '</head><body class="min-h-screen flex flex-col bg-gray-50 text-gray-900 dark:bg-black dark:text-gray-100">'
-        f"{_ssr_nav()}"
+        f'{_ssr_nav()}'
         '<main class="flex-1 w-full max-w-[90rem] mx-auto px-0 md:px-0">'
         '<div class="flex flex-col lg:flex-row min-h-[calc(100vh-4rem)]">'
         '<aside class="w-full lg:w-64 xl:w-72 bg-white dark:bg-gray-800 border-r border-gray-200 dark:border-gray-700 p-4 lg:p-6">'
         f'<div class="mb-6"><h1 class="text-xl font-bold flex items-center text-gray-800 dark:text-gray-100"><i class="fa-solid fa-layer-group text-teal-500 mr-2"></i>{title}</h1>'
         f'<p class="text-sm text-gray-600 dark:text-gray-400 mt-1">{kicker}</p></div>'
         f'<nav class="space-y-2 text-sm">{_ssr_side_nav(clean_path)}</nav>'
-        "</aside>"
+        '</aside>'
         '<section class="flex-1 bg-white dark:bg-black p-4 lg:p-6">'
         '<div class="flex flex-wrap justify-between items-start gap-4 mb-6">'
         f'<div><p class="text-sm uppercase tracking-wide text-teal-600 dark:text-teal-300 font-bold">{kicker}</p><h2 class="text-3xl font-bold mt-1 text-gray-900 dark:text-gray-100">{title}</h2><p class="text-gray-600 dark:text-gray-400 mt-2 max-w-3xl">{desc}</p></div>'
         f'<div class="rounded-lg bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 px-4 py-3 text-sm text-gray-600 dark:text-gray-300"><span class="text-2xl font-black text-teal-600 dark:text-teal-300">{count}</span> {noun}</div>'
-        "</div>"
+        '</div>'
         f'<div class="space-y-4">{body}</div>'
-        "</section></div></main>"
-        f"{_ssr_footer()}"
-        "</body></html>"
+        '</section></div></main>'
+        f'{_ssr_footer()}'
+        '</body></html>'
     )
     return Response(html, headers={"Content-Type": "text/html; charset=utf-8", **_CORS})
 
@@ -6336,8 +5801,12 @@ async def api_features(req, env):
 
     models = LEGACY_FEATURE_GROUPS[group]["models"]
     requested_models = []
-    for raw_models in params.get("models") or params.get("model") or []:
-        requested_models.extend([item.strip() for item in str(raw_models).split(",") if item.strip()])
+    for raw_models in (params.get("models") or params.get("model") or []):
+        requested_models.extend([
+            item.strip()
+            for item in str(raw_models).split(",")
+            if item.strip()
+        ])
     if requested_models:
         filtered_models = [model for model in requested_models if model in models]
         if filtered_models:
@@ -6356,14 +5825,12 @@ async def api_features(req, env):
         {"id": key, "title": value["title"], "count_models": len(value["models"])}
         for key, value in LEGACY_FEATURE_GROUPS.items()
     ]
-    return json_resp(
-        {
-            "group": group,
-            "title": LEGACY_FEATURE_GROUPS[group]["title"],
-            "groups": groups,
-            "records": records,
-        }
-    )
+    return json_resp({
+        "group": group,
+        "title": LEGACY_FEATURE_GROUPS[group]["title"],
+        "groups": groups,
+        "records": records,
+    })
 
 
 async def api_create_donation_checkout(req, env):
@@ -6416,13 +5883,10 @@ async def api_create_donation_checkout(req, env):
             "USD",
             await encrypt_aes(message, env.ENCRYPTION_KEY) if message else "",
         ).run()
-        return ok(
-            {
-                "checkout_url": session.get("url", ""),
-                "session_id": session_id,
-            },
-            "Donation checkout created",
-        )
+        return ok({
+            "checkout_url": session.get("url", ""),
+            "session_id": session_id,
+        }, "Donation checkout created")
     except Exception as exc:
         await capture_exception(exc, req, env, "api_create_donation_checkout")
         return err("Could not create donation checkout", 500)
@@ -6458,12 +5922,14 @@ async def api_add_activity_tags(req, env):
         return bad_resp
 
     act_id = body.get("activity_id")
-    tags = body.get("tags") or []
+    tags   = body.get("tags") or []
 
     if not act_id:
         return err("activity_id is required")
 
-    owned = await env.DB.prepare("SELECT id FROM activities WHERE id=? AND host_id=?").bind(act_id, user["id"]).first()
+    owned = await env.DB.prepare(
+        "SELECT id FROM activities WHERE id=? AND host_id=?"
+    ).bind(act_id, user["id"]).first()
     if not owned:
         return err("Activity not found or access denied", 404)
 
@@ -6471,46 +5937,38 @@ async def api_add_activity_tags(req, env):
         tag_name = tag_name.strip()
         if not tag_name:
             continue
-        t_row = await env.DB.prepare("SELECT id FROM tags WHERE name=?").bind(tag_name).first()
+        t_row = await env.DB.prepare(
+            "SELECT id FROM tags WHERE name=?"
+        ).bind(tag_name).first()
         if t_row:
             tag_id = t_row.id
         else:
             tag_id = new_id()
             try:
-                await env.DB.prepare("INSERT INTO tags (id,name) VALUES (?,?)").bind(tag_id, tag_name).run()
+                await env.DB.prepare(
+                    "INSERT INTO tags (id,name) VALUES (?,?)"
+                ).bind(tag_id, tag_name).run()
             except Exception as e:
-                await capture_exception(
-                    e,
-                    req,
-                    env,
-                    f"api_add_activity_tags.insert_tag: tag_name={tag_name}, tag_id={tag_id}, act_id={act_id}",
-                )
+                await capture_exception(e, req, env, f"api_add_activity_tags.insert_tag: tag_name={tag_name}, tag_id={tag_id}, act_id={act_id}")
                 continue
         try:
-            await env.DB.prepare("INSERT OR IGNORE INTO activity_tags (activity_id,tag_id) VALUES (?,?)").bind(
-                act_id, tag_id
-            ).run()
+            await env.DB.prepare(
+                "INSERT OR IGNORE INTO activity_tags (activity_id,tag_id) VALUES (?,?)"
+            ).bind(act_id, tag_id).run()
         except Exception as e:
-            await capture_exception(
-                e,
-                req,
-                env,
-                f"api_add_activity_tags.insert_activity_tags: tag_name={tag_name}, tag_id={tag_id}, act_id={act_id}",
-            )
+            await capture_exception(e, req, env, f"api_add_activity_tags.insert_activity_tags: tag_name={tag_name}, tag_id={tag_id}, act_id={act_id}")
             pass
 
-    act_row = await env.DB.prepare("SELECT title FROM activities WHERE id=?").bind(act_id).first()
+    act_row = await env.DB.prepare(
+        "SELECT title FROM activities WHERE id=?"
+    ).bind(act_id).first()
     recipient_ids = await _activity_enrollee_ids(env, act_id, exclude_user_id=user["id"])
     if recipient_ids:
-        await emit_event(
-            env,
-            "ACTIVITY_TAGS_UPDATED",
-            {
-                "activity_id": act_id,
-                "activity_title": act_row.title if act_row else act_id,
-                "recipient_ids": recipient_ids,
-            },
-        )
+        await emit_event(env, "ACTIVITY_TAGS_UPDATED", {
+            "activity_id":    act_id,
+            "activity_title": act_row.title if act_row else act_id,
+            "recipient_ids":  recipient_ids,
+        })
 
     return ok(None, "Tags updated")
 
@@ -6658,21 +6116,13 @@ def _cart_owner(req, env, body: Optional[Dict[str, Any]] = None, require_human: 
 
 async def _active_cart_id(env, owner: Dict[str, Any], create: bool = True) -> str:
     if owner["kind"] == "user":
-        row = (
-            await env.DB.prepare(
-                "SELECT id FROM activity_carts WHERE user_id=? AND owner_kind='user' AND status='open' ORDER BY created_at DESC LIMIT 1"
-            )
-            .bind(owner["user_id"])
-            .first()
-        )
+        row = await env.DB.prepare(
+            "SELECT id FROM activity_carts WHERE user_id=? AND owner_kind='user' AND status='open' ORDER BY created_at DESC LIMIT 1"
+        ).bind(owner["user_id"]).first()
     else:
-        row = (
-            await env.DB.prepare(
-                "SELECT id FROM activity_carts WHERE guest_id=? AND owner_kind='guest' AND status='open' ORDER BY created_at DESC LIMIT 1"
-            )
-            .bind(owner["guest_id"])
-            .first()
-        )
+        row = await env.DB.prepare(
+            "SELECT id FROM activity_carts WHERE guest_id=? AND owner_kind='guest' AND status='open' ORDER BY created_at DESC LIMIT 1"
+        ).bind(owner["guest_id"]).first()
     if row:
         return row.id
     if not create:
@@ -6706,17 +6156,13 @@ async def _cart_payload(env, owner: Dict[str, Any]):
     cart_id = await _active_cart_id(env, owner, create=False)
     if not cart_id:
         return {"cart": None, "items": [], "subtotal_cents": 0, "currency": "USD", "owner_kind": owner["kind"]}
-    res = (
-        await env.DB.prepare(
-            "SELECT ci.id,ci.activity_id,ci.session_id,ci.quantity,ci.unit_price_cents,ci.title_snapshot,"
-            "a.title,a.status,a.slug,a.image_url"
-            " FROM activity_cart_items ci"
-            " JOIN activities a ON a.id=ci.activity_id"
-            " WHERE ci.cart_id=? ORDER BY ci.created_at ASC"
-        )
-        .bind(cart_id)
-        .all()
-    )
+    res = await env.DB.prepare(
+        "SELECT ci.id,ci.activity_id,ci.session_id,ci.quantity,ci.unit_price_cents,ci.title_snapshot,"
+        "a.title,a.status,a.slug,a.image_url"
+        " FROM activity_cart_items ci"
+        " JOIN activities a ON a.id=ci.activity_id"
+        " WHERE ci.cart_id=? ORDER BY ci.created_at ASC"
+    ).bind(cart_id).all()
     items = []
     subtotal = 0
     for r in res.results or []:
@@ -6724,20 +6170,18 @@ async def _cart_payload(env, owner: Dict[str, Any]):
         unit_price = int(r.unit_price_cents or 0)
         line_total = quantity * unit_price
         subtotal += line_total
-        items.append(
-            {
-                "id": r.id,
-                "activity_id": r.activity_id,
-                "session_id": r.session_id or "",
-                "title": r.title or r.title_snapshot,
-                "slug": getattr(r, "slug", "") or "",
-                "status": getattr(r, "status", "") or "",
-                "image_url": getattr(r, "image_url", "") or "",
-                "quantity": quantity,
-                "unit_price_cents": unit_price,
-                "line_total_cents": line_total,
-            }
-        )
+        items.append({
+            "id": r.id,
+            "activity_id": r.activity_id,
+            "session_id": r.session_id or "",
+            "title": r.title or r.title_snapshot,
+            "slug": getattr(r, "slug", "") or "",
+            "status": getattr(r, "status", "") or "",
+            "image_url": getattr(r, "image_url", "") or "",
+            "quantity": quantity,
+            "unit_price_cents": unit_price,
+            "line_total_cents": line_total,
+        })
     return {
         "cart": {"id": cart_id, "status": "open", "owner_kind": owner["kind"]},
         "items": items,
@@ -6765,20 +6209,18 @@ async def api_add_cart_item(req, env):
     session_id = _legacy_text(body.get("session_id")).strip()
     if not activity_id:
         return err("activity_id is required")
-    act = (
-        await env.DB.prepare("SELECT id,title,price_cents,status FROM activities WHERE id=?").bind(activity_id).first()
-    )
+    act = await env.DB.prepare(
+        "SELECT id,title,price_cents,status FROM activities WHERE id=?"
+    ).bind(activity_id).first()
     if not act:
         return err("Activity not found", 404)
     if getattr(act, "status", "") == "waitlist":
         return err("This class is in the waiting room. Express interest instead.", 400)
     cart_id = await _active_cart_id(env, owner, create=True)
     if owner["kind"] == "guest":
-        count_row = (
-            await env.DB.prepare("SELECT COUNT(*) AS cnt FROM activity_cart_items WHERE cart_id=?")
-            .bind(cart_id)
-            .first()
-        )
+        count_row = await env.DB.prepare(
+            "SELECT COUNT(*) AS cnt FROM activity_cart_items WHERE cart_id=?"
+        ).bind(cart_id).first()
         if count_row and int(getattr(count_row, "cnt", 0) or 0) >= 20:
             return err("Guest carts are limited to 20 activities", 400)
     item_id = new_id()
@@ -6795,7 +6237,9 @@ async def api_add_cart_item(req, env):
         int(getattr(act, "price_cents", 0) or 0),
         act.title or "",
     ).run()
-    await env.DB.prepare("UPDATE activity_carts SET updated_at=datetime('now') WHERE id=?").bind(cart_id).run()
+    await env.DB.prepare(
+        "UPDATE activity_carts SET updated_at=datetime('now') WHERE id=?"
+    ).bind(cart_id).run()
     return json_resp(await _cart_payload(env, owner))
 
 
@@ -6806,8 +6250,12 @@ async def api_remove_cart_item(req, env, item_id: str):
     cart_id = await _active_cart_id(env, owner, create=False)
     if not cart_id:
         return json_resp(await _cart_payload(env, owner))
-    await env.DB.prepare("DELETE FROM activity_cart_items WHERE id=? AND cart_id=?").bind(item_id, cart_id).run()
-    await env.DB.prepare("UPDATE activity_carts SET updated_at=datetime('now') WHERE id=?").bind(cart_id).run()
+    await env.DB.prepare(
+        "DELETE FROM activity_cart_items WHERE id=? AND cart_id=?"
+    ).bind(item_id, cart_id).run()
+    await env.DB.prepare(
+        "UPDATE activity_carts SET updated_at=datetime('now') WHERE id=?"
+    ).bind(cart_id).run()
     return json_resp(await _cart_payload(env, owner))
 
 
@@ -6818,7 +6266,9 @@ async def api_clear_cart(req, env):
     cart_id = await _active_cart_id(env, owner, create=False)
     if cart_id:
         await env.DB.prepare("DELETE FROM activity_cart_items WHERE cart_id=?").bind(cart_id).run()
-        await env.DB.prepare("UPDATE activity_carts SET updated_at=datetime('now') WHERE id=?").bind(cart_id).run()
+        await env.DB.prepare(
+            "UPDATE activity_carts SET updated_at=datetime('now') WHERE id=?"
+        ).bind(cart_id).run()
     return json_resp(await _cart_payload(env, owner))
 
 
@@ -6892,13 +6342,9 @@ async def api_create_checkout(req, env):
         if owner["kind"] == "user":
             for item in items:
                 try:
-                    insert_res = (
-                        await env.DB.prepare(
-                            "INSERT OR IGNORE INTO enrollments (id,activity_id,user_id,role,status) VALUES (?,?,?,?,?)"
-                        )
-                        .bind(new_id(), item.get("activity_id", ""), owner["user_id"], "participant", "active")
-                        .run()
-                    )
+                    insert_res = await env.DB.prepare(
+                        "INSERT OR IGNORE INTO enrollments (id,activity_id,user_id,role,status) VALUES (?,?,?,?,?)"
+                    ).bind(new_id(), item.get("activity_id", ""), owner["user_id"], "participant", "active").run()
                     meta = getattr(insert_res, "meta", None)
                     changes = meta.get("changes") if isinstance(meta, dict) else getattr(meta, "changes", None)
                     if changes != 0:
@@ -6941,10 +6387,7 @@ async def api_create_checkout(req, env):
             await env.DB.prepare(
                 "UPDATE activity_carts SET status='checked_out', updated_at=datetime('now') WHERE id=? AND user_id=? AND owner_kind='user'"
             ).bind(cart_id, owner["user_id"]).run()
-            return ok(
-                {"free_checkout": True, "enrolled": enrolled, "guest": False, "session_id": free_session_id},
-                "Free activities joined",
-            )
+            return ok({"free_checkout": True, "enrolled": enrolled, "guest": False, "session_id": free_session_id}, "Free activities joined")
         await env.DB.prepare(
             "UPDATE activity_carts SET status='checked_out', updated_at=datetime('now') WHERE id=? AND guest_id=? AND owner_kind='guest'"
         ).bind(cart_id, owner["guest_id"]).run()
@@ -7036,19 +6479,16 @@ async def api_complete_checkout(req, env):
         if session.get("payment_status") != "paid":
             return err("Payment is not complete yet", 400)
         cart_id = metadata.get("cart_id") or ""
-        res = (
-            await env.DB.prepare("SELECT activity_id,unit_price_cents FROM activity_cart_items WHERE cart_id=?")
-            .bind(cart_id)
-            .all()
-        )
+        res = await env.DB.prepare(
+            "SELECT activity_id,unit_price_cents FROM activity_cart_items WHERE cart_id=?"
+        ).bind(cart_id).all()
         enrolled = 0
         if owner["kind"] == "user":
             # The cart stays editable while the buyer is on Stripe, so only
             # enroll paid activities Stripe actually charged for (plus free ones).
             line_items = await _stripe_get_request(
                 env,
-                "/checkout/sessions/"
-                + quote(session_id, safe="")
+                "/checkout/sessions/" + quote(session_id, safe="")
                 + "/line_items?limit=100&expand[]=data.price.product",
             )
             paid_activity_ids = set()
@@ -7062,13 +6502,9 @@ async def api_complete_checkout(req, env):
                 if not is_free and row.activity_id not in paid_activity_ids:
                     continue
                 try:
-                    insert_res = (
-                        await env.DB.prepare(
-                            "INSERT OR IGNORE INTO enrollments (id,activity_id,user_id,role,status) VALUES (?,?,?,?,?)"
-                        )
-                        .bind(new_id(), row.activity_id, owner["user_id"], "participant", "active")
-                        .run()
-                    )
+                    insert_res = await env.DB.prepare(
+                        "INSERT OR IGNORE INTO enrollments (id,activity_id,user_id,role,status) VALUES (?,?,?,?,?)"
+                    ).bind(new_id(), row.activity_id, owner["user_id"], "participant", "active").run()
                     meta = getattr(insert_res, "meta", None)
                     changes = meta.get("changes") if isinstance(meta, dict) else getattr(meta, "changes", None)
                     if changes != 0:
@@ -7108,15 +6544,11 @@ async def api_list_learning_intents(req, env):
     if kind not in ("learn", "teach", ""):
         return err("kind must be learn or teach", 400)
     if kind:
-        res = (
-            await env.DB.prepare(
-                "SELECT li.id,li.kind,li.title,li.subject,li.description,li.status,li.created_at,u.name AS name_enc"
-                " FROM learning_intents li JOIN users u ON u.id=li.user_id"
-                " WHERE li.kind=? AND li.status='open' ORDER BY li.created_at DESC LIMIT 100"
-            )
-            .bind(kind)
-            .all()
-        )
+        res = await env.DB.prepare(
+            "SELECT li.id,li.kind,li.title,li.subject,li.description,li.status,li.created_at,u.name AS name_enc"
+            " FROM learning_intents li JOIN users u ON u.id=li.user_id"
+            " WHERE li.kind=? AND li.status='open' ORDER BY li.created_at DESC LIMIT 100"
+        ).bind(kind).all()
     else:
         res = await env.DB.prepare(
             "SELECT li.id,li.kind,li.title,li.subject,li.description,li.status,li.created_at,u.name AS name_enc"
@@ -7125,18 +6557,16 @@ async def api_list_learning_intents(req, env):
         ).all()
     intents = []
     for row in res.results or []:
-        intents.append(
-            {
-                "id": row.id,
-                "kind": row.kind,
-                "title": row.title,
-                "subject": row.subject,
-                "description": await decrypt_aes(row.description or "", enc),
-                "status": row.status,
-                "created_at": row.created_at,
-                "user_name": await decrypt_aes(row.name_enc or "", enc),
-            }
-        )
+        intents.append({
+            "id": row.id,
+            "kind": row.kind,
+            "title": row.title,
+            "subject": row.subject,
+            "description": await decrypt_aes(row.description or "", enc),
+            "status": row.status,
+            "created_at": row.created_at,
+            "user_name": await decrypt_aes(row.name_enc or "", enc),
+        })
     return json_resp({"intents": intents})
 
 
@@ -7157,7 +6587,8 @@ async def api_create_learning_intent(req, env):
         return err("title is required")
     intent_id = new_id()
     await env.DB.prepare(
-        "INSERT INTO learning_intents (id,user_id,kind,title,subject,description,status)" " VALUES (?,?,?,?,?,?,?)"
+        "INSERT INTO learning_intents (id,user_id,kind,title,subject,description,status)"
+        " VALUES (?,?,?,?,?,?,?)"
     ).bind(
         intent_id,
         user["id"],
@@ -7288,45 +6719,29 @@ async def api_admin_views(req, env):
     since_7 = (today - datetime.timedelta(days=6)).isoformat()
 
     async def load():
-        totals = (
-            await env.DB.prepare(
-                "SELECT"
-                " COALESCE(SUM(CASE WHEN day = ? THEN views END), 0) AS today,"
-                " COALESCE(SUM(CASE WHEN day >= ? THEN views END), 0) AS last7,"
-                " COALESCE(SUM(CASE WHEN day >= ? THEN views END), 0) AS last30,"
-                " COALESCE(SUM(views), 0) AS all_time,"
-                " MIN(day) AS since"
-                " FROM page_views"
-            )
-            .bind(today.isoformat(), since_7, since_30)
-            .first()
-        )
-        daily = (
-            await env.DB.prepare(
-                "SELECT day, SUM(views) AS views FROM page_views WHERE day >= ? GROUP BY day ORDER BY day"
-            )
-            .bind(since_30)
-            .all()
-        )
-        pages = (
-            await env.DB.prepare(
-                "SELECT path, SUM(views) AS views FROM page_views WHERE day >= ?"
-                " GROUP BY path ORDER BY views DESC LIMIT 20"
-            )
-            .bind(since_30)
-            .all()
-        )
-        acts = (
-            await env.DB.prepare(
-                "SELECT pv.path AS path, SUM(pv.views) AS views, a.title AS title, a.slug AS slug, a.id AS id"
-                " FROM page_views pv"
-                " JOIN activities a ON pv.path = '/activity/' || a.slug OR pv.path = '/activity/' || a.id"
-                " WHERE pv.day >= ? AND pv.path LIKE '/activity/%'"
-                " GROUP BY a.id ORDER BY views DESC LIMIT 20"
-            )
-            .bind(since_30)
-            .all()
-        )
+        totals = await env.DB.prepare(
+            "SELECT"
+            " COALESCE(SUM(CASE WHEN day = ? THEN views END), 0) AS today,"
+            " COALESCE(SUM(CASE WHEN day >= ? THEN views END), 0) AS last7,"
+            " COALESCE(SUM(CASE WHEN day >= ? THEN views END), 0) AS last30,"
+            " COALESCE(SUM(views), 0) AS all_time,"
+            " MIN(day) AS since"
+            " FROM page_views"
+        ).bind(today.isoformat(), since_7, since_30).first()
+        daily = await env.DB.prepare(
+            "SELECT day, SUM(views) AS views FROM page_views WHERE day >= ? GROUP BY day ORDER BY day"
+        ).bind(since_30).all()
+        pages = await env.DB.prepare(
+            "SELECT path, SUM(views) AS views FROM page_views WHERE day >= ?"
+            " GROUP BY path ORDER BY views DESC LIMIT 20"
+        ).bind(since_30).all()
+        acts = await env.DB.prepare(
+            "SELECT pv.path AS path, SUM(pv.views) AS views, a.title AS title, a.slug AS slug, a.id AS id"
+            " FROM page_views pv"
+            " JOIN activities a ON pv.path = '/activity/' || a.slug OR pv.path = '/activity/' || a.id"
+            " WHERE pv.day >= ? AND pv.path LIKE '/activity/%'"
+            " GROUP BY a.id ORDER BY views DESC LIMIT 20"
+        ).bind(since_30).all()
         return totals, daily, pages, acts
 
     try:
@@ -7342,23 +6757,21 @@ async def api_admin_views(req, env):
     for i in range(29, -1, -1):
         d = (today - datetime.timedelta(days=i)).isoformat()
         series.append({"day": d, "views": by_day.get(d, 0)})
-    return json_resp(
-        {
-            "totals": {
-                "today": int(getattr(totals, "today", 0) or 0),
-                "last7": int(getattr(totals, "last7", 0) or 0),
-                "last30": int(getattr(totals, "last30", 0) or 0),
-                "all_time": int(getattr(totals, "all_time", 0) or 0),
-                "since": getattr(totals, "since", None),
-            },
-            "daily": series,
-            "top_pages": [{"path": r.path, "views": int(r.views or 0)} for r in (pages.results or [])],
-            "top_activities": [
-                {"title": r.title, "slug": r.slug, "id": r.id, "path": r.path, "views": int(r.views or 0)}
-                for r in (acts.results or [])
-            ],
-        }
-    )
+    return json_resp({
+        "totals": {
+            "today": int(getattr(totals, "today", 0) or 0),
+            "last7": int(getattr(totals, "last7", 0) or 0),
+            "last30": int(getattr(totals, "last30", 0) or 0),
+            "all_time": int(getattr(totals, "all_time", 0) or 0),
+            "since": getattr(totals, "since", None),
+        },
+        "daily": series,
+        "top_pages": [{"path": r.path, "views": int(r.views or 0)} for r in (pages.results or [])],
+        "top_activities": [
+            {"title": r.title, "slug": r.slug, "id": r.id, "path": r.path, "views": int(r.views or 0)}
+            for r in (acts.results or [])
+        ],
+    })
 
 
 # ---------------------------------------------------------------------------
@@ -7367,13 +6780,13 @@ async def api_admin_views(req, env):
 
 _MIME = {
     "html": "text/html; charset=utf-8",
-    "css": "text/css; charset=utf-8",
-    "js": "application/javascript; charset=utf-8",
+    "css":  "text/css; charset=utf-8",
+    "js":   "application/javascript; charset=utf-8",
     "json": "application/json",
-    "png": "image/png",
-    "jpg": "image/jpeg",
-    "svg": "image/svg+xml",
-    "ico": "image/x-icon",
+    "png":  "image/png",
+    "jpg":  "image/jpeg",
+    "svg":  "image/svg+xml",
+    "ico":  "image/x-icon",
 }
 
 
@@ -7410,11 +6823,7 @@ def _parse_template_attrs(raw: str) -> Dict[str, str]:
     attrs: Dict[str, str] = {}
     for match in re.finditer(r"([A-Za-z_][\w-]*)(?:\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s%]+)))?", raw or ""):
         key = match.group(1).replace("-", "_")
-        value = (
-            match.group(2)
-            if match.group(2) is not None
-            else match.group(3) if match.group(3) is not None else match.group(4)
-        )
+        value = match.group(2) if match.group(2) is not None else match.group(3) if match.group(3) is not None else match.group(4)
         attrs[key] = "true" if value is None else str(value)
     return attrs
 
@@ -7464,9 +6873,7 @@ def _activity_score(activity: Dict[str, Any]) -> int:
     )
 
 
-async def _server_list_activities(
-    env, *, limit: int = 1000, atype: str = "", fmt: str = "", search: str = "", tag: str = "", status: str = "catalog"
-) -> Dict[str, Any]:
+async def _server_list_activities(env, *, limit: int = 1000, atype: str = "", fmt: str = "", search: str = "", tag: str = "", status: str = "catalog") -> Dict[str, Any]:
     limit = max(1, min(1000, int(limit or 1000)))
     if status not in {"catalog", "published", "waitlist", "draft", "archived", "all"}:
         status = "catalog"
@@ -7520,14 +6927,10 @@ async def _server_list_activities(
     if rows:
         try:
             placeholders = ",".join(["?"] * len(rows))
-            tag_res = (
-                await env.DB.prepare(
-                    "SELECT at2.activity_id,t.name FROM tags t JOIN activity_tags at2 ON at2.tag_id=t.id"
-                    f" WHERE at2.activity_id IN ({placeholders})"
-                )
-                .bind(*[row.id for row in rows])
-                .all()
-            )
+            tag_res = await env.DB.prepare(
+                "SELECT at2.activity_id,t.name FROM tags t JOIN activity_tags at2 ON at2.tag_id=t.id"
+                f" WHERE at2.activity_id IN ({placeholders})"
+            ).bind(*[row.id for row in rows]).all()
             for tag_row in tag_res.results or []:
                 tag_map.setdefault(tag_row.activity_id, []).append(tag_row.name)
         except Exception:
@@ -7541,34 +6944,29 @@ async def _server_list_activities(
         if search_l and search_l not in (row.title or "").lower() and search_l not in (desc or "").lower():
             continue
         tags = tag_map.get(row.id, [])
-        activities.append(
-            {
-                "id": row.id,
-                "title": row.title,
-                "description": desc,
-                "type": row.type,
-                "format": row.format,
-                "schedule_type": row.schedule_type,
-                "status": getattr(row, "status", "published"),
-                "slug": getattr(row, "slug", "") or "",
-                "image_url": getattr(row, "image_url", "") or "",
-                "price_cents": int(getattr(row, "price_cents", 0) or 0),
-                "price_currency": getattr(row, "price_currency", "USD") or "USD",
-                "max_students": getattr(row, "max_students", 0) or 0,
-                "level": getattr(row, "level", "") or "",
-                "is_featured": bool(getattr(row, "is_featured", 0)),
-                "host_name": host_name,
-                "participant_count": int(getattr(row, "participant_count", 0) or 0),
-                "interest_count": int(getattr(row, "interest_count", 0) or 0),
-                "session_count": int(getattr(row, "session_count", 0) or 0),
-                "tags": tags,
-                "created_at": row.created_at,
-            }
-        )
-    return {
-        "activities": activities,
-        "pagination": {"page": 1, "page_size": limit, "total": len(activities), "total_pages": 1},
-    }
+        activities.append({
+            "id": row.id,
+            "title": row.title,
+            "description": desc,
+            "type": row.type,
+            "format": row.format,
+            "schedule_type": row.schedule_type,
+            "status": getattr(row, "status", "published"),
+            "slug": getattr(row, "slug", "") or "",
+            "image_url": getattr(row, "image_url", "") or "",
+            "price_cents": int(getattr(row, "price_cents", 0) or 0),
+            "price_currency": getattr(row, "price_currency", "USD") or "USD",
+            "max_students": getattr(row, "max_students", 0) or 0,
+            "level": getattr(row, "level", "") or "",
+            "is_featured": bool(getattr(row, "is_featured", 0)),
+            "host_name": host_name,
+            "participant_count": int(getattr(row, "participant_count", 0) or 0),
+            "interest_count": int(getattr(row, "interest_count", 0) or 0),
+            "session_count": int(getattr(row, "session_count", 0) or 0),
+            "tags": tags,
+            "created_at": row.created_at,
+        })
+    return {"activities": activities, "pagination": {"page": 1, "page_size": limit, "total": len(activities), "total_pages": 1}}
 
 
 async def _server_featured_activities(env, limit: int) -> list:
@@ -7602,9 +7000,7 @@ def _server_activity_card_html(activity: Dict[str, Any], *, home: bool = False) 
     fmt_raw = activity.get("format") or ""
     type_label = _activity_type_label(atype)
     if not raw_desc:
-        raw_desc = (
-            type_label + (" hosted by " + str(activity.get("host_name")) if activity.get("host_name") else "") + "."
-        )
+        raw_desc = type_label + (" hosted by " + str(activity.get("host_name")) if activity.get("host_name") else "") + "."
     if len(raw_desc) > 170:
         raw_desc = raw_desc[:167].rsplit(" ", 1)[0] + "…"
     desc = _html_escape(raw_desc)
@@ -7612,20 +7008,14 @@ def _server_activity_card_html(activity: Dict[str, Any], *, home: bool = False) 
     image = _html_escape(activity.get("image_url") or "")
     href = _html_escape(_activity_href(activity))
     price = _html_escape(_money_label(activity.get("price_cents"), activity.get("price_currency") or "USD"))
-    fmt_label = {"live": "Live", "self_paced": "Self-paced", "hybrid": "Hybrid"}.get(
-        fmt_raw, fmt_raw.replace("_", " ").title() or type_label
-    )
+    fmt_label = {"live": "Live", "self_paced": "Self-paced", "hybrid": "Hybrid"}.get(fmt_raw, fmt_raw.replace("_", " ").title() or type_label)
     if fmt_raw == "live":
         tag = '<span class="a1-tag a1-tag--gold a1-tag--live">Live</span>'
     elif atype == "study_group":
         tag = '<span class="a1-tag a1s-tag-white">Study group</span>'
     else:
         tag = f'<span class="a1-tag a1s-tag-black">{_html_escape("Featured" if activity.get("is_featured") else fmt_label)}</span>'
-    icon_key = (
-        "group"
-        if atype == "study_group"
-        else "video" if atype == "video" else "tool" if atype == "workshop" else "live" if fmt_raw == "live" else "book"
-    )
+    icon_key = "group" if atype == "study_group" else "video" if atype == "video" else "tool" if atype == "workshop" else "live" if fmt_raw == "live" else "book"
     signals = []
     count = int(activity.get("participant_count") or 0)
     interest = int(activity.get("interest_count") or 0)
@@ -7637,8 +7027,7 @@ def _server_activity_card_html(activity: Dict[str, Any], *, home: bool = False) 
     media = (
         f'<img src="{image}" alt="" width="500" height="250" loading="lazy" decoding="async" fetchpriority="low" '
         'onerror="if(window.a1sImgFallback){a1sImgFallback(this)}else{this.remove()}">'
-        if image
-        else f'<span class="a1s-card__art" aria-hidden="true">{_A1_CARD_CHIP_SVG}</span>'
+        if image else f'<span class="a1s-card__art" aria-hidden="true">{_A1_CARD_CHIP_SVG}</span>'
     )
     return (
         f'<a class="a1s-card" href="{href}">'
@@ -7650,7 +7039,7 @@ def _server_activity_card_html(activity: Dict[str, Any], *, home: bool = False) 
         '<div class="a1s-card__meta">'
         f'<span class="a1s-card__cat"><svg viewBox="0 0 24 24" class="a1s-icon" aria-hidden="true">{_A1_CARD_ICONS[icon_key]}</svg><span>{_html_escape(type_label)}</span></span>'
         f'<span class="a1s-card__price">{price}</span>'
-        "</div></div></a>"
+        '</div></div></a>'
     )
 
 
@@ -7659,21 +7048,13 @@ async def _server_activity_detail_payload(env, activity_ref: str) -> Optional[Di
         return None
     enc = env.ENCRYPTION_KEY
     try:
-        act = (
-            await env.DB.prepare(
-                "SELECT a.*,u.name AS host_name_enc,u.id AS host_uid FROM activities a JOIN users u ON a.host_id=u.id WHERE a.slug=?"
-            )
-            .bind(activity_ref)
-            .first()
-        )
+        act = await env.DB.prepare(
+            "SELECT a.*,u.name AS host_name_enc,u.id AS host_uid FROM activities a JOIN users u ON a.host_id=u.id WHERE a.slug=?"
+        ).bind(activity_ref).first()
         if not act:
-            act = (
-                await env.DB.prepare(
-                    "SELECT a.*,u.name AS host_name_enc,u.id AS host_uid FROM activities a JOIN users u ON a.host_id=u.id WHERE a.id=?"
-                )
-                .bind(activity_ref)
-                .first()
-            )
+            act = await env.DB.prepare(
+                "SELECT a.*,u.name AS host_name_enc,u.id AS host_uid FROM activities a JOIN users u ON a.host_id=u.id WHERE a.id=?"
+            ).bind(activity_ref).first()
     except Exception as exc:
         if _is_no_such_table_error(exc):
             return None
@@ -7681,45 +7062,29 @@ async def _server_activity_detail_payload(env, activity_ref: str) -> Optional[Di
     if not act:
         return None
 
-    ses_res = (
-        await env.DB.prepare(
-            "SELECT id,title,description,start_time,end_time,location,created_at FROM sessions WHERE activity_id=? ORDER BY start_time"
-        )
-        .bind(act.id)
-        .all()
-    )
+    ses_res = await env.DB.prepare(
+        "SELECT id,title,description,start_time,end_time,location,created_at FROM sessions WHERE activity_id=? ORDER BY start_time"
+    ).bind(act.id).all()
     sessions = []
     for s in ses_res.results or []:
-        sessions.append(
-            {
-                "id": s.id,
-                "title": s.title,
-                "description": None,
-                "start_time": s.start_time,
-                "end_time": s.end_time,
-                "location": None,
-            }
-        )
+        sessions.append({
+            "id": s.id,
+            "title": s.title,
+            "description": None,
+            "start_time": s.start_time,
+            "end_time": s.end_time,
+            "location": None,
+        })
 
-    t_res = (
-        await env.DB.prepare(
-            "SELECT t.name FROM tags t JOIN activity_tags at2 ON at2.tag_id=t.id WHERE at2.activity_id=?"
-        )
-        .bind(act.id)
-        .all()
-    )
-    count_row = (
-        await env.DB.prepare("SELECT COUNT(*) AS cnt FROM enrollments WHERE activity_id=? AND status='active'")
-        .bind(act.id)
-        .first()
-    )
-    interest_count_row = (
-        await env.DB.prepare(
-            "SELECT COUNT(*) AS cnt FROM activity_interest WHERE activity_id=? AND status='interested'"
-        )
-        .bind(act.id)
-        .first()
-    )
+    t_res = await env.DB.prepare(
+        "SELECT t.name FROM tags t JOIN activity_tags at2 ON at2.tag_id=t.id WHERE at2.activity_id=?"
+    ).bind(act.id).all()
+    count_row = await env.DB.prepare(
+        "SELECT COUNT(*) AS cnt FROM enrollments WHERE activity_id=? AND status='active'"
+    ).bind(act.id).first()
+    interest_count_row = await env.DB.prepare(
+        "SELECT COUNT(*) AS cnt FROM activity_interest WHERE activity_id=? AND status='interested'"
+    ).bind(act.id).first()
 
     legacy_metadata = {}
     raw_metadata = await decrypt_aes(getattr(act, "legacy_metadata", "") or "", enc)
@@ -7752,10 +7117,7 @@ async def _server_activity_detail_payload(env, activity_ref: str) -> Optional[Di
             "subject_id": getattr(act, "subject_id", "") or "",
             "level": getattr(act, "level", "") or "",
             "is_featured": bool(getattr(act, "is_featured", 0)),
-            "external_url": legacy_metadata.get("video_url")
-            or legacy_metadata.get("external_url")
-            or legacy_metadata.get("url")
-            or "",
+            "external_url": legacy_metadata.get("video_url") or legacy_metadata.get("external_url") or legacy_metadata.get("url") or "",
             "host_name": await decrypt_aes(act.host_name_enc or "", enc),
             "participant_count": count_row.cnt if count_row else 0,
             "interest_count": interest_count_row.cnt if interest_count_row else 0,
@@ -7789,15 +7151,11 @@ async def _server_waiting_rooms_html(env, kind: str = "learn") -> str:
     enc = env.ENCRYPTION_KEY
     try:
         if kind:
-            res = (
-                await env.DB.prepare(
-                    "SELECT li.id,li.kind,li.title,li.subject,li.description,li.status,li.created_at,u.name AS name_enc"
-                    " FROM learning_intents li JOIN users u ON u.id=li.user_id"
-                    " WHERE li.kind=? AND li.status='open' ORDER BY li.created_at DESC LIMIT 100"
-                )
-                .bind(kind)
-                .all()
-            )
+            res = await env.DB.prepare(
+                "SELECT li.id,li.kind,li.title,li.subject,li.description,li.status,li.created_at,u.name AS name_enc"
+                " FROM learning_intents li JOIN users u ON u.id=li.user_id"
+                " WHERE li.kind=? AND li.status='open' ORDER BY li.created_at DESC LIMIT 100"
+            ).bind(kind).all()
         else:
             res = await env.DB.prepare(
                 "SELECT li.id,li.kind,li.title,li.subject,li.description,li.status,li.created_at,u.name AS name_enc"
@@ -7821,17 +7179,14 @@ async def _server_waiting_rooms_html(env, kind: str = "learn") -> str:
             '<div class="flex-1"><div class="flex flex-wrap justify-between gap-2">'
             f'<h3 class="font-bold text-lg">{_html_escape(row.title)}</h3>'
             f'<span class="text-xs rounded-full bg-teal-100 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300 px-3 py-1">{_html_escape(row.subject or "General")}</span>'
-            "</div>"
+            '</div>'
             f'<p class="text-sm text-gray-600 dark:text-gray-300 mt-2 whitespace-pre-wrap">{_html_escape(desc)}</p>'
             f'<p class="text-xs text-gray-500 dark:text-gray-400 mt-3">Requested by {_html_escape(user_name or "Community member")}</p>'
-            "</div></div></article>"
+            '</div></div></article>'
         )
     marker = '<span data-server-waiting-rooms="true" class="hidden"></span>'
     if not rows:
-        return (
-            marker
-            + '<div class="bg-white dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-700 p-8 text-center text-gray-500">No open waiting rooms yet.</div>'
-        )
+        return marker + '<div class="bg-white dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-700 p-8 text-center text-gray-500">No open waiting rooms yet.</div>'
     return marker + "".join(rows)
 
 
@@ -7856,14 +7211,11 @@ async def _server_records_for_models(env, models: list, owner_user_id: Optional[
         binds.append(owner_user_id)
     binds.append(max(1, min(500, int(limit or 250))))
     try:
-        res = (
-            await env.DB.prepare(
-                "SELECT legacy_model,legacy_pk,payload,created_at,updated_at FROM legacy_records"
-                f" WHERE legacy_model IN ({placeholders})" + owner_clause + " ORDER BY updated_at DESC LIMIT ?"
-            )
-            .bind(*binds)
-            .all()
-        )
+        res = await env.DB.prepare(
+            "SELECT legacy_model,legacy_pk,payload,created_at,updated_at FROM legacy_records"
+            f" WHERE legacy_model IN ({placeholders})" + owner_clause +
+            " ORDER BY updated_at DESC LIMIT ?"
+        ).bind(*binds).all()
     except Exception as exc:
         if _is_no_such_table_error(exc):
             return []
@@ -7899,9 +7251,7 @@ async def _render_data_tag(name: str, attrs: Dict[str, str], env, req, context: 
     def requested_activity_filter(name: str) -> str:
         return (attrs.get(name) or (parsed_query.get(name) or [""])[0] or "").strip()
 
-    async def cached_activity_list(
-        limit: int, atype: str = "", fmt: str = "", search: str = "", tag: str = ""
-    ) -> Dict[str, Any]:
+    async def cached_activity_list(limit: int, atype: str = "", fmt: str = "", search: str = "", tag: str = "") -> Dict[str, Any]:
         cache = context.setdefault("_activity_list_cache", {})
         key = "|".join([str(limit), atype or "", fmt or "", search or "", tag or ""])
         if key not in cache:
@@ -7919,13 +7269,7 @@ async def _render_data_tag(name: str, attrs: Dict[str, str], env, req, context: 
         return "".join(_server_activity_card_html(a, home=True) for a in activities)
     if name == "activities_json":
         if activity_ref:
-            return (
-                '<script id="server-activities-data" type="application/json">'
-                + _json_for_html(
-                    {"activities": [], "pagination": {"page": 1, "page_size": 0, "total": 0, "total_pages": 1}}
-                )
-                + "</script>"
-            )
+            return '<script id="server-activities-data" type="application/json">' + _json_for_html({"activities": [], "pagination": {"page": 1, "page_size": 0, "total": 0, "total_pages": 1}}) + '</script>'
         limit = _template_attr_int(attrs, "limit", 1000, 1, 1000)
         payload = await cached_activity_list(
             limit,
@@ -7934,7 +7278,7 @@ async def _render_data_tag(name: str, attrs: Dict[str, str], env, req, context: 
             requested_activity_filter("q"),
             requested_activity_filter("tag"),
         )
-        return '<script id="server-activities-data" type="application/json">' + _json_for_html(payload) + "</script>"
+        return '<script id="server-activities-data" type="application/json">' + _json_for_html(payload) + '</script>'
     if name == "activity_cards":
         if activity_ref:
             return ""
@@ -7957,9 +7301,7 @@ async def _render_data_tag(name: str, attrs: Dict[str, str], env, req, context: 
         payload = await _server_activity_detail_payload(env, ref)
         if not payload:
             return ""
-        return (
-            '<script id="server-activity-detail-data" type="application/json">' + _json_for_html(payload) + "</script>"
-        )
+        return '<script id="server-activity-detail-data" type="application/json">' + _json_for_html(payload) + '</script>'
     if name == "waiting_rooms":
         return await _server_waiting_rooms_html(env, attrs.get("kind", "learn"))
     if name in {"records_list", "records_count"}:
@@ -7990,7 +7332,7 @@ async def _render_data_tag(name: str, attrs: Dict[str, str], env, req, context: 
         if not records:
             return f'<div class="rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-8 text-center text-gray-500 dark:text-gray-400">No {_html_escape(noun)} found yet.</div>'
         return "".join(_ssr_record_card(record) for record in records)
-    return "{% " + name + " " + " ".join(f'{k}="{v}"' for k, v in attrs.items()) + " %}"
+    return "{% " + name + " " + " ".join(f'{k}=\"{v}\"' for k, v in attrs.items()) + " %}"
 
 
 async def render_500(req, env):
@@ -8064,10 +7406,8 @@ async def _render_template_source(source: str, env, req=None, context: Optional[
         parent_key = extends_match.group(1).lstrip("/")
         parent = await _load_static_text(env, parent_key) or ""
         blocks = {m.group(1): m.group(2) for m in block_re.finditer(source)}
-
         def replace_parent_block(match):
             return blocks.get(match.group(1), match.group(2))
-
         html = block_re.sub(replace_parent_block, parent)
     else:
         html = re.sub(r"{%\s*extends\s+[\"'][^\"']+[\"']\s*%}", "", source)
@@ -8080,7 +7420,7 @@ async def _render_template_source(source: str, env, req=None, context: Optional[
             break
         include_key = match.group(1).lstrip("/")
         include = await _load_static_text(env, include_key) or ""
-        html = html[: match.start()] + include + html[match.end() :]
+        html = html[:match.start()] + include + html[match.end():]
 
     tag_re = re.compile(r"{%\s*([A-Za-z_][\w]*)\s*([^%]*?)%}")
     while True:
@@ -8092,19 +7432,17 @@ async def _render_template_source(source: str, env, req=None, context: Optional[
             replacement = ""
         else:
             replacement = await _render_data_tag(tag_name, _parse_template_attrs(match.group(2)), env, req, context)
-        html = html[: match.start()] + replacement + html[match.end() :]
+        html = html[:match.start()] + replacement + html[match.end():]
 
     var_re = re.compile(r"{{\s*([A-Za-z_][\w.]*)\s*}}")
-
     def replace_var(match):
         value: Any = context
-        for part in match.group(1).split("."):
+        for part in match.group(1).split('.'):
             if isinstance(value, dict):
                 value = value.get(part, "")
             else:
                 value = getattr(value, part, "")
         return _html_escape(value)
-
     return var_re.sub(replace_var, html)
 
 
@@ -8116,7 +7454,7 @@ async def serve_static(path: str, env, req=None):
         if "." not in key.split("/")[-1]:
             key += ".html"
 
-    ext = key.rsplit(".", 1)[-1] if "." in key else "html"
+    ext  = key.rsplit(".", 1)[-1] if "." in key else "html"
     mime = _MIME.get(ext, "text/plain")
     content = await _load_static_text(env, key)
 
@@ -8130,21 +7468,19 @@ async def serve_static(path: str, env, req=None):
         )
     if ext == "html" and isinstance(content, str):
         try:
-            content = await _render_template_source(
-                content, env, req, {"path": urlparse(req.url).path if req else path}
-            )
+            content = await _render_template_source(content, env, req, {"path": urlparse(req.url).path if req else path})
             if '<div id="site-navbar"></div>' in content or '<div id="site-footer"></div>' in content:
                 navbar = await _load_static_text(env, "partials/navbar.html")
                 footer = await _load_static_text(env, "partials/footer.html")
                 if navbar:
                     content = content.replace(
                         '<div id="site-navbar"></div>',
-                        '<div id="site-navbar" data-inline="true">' + navbar + "</div>",
+                        '<div id="site-navbar" data-inline="true">' + navbar + '</div>',
                     )
                 if footer:
                     content = content.replace(
                         '<div id="site-footer"></div>',
-                        '<div id="site-footer" data-inline="true">' + footer + "</div>",
+                        '<div id="site-footer" data-inline="true">' + footer + '</div>',
                     )
         except Exception as exc:
             await capture_exception(exc, req, env, "serve_static.template")
@@ -8157,7 +7493,6 @@ async def serve_static(path: str, env, req=None):
             **_CORS,
         },
     )
-
 
 class ClassroomDO(DurableObject):
     """WebSocket based virtual classroom Durable Object.
@@ -8184,19 +7519,21 @@ class ClassroomDO(DurableObject):
                 data = json.loads(attachment) if isinstance(attachment, str) else attachment
                 sid = data.get("session_id", str(uuid.uuid4()))
                 self.sessions[sid] = {
-                    "ws": ws,
+                    "ws":             ws,
                     "participant_id": data.get("participant_id", "unknown"),
-                    "display_name": data.get("display_name", "Unknown"),
-                    "position": data.get("position", {"x": 0.5, "y": 0.5}),
-                    "direction": data.get("direction", "down"),
-                    "is_moving": False,
-                    "seat_id": data.get("seat_id", ""),
-                    "can_interact": bool(data.get("can_interact", True)),
+                    "display_name":   data.get("display_name", "Unknown"),
+                    "position":       data.get("position", {"x": 0.5, "y": 0.5}),
+                    "direction":      data.get("direction", "down"),
+                    "is_moving":      False,
+                    "seat_id":        data.get("seat_id", ""),
+                    "can_interact":   bool(data.get("can_interact", True)),
                 }
             except Exception as exc:
                 print(f"[ClassroomDO.__init__.restore] error={exc!r}")
 
-        self.ctx.setWebSocketAutoResponse(WebSocketRequestResponsePair.new("ping", "pong"))
+        self.ctx.setWebSocketAutoResponse(
+            WebSocketRequestResponsePair.new("ping", "pong")
+        )
 
     async def on_fetch(self, request):
         upgrade = request.headers.get("Upgrade") or ""
@@ -8234,7 +7571,7 @@ class ClassroomDO(DurableObject):
 
         # Sanitise inputs
         participant_id = participant_id[:64]
-        display_name = display_name[:64]
+        display_name   = display_name[:64]
 
         # Create WebSocket pair
         client, server = WebSocketPair.new().object_values()
@@ -8245,79 +7582,61 @@ class ClassroomDO(DurableObject):
         # Re-use the last known position/seat if the same participant reconnects
         # (e.g. page refresh or network blip).
         existing = next(
-            (
-                s
-                for s in self.sessions.values()
-                if s.get("can_interact", True) and s["participant_id"] == participant_id
-            ),
+            (s for s in self.sessions.values()
+             if s.get("can_interact", True) and s["participant_id"] == participant_id),
             None,
         )
         already_connected = can_interact and existing is not None
-        initial_position = dict(existing["position"]) if existing else {"x": 0.5, "y": 0.5}
-        initial_direction = existing["direction"] if existing else "down"
-        initial_seat_id = existing.get("seat_id", "") if existing else ""
+        initial_position  = dict(existing["position"])       if existing else {"x": 0.5, "y": 0.5}
+        initial_direction = existing["direction"]             if existing else "down"
+        initial_seat_id   = existing.get("seat_id", "")      if existing else ""
 
-        attachment = json.dumps(
-            {
-                "session_id": session_id,
-                "participant_id": participant_id,
-                "display_name": display_name,
-                "position": initial_position,
-                "direction": initial_direction,
-                "seat_id": initial_seat_id,
-                "can_interact": can_interact,
-            }
-        )
+        attachment = json.dumps({
+            "session_id":     session_id,
+            "participant_id": participant_id,
+            "display_name":   display_name,
+            "position":       initial_position,
+            "direction":      initial_direction,
+            "seat_id":        initial_seat_id,
+            "can_interact":   can_interact,
+        })
         server.serializeAttachment(attachment)
 
         self.sessions[session_id] = {
-            "ws": server,
+            "ws":             server,
             "participant_id": participant_id,
-            "display_name": display_name,
-            "position": initial_position,
-            "direction": initial_direction,
-            "is_moving": False,
-            "seat_id": initial_seat_id,
-            "can_interact": can_interact,
+            "display_name":   display_name,
+            "position":       initial_position,
+            "direction":      initial_direction,
+            "is_moving":      False,
+            "seat_id":        initial_seat_id,
+            "can_interact":   can_interact,
         }
 
         try:
-            server.send(
-                json.dumps(
-                    {
-                        "type": "user_info",
-                        "session_id": session_id,
-                        "participant_id": participant_id,
-                        "display_name": display_name,
-                        "can_interact": can_interact,
-                    }
-                )
-            )
+            server.send(json.dumps({
+                "type":           "user_info",
+                "session_id":     session_id,
+                "participant_id": participant_id,
+                "display_name":   display_name,
+                "can_interact":   can_interact,
+            }))
             whiteboard_events = await self._load_whiteboard_events()
-            server.send(
-                json.dumps(
-                    {
-                        "type": "whiteboard_state",
-                        "events": whiteboard_events[-1000:],
-                    }
-                )
-            )
+            server.send(json.dumps({
+                "type": "whiteboard_state",
+                "events": whiteboard_events[-1000:],
+            }))
         except Exception as exc:
             await capture_exception(exc, request, self.env, "classroom_on_fetch.send_user_info")
 
         self._broadcast_room_state()
 
         if can_interact and not already_connected:
-            self._broadcast(
-                json.dumps(
-                    {
-                        "type": "participant_joined",
-                        "participant_id": participant_id,
-                        "display_name": display_name,
-                    }
-                ),
-                exclude_session_id=session_id,
-            )
+            self._broadcast(json.dumps({
+                "type":           "participant_joined",
+                "participant_id": participant_id,
+                "display_name":   display_name,
+            }), exclude_session_id=session_id)
 
         return Response(None, status=101, web_socket=client)
 
@@ -8334,7 +7653,7 @@ class ClassroomDO(DurableObject):
             return
 
         msg_type = data.get("type", "")
-        session = self._session_for_ws(ws)
+        session  = self._session_for_ws(ws)
         if not session:
             return
 
@@ -8366,29 +7685,24 @@ class ClassroomDO(DurableObject):
             is_moving = data.get("isMoving", False)
             if not isinstance(is_moving, bool):
                 is_moving = False
-            info["position"] = position
+            info["position"]  = position
             info["direction"] = direction
             info["is_moving"] = is_moving
             for s_id, s_info in self.sessions.items():
                 if s_info["participant_id"] == info["participant_id"]:
-                    s_info["position"] = position
+                    s_info["position"]  = position
                     s_info["direction"] = direction
                     s_info["is_moving"] = info["is_moving"]
                     self._persist_attachment(s_id, s_info)
 
-            self._broadcast(
-                json.dumps(
-                    {
-                        "type": "position_update",
-                        "participant_id": info["participant_id"],
-                        "display_name": info["display_name"],
-                        "position": info["position"],
-                        "direction": info["direction"],
-                        "isMoving": info["is_moving"],
-                    }
-                ),
-                exclude_session_id=sid,
-            )
+            self._broadcast(json.dumps({
+                "type":           "position_update",
+                "participant_id": info["participant_id"],
+                "display_name":   info["display_name"],
+                "position":       info["position"],
+                "direction":      info["direction"],
+                "isMoving":       info["is_moving"],
+            }), exclude_session_id=sid)
 
         elif msg_type == "chat_message":
             raw_text = data.get("text", "")
@@ -8399,17 +7713,13 @@ class ClassroomDO(DurableObject):
                 return
             raw_timestamp = data.get("timestamp", "")
             timestamp = raw_timestamp[:64] if isinstance(raw_timestamp, str) else ""
-            self._broadcast(
-                json.dumps(
-                    {
-                        "type": "chat_message",
-                        "participant_id": info["participant_id"],
-                        "display_name": info["display_name"],
-                        "text": text,
-                        "timestamp": timestamp,
-                    }
-                )
-            )
+            self._broadcast(json.dumps({
+                "type":           "chat_message",
+                "participant_id": info["participant_id"],
+                "display_name":   info["display_name"],
+                "text":           text,
+                "timestamp":      timestamp,
+            }))
 
         elif msg_type == "whiteboard_event":
             event = self._sanitize_whiteboard_event(data.get("event") if isinstance(data.get("event"), dict) else data)
@@ -8425,29 +7735,21 @@ class ClassroomDO(DurableObject):
                 await self._save_whiteboard_events(events)
             except Exception as exc:
                 await capture_exception(exc, None, self.env, "classroom.whiteboard_event.persist")
-            self._broadcast(
-                json.dumps(
-                    {
-                        "type": "whiteboard_event",
-                        "event": event,
-                    }
-                )
-            )
+            self._broadcast(json.dumps({
+                "type": "whiteboard_event",
+                "event": event,
+            }))
 
         elif msg_type == "whiteboard_clear":
             try:
                 await self._save_whiteboard_events([])
             except Exception as exc:
                 await capture_exception(exc, None, self.env, "classroom.whiteboard_clear.persist")
-            self._broadcast(
-                json.dumps(
-                    {
-                        "type": "whiteboard_clear",
-                        "participant_id": info["participant_id"],
-                        "display_name": info["display_name"],
-                    }
-                )
-            )
+            self._broadcast(json.dumps({
+                "type": "whiteboard_clear",
+                "participant_id": info["participant_id"],
+                "display_name": info["display_name"],
+            }))
 
         elif msg_type == "whiteboard_undo":
             try:
@@ -8458,18 +7760,15 @@ class ClassroomDO(DurableObject):
                         events.pop(idx)
                         break
                 await self._save_whiteboard_events(events)
-                self._broadcast(
-                    json.dumps(
-                        {
-                            "type": "whiteboard_state",
-                            "events": events[-1000:],
-                            "participant_id": info["participant_id"],
-                            "display_name": info["display_name"],
-                        }
-                    )
-                )
+                self._broadcast(json.dumps({
+                    "type": "whiteboard_state",
+                    "events": events[-1000:],
+                    "participant_id": info["participant_id"],
+                    "display_name": info["display_name"],
+                }))
             except Exception as exc:
                 await capture_exception(exc, None, self.env, "classroom.whiteboard_undo")
+
 
         elif msg_type == "update_seat":
             # Classroom layout, keep in sync with DESK_ROWS/DESK_COLS in classroom_poc.html
@@ -8486,28 +7785,18 @@ class ClassroomDO(DurableObject):
                 return
 
             for other_info in self.sessions.values():
-                if (
-                    other_info.get("can_interact", True)
-                    and other_info["seat_id"] == seat_id
-                    and other_info["participant_id"] != info["participant_id"]
-                ):
+                if (other_info.get("can_interact", True)
+                        and other_info["seat_id"] == seat_id
+                        and other_info["participant_id"] != info["participant_id"]):
                     try:
-                        ws.send(
-                            json.dumps(
-                                {
-                                    "type": "seat_occupied",
-                                    "message": "This seat is already taken by another student.",
-                                    "seat_id": seat_id,
-                                }
-                            )
-                        )
+                        ws.send(json.dumps({
+                            "type":    "seat_occupied",
+                            "message": "This seat is already taken by another student.",
+                            "seat_id": seat_id,
+                        }))
                     except Exception as exc:
-                        await capture_exception(
-                            exc,
-                            None,
-                            self.env,
-                            f"classroom.seat_occupied_send pid={info['participant_id']} seat={seat_id}",
-                        )
+                        await capture_exception(exc, None, self.env,
+                            f"classroom.seat_occupied_send pid={info['participant_id']} seat={seat_id}")
                     return
 
             for s_id, s_info in self.sessions.items():
@@ -8515,16 +7804,12 @@ class ClassroomDO(DurableObject):
                     s_info["seat_id"] = seat_id
                     self._persist_attachment(s_id, s_info)
 
-            self._broadcast(
-                json.dumps(
-                    {
-                        "type": "seat_updated",
-                        "participant_id": info["participant_id"],
-                        "display_name": info["display_name"],
-                        "seat_id": seat_id,
-                    }
-                )
-            )
+            self._broadcast(json.dumps({
+                "type":           "seat_updated",
+                "participant_id": info["participant_id"],
+                "display_name":   info["display_name"],
+                "seat_id":        seat_id,
+            }))
             self._broadcast_room_state()
 
         elif msg_type == "leave_seat":
@@ -8536,16 +7821,12 @@ class ClassroomDO(DurableObject):
                     s_info["seat_id"] = ""
                     self._persist_attachment(s_id, s_info)
 
-            self._broadcast(
-                json.dumps(
-                    {
-                        "type": "seat_left",
-                        "participant_id": info["participant_id"],
-                        "display_name": info["display_name"],
-                        "seat_id": old_seat,
-                    }
-                )
-            )
+            self._broadcast(json.dumps({
+                "type":           "seat_left",
+                "participant_id": info["participant_id"],
+                "display_name":   info["display_name"],
+                "seat_id":        old_seat,
+            }))
             self._broadcast_room_state()
 
     async def on_webSocketClose(self, ws, code, reason, wasClean):
@@ -8553,9 +7834,9 @@ class ClassroomDO(DurableObject):
         if not session:
             return
 
-        sid, info = session
-        pid = info["participant_id"]
-        dname = info["display_name"]
+        sid, info  = session
+        pid        = info["participant_id"]
+        dname      = info["display_name"]
 
         self.sessions.pop(sid, None)
         if not info.get("can_interact", True):
@@ -8566,15 +7847,11 @@ class ClassroomDO(DurableObject):
         )
 
         if not still_connected:
-            self._broadcast(
-                json.dumps(
-                    {
-                        "type": "participant_left",
-                        "participant_id": pid,
-                        "display_name": dname,
-                    }
-                )
-            )
+            self._broadcast(json.dumps({
+                "type":           "participant_left",
+                "participant_id": pid,
+                "display_name":   dname,
+            }))
 
         self._broadcast_room_state()
 
@@ -8590,7 +7867,7 @@ class ClassroomDO(DurableObject):
             raw = ws.deserializeAttachment()
             if raw:
                 data = json.loads(raw) if isinstance(raw, str) else raw
-                sid = data.get("session_id", "")
+                sid  = data.get("session_id", "")
                 if sid and sid in self.sessions:
                     return (sid, self.sessions[sid])
         except Exception as exc:
@@ -8696,41 +7973,33 @@ class ClassroomDO(DurableObject):
             if pid not in seen:
                 seen[pid] = {
                     "participant_id": pid,
-                    "display_name": info["display_name"],
-                    "position": info["position"],
-                    "direction": info["direction"],
-                    "is_moving": info.get("is_moving", False),
-                    "seat_id": info.get("seat_id", ""),
+                    "display_name":   info["display_name"],
+                    "position":       info["position"],
+                    "direction":      info["direction"],
+                    "is_moving":      info.get("is_moving", False),
+                    "seat_id":        info.get("seat_id", ""),
                 }
 
-        self._broadcast(
-            json.dumps(
-                {
-                    "type": "room_state",
-                    "participants": list(seen.values()),
-                    "count": len(seen),
-                }
-            )
-        )
+        self._broadcast(json.dumps({
+            "type":         "room_state",
+            "participants": list(seen.values()),
+            "count":        len(seen),
+        }))
 
     def _persist_attachment(self, session_id, info):
         ws = self.sessions.get(session_id, {}).get("ws")
         if not ws:
             return
         try:
-            ws.serializeAttachment(
-                json.dumps(
-                    {
-                        "session_id": session_id,
-                        "participant_id": info["participant_id"],
-                        "display_name": info["display_name"],
-                        "position": info["position"],
-                        "direction": info["direction"],
-                        "seat_id": info.get("seat_id", ""),
-                        "can_interact": info.get("can_interact", True),
-                    }
-                )
-            )
+            ws.serializeAttachment(json.dumps({
+                "session_id":     session_id,
+                "participant_id": info["participant_id"],
+                "display_name":   info["display_name"],
+                "position":       info["position"],
+                "direction":      info["direction"],
+                "seat_id":        info.get("seat_id", ""),
+                "can_interact":   info.get("can_interact", True),
+            }))
         except Exception as exc:
             print(f"[ClassroomDO._persist_attachment] sid={session_id} pid={info.get('participant_id')} error={exc!r}")
 
@@ -8774,7 +8043,9 @@ class PresenceDO(DurableObject):
             except Exception as exc:
                 print(f"[PresenceDO.__init__.restore] error={exc!r}")
 
-        self.ctx.setWebSocketAutoResponse(WebSocketRequestResponsePair.new("ping", "pong"))
+        self.ctx.setWebSocketAutoResponse(
+            WebSocketRequestResponsePair.new("ping", "pong")
+        )
 
     async def on_fetch(self, request):
         upgrade = request.headers.get("Upgrade") or ""
@@ -8842,18 +8113,16 @@ class PresenceDO(DurableObject):
             existing["display_name"] = display_name
             self.presence[user_id] = existing
 
-        attachment = json.dumps(
-            {
-                "session_id": session_id,
-                "user_id": user_id,
-                "display_name": display_name,
-                "x": existing["x"],
-                "y": existing["y"],
-                "emoji": existing["emoji"],
-                "hand_raised": existing["hand_raised"],
-                "can_interact": can_interact,
-            }
-        )
+        attachment = json.dumps({
+            "session_id": session_id,
+            "user_id": user_id,
+            "display_name": display_name,
+            "x": existing["x"],
+            "y": existing["y"],
+            "emoji": existing["emoji"],
+            "hand_raised": existing["hand_raised"],
+            "can_interact": can_interact,
+        })
         server.serializeAttachment(attachment)
 
         self.sessions[session_id] = {
@@ -8866,17 +8135,15 @@ class PresenceDO(DurableObject):
         self._send_welcome(server, session_id, user_id)
         if can_interact:
             self._broadcast(
-                json.dumps(
-                    {
-                        "type": "delta",
-                        "user_id": user_id,
-                        "display_name": display_name,
-                        "x": existing["x"],
-                        "y": existing["y"],
-                        "emoji": existing["emoji"],
-                        "hand_raised": existing["hand_raised"],
-                    }
-                ),
+                json.dumps({
+                    "type": "delta",
+                    "user_id": user_id,
+                    "display_name": display_name,
+                    "x": existing["x"],
+                    "y": existing["y"],
+                    "emoji": existing["emoji"],
+                    "hand_raised": existing["hand_raised"],
+                }),
                 exclude_session_id=session_id,
             )
 
@@ -8983,7 +8250,10 @@ class PresenceDO(DurableObject):
         if not info.get("can_interact", True):
             return
 
-        still_connected = any(s.get("can_interact", True) and s["user_id"] == user_id for s in self.sessions.values())
+        still_connected = any(
+            s.get("can_interact", True) and s["user_id"] == user_id
+            for s in self.sessions.values()
+        )
         if not still_connected:
             self.presence.pop(user_id, None)
             self._broadcast(json.dumps({"type": "leave", "user_id": user_id}))
@@ -8994,16 +8264,12 @@ class PresenceDO(DurableObject):
     def _send_welcome(self, ws, session_id, user_id):
         snapshot = {uid: dict(state) for uid, state in self.presence.items()}
         try:
-            ws.send(
-                json.dumps(
-                    {
-                        "type": "welcome",
-                        "session_id": session_id,
-                        "user_id": user_id,
-                        "state": snapshot,
-                    }
-                )
-            )
+            ws.send(json.dumps({
+                "type": "welcome",
+                "session_id": session_id,
+                "user_id": user_id,
+                "state": snapshot,
+            }))
         except Exception as exc:
             print(f"[PresenceDO._send_welcome] error={exc!r}")
 
@@ -9043,20 +8309,16 @@ class PresenceDO(DurableObject):
             if info["user_id"] != user_id:
                 continue
             try:
-                info["ws"].serializeAttachment(
-                    json.dumps(
-                        {
-                            "session_id": sid,
-                            "user_id": user_id,
-                            "display_name": info["display_name"],
-                            "x": state["x"],
-                            "y": state["y"],
-                            "emoji": state["emoji"],
-                            "hand_raised": state["hand_raised"],
-                            "can_interact": info.get("can_interact", True),
-                        }
-                    )
-                )
+                info["ws"].serializeAttachment(json.dumps({
+                    "session_id": sid,
+                    "user_id": user_id,
+                    "display_name": info["display_name"],
+                    "x": state["x"],
+                    "y": state["y"],
+                    "emoji": state["emoji"],
+                    "hand_raised": state["hand_raised"],
+                    "can_interact": info.get("can_interact", True),
+                }))
             except Exception as exc:
                 print(f"[PresenceDO._persist_user_attachments] sid={sid} user_id={user_id} error={exc!r}")
 
@@ -9069,7 +8331,6 @@ class PresenceDO(DurableObject):
 
 
 # Messaging Endpoints
-
 
 async def api_send_message_request(req, env):
     user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
@@ -9086,13 +8347,9 @@ async def api_send_message_request(req, env):
         return ok(None, neutral_msg)
 
     try:
-        count_row = (
-            await env.DB.prepare(
-                "SELECT COUNT(*) AS cnt FROM message_requests WHERE from_user_id=? AND source='email' AND created_at > datetime('now', '-1 hour')"
-            )
-            .bind(user["id"])
-            .first()
-        )
+        count_row = await env.DB.prepare(
+            "SELECT COUNT(*) AS cnt FROM message_requests WHERE from_user_id=? AND source='email' AND created_at > datetime('now', '-1 hour')"
+        ).bind(user["id"]).first()
         if count_row and int(getattr(count_row, "cnt", 0) or 0) >= 5:
             return err("Rate limit exceeded. Maximum 5 email message requests per hour.", 429)
     except Exception as exc:
@@ -9109,13 +8366,9 @@ async def api_send_message_request(req, env):
             raise
 
     if target_user and target_user.id != user["id"]:
-        existing = (
-            await env.DB.prepare(
-                "SELECT id FROM message_requests WHERE (from_user_id=? AND to_user_id=?) OR (from_user_id=? AND to_user_id=?)"
-            )
-            .bind(user["id"], target_user.id, target_user.id, user["id"])
-            .first()
-        )
+        existing = await env.DB.prepare(
+            "SELECT id FROM message_requests WHERE (from_user_id=? AND to_user_id=?) OR (from_user_id=? AND to_user_id=?)"
+        ).bind(user["id"], target_user.id, target_user.id, user["id"]).first()
         if not existing:
             req_id = new_id()
             await env.DB.prepare(
@@ -9128,22 +8381,11 @@ async def api_send_message_request(req, env):
                 dec_name = await decrypt_aes(s_row.name or "", enc)
                 dec_uname = await decrypt_aes(getattr(s_row, "username", "") or "", enc)
                 sender_name = (
-                    dec_name
-                    if dec_name and dec_name != "[decryption error]"
-                    else (
-                        dec_uname
-                        if dec_uname and dec_uname != "[decryption error]"
-                        else (getattr(s_row, "name", "") or getattr(s_row, "username", "") or "Someone")
-                    )
+                    dec_name if dec_name and dec_name != "[decryption error]"
+                    else (dec_uname if dec_uname and dec_uname != "[decryption error]"
+                          else (getattr(s_row, "name", "") or getattr(s_row, "username", "") or "Someone"))
                 )
-            await _create_notification(
-                env,
-                target_user.id,
-                "message_request",
-                "New Message Request",
-                f"{sender_name} sent you a message request.",
-                req_id,
-            )
+            await _create_notification(env, target_user.id, "message_request", "New Message Request", f"{sender_name} sent you a message request.", req_id)
 
     return ok(None, neutral_msg)
 
@@ -9162,17 +8404,15 @@ async def api_respond_to_message_request(req, env, request_id: str):
         return err("Action must be 'accept' or 'decline'", 400)
 
     new_status = "accepted" if action == "accept" else "declined"
-    req_row = (
-        await env.DB.prepare(
-            "SELECT id, from_user_id FROM message_requests WHERE id=? AND to_user_id=? AND status='pending'"
-        )
-        .bind(request_id, user["id"])
-        .first()
-    )
+    req_row = await env.DB.prepare(
+        "SELECT id, from_user_id FROM message_requests WHERE id=? AND to_user_id=? AND status='pending'"
+    ).bind(request_id, user["id"]).first()
     if not req_row:
         return err("Message request not found or already handled", 404)
 
-    await env.DB.prepare("UPDATE message_requests SET status=? WHERE id=?").bind(new_status, request_id).run()
+    await env.DB.prepare(
+        "UPDATE message_requests SET status=? WHERE id=?"
+    ).bind(new_status, request_id).run()
 
     return ok({"id": request_id, "status": new_status}, f"Message request {new_status}")
 
@@ -9184,34 +8424,22 @@ async def api_list_message_requests(req, env):
 
     enc = env.ENCRYPTION_KEY
     try:
-        res = (
-            await env.DB.prepare(
-                "SELECT id, from_user_id, created_at, source, activity_id FROM message_requests WHERE to_user_id=? AND status='pending' ORDER BY created_at DESC"
-            )
-            .bind(user["id"])
-            .all()
-        )
+        res = await env.DB.prepare(
+            "SELECT id, from_user_id, created_at, source, activity_id FROM message_requests WHERE to_user_id=? AND status='pending' ORDER BY created_at DESC"
+        ).bind(user["id"]).all()
         rows = res.results or []
         user_ids = list({r.from_user_id for r in rows})
         user_map = {}
         if user_ids:
             placeholders = ",".join(["?"] * len(user_ids))
-            u_res = (
-                await env.DB.prepare(f"SELECT id, name, username FROM users WHERE id IN ({placeholders})")
-                .bind(*user_ids)
-                .all()
-            )
-            for u in u_res.results or []:
+            u_res = await env.DB.prepare(f"SELECT id, name, username FROM users WHERE id IN ({placeholders})").bind(*user_ids).all()
+            for u in (u_res.results or []):
                 dec_name = await decrypt_aes(u.name or "", enc)
                 dec_uname = await decrypt_aes(getattr(u, "username", "") or "", enc)
                 user_map[u.id] = (
-                    dec_name
-                    if dec_name and dec_name != "[decryption error]"
-                    else (
-                        dec_uname
-                        if dec_uname and dec_uname != "[decryption error]"
-                        else (getattr(u, "name", "") or getattr(u, "username", "") or "Someone")
-                    )
+                    dec_name if dec_name and dec_name != "[decryption error]"
+                    else (dec_uname if dec_uname and dec_uname != "[decryption error]"
+                          else (getattr(u, "name", "") or getattr(u, "username", "") or "Someone"))
                 )
 
         requests = [
@@ -9240,20 +8468,14 @@ async def api_activity_contacts(req, env, activity_id: str):
         return err("Authentication required", 401)
 
     enc = env.ENCRYPTION_KEY
-    act = (
-        await env.DB.prepare("SELECT id, host_id FROM activities WHERE id=? OR slug=?")
-        .bind(activity_id, activity_id)
-        .first()
-    )
+    act = await env.DB.prepare("SELECT id, host_id FROM activities WHERE id=? OR slug=?").bind(activity_id, activity_id).first()
     if not act:
         return err("Activity not found", 404)
 
     is_host = act.host_id == user["id"]
-    enrollment = (
-        await env.DB.prepare("SELECT id FROM enrollments WHERE (activity_id=? OR activity_id=?) AND user_id=?")
-        .bind(act.id, activity_id, user["id"])
-        .first()
-    )
+    enrollment = await env.DB.prepare(
+        "SELECT id FROM enrollments WHERE (activity_id=? OR activity_id=?) AND user_id=?"
+    ).bind(act.id, activity_id, user["id"]).first()
 
     if not is_host and not enrollment:
         return err("Access denied. You must be enrolled or host of this activity.", 403)
@@ -9262,12 +8484,10 @@ async def api_activity_contacts(req, env, activity_id: str):
     if act.host_id != user["id"]:
         participants.add(act.host_id)
 
-    enrollees_res = (
-        await env.DB.prepare("SELECT user_id FROM enrollments WHERE (activity_id=? OR activity_id=?) AND user_id!=?")
-        .bind(act.id, activity_id, user["id"])
-        .all()
-    )
-    for row in enrollees_res.results or []:
+    enrollees_res = await env.DB.prepare(
+        "SELECT user_id FROM enrollments WHERE (activity_id=? OR activity_id=?) AND user_id!=?"
+    ).bind(act.id, activity_id, user["id"]).all()
+    for row in (enrollees_res.results or []):
         participants.add(row.user_id)
 
     contacts = []
@@ -9275,39 +8495,27 @@ async def api_activity_contacts(req, env, activity_id: str):
     user_map = {}
     if pids:
         placeholders = ",".join(["?"] * len(pids))
-        u_res = (
-            await env.DB.prepare(f"SELECT id, name, username FROM users WHERE id IN ({placeholders})").bind(*pids).all()
-        )
-        for u in u_res.results or []:
+        u_res = await env.DB.prepare(f"SELECT id, name, username FROM users WHERE id IN ({placeholders})").bind(*pids).all()
+        for u in (u_res.results or []):
             dec_name = await decrypt_aes(u.name or "", enc)
             dec_uname = await decrypt_aes(getattr(u, "username", "") or "", enc)
             user_map[u.id] = (
-                dec_name
-                if dec_name and dec_name != "[decryption error]"
-                else (
-                    dec_uname
-                    if dec_uname and dec_uname != "[decryption error]"
-                    else (getattr(u, "name", "") or getattr(u, "username", "") or "Participant")
-                )
+                dec_name if dec_name and dec_name != "[decryption error]"
+                else (dec_uname if dec_uname and dec_uname != "[decryption error]"
+                      else (getattr(u, "name", "") or getattr(u, "username", "") or "Participant"))
             )
 
     for pid in pids:
-        req_row = (
-            await env.DB.prepare(
-                "SELECT id, status FROM message_requests WHERE (from_user_id=? AND to_user_id=?) OR (from_user_id=? AND to_user_id=?) ORDER BY created_at DESC LIMIT 1"
-            )
-            .bind(user["id"], pid, pid, user["id"])
-            .first()
-        )
+        req_row = await env.DB.prepare(
+            "SELECT id, status FROM message_requests WHERE (from_user_id=? AND to_user_id=?) OR (from_user_id=? AND to_user_id=?) ORDER BY created_at DESC LIMIT 1"
+        ).bind(user["id"], pid, pid, user["id"]).first()
 
-        contacts.append(
-            {
-                "user_id": pid,
-                "display_name": user_map.get(pid, "Participant"),
-                "existing_request_id_or_null": req_row.id if req_row else None,
-                "thread_status": req_row.status if req_row else "none",
-            }
-        )
+        contacts.append({
+            "user_id": pid,
+            "display_name": user_map.get(pid, "Participant"),
+            "existing_request_id_or_null": req_row.id if req_row else None,
+            "thread_status": req_row.status if req_row else "none",
+        })
 
     return ok({"contacts": contacts})
 
@@ -9317,55 +8525,36 @@ async def api_send_activity_message_request(req, env, activity_id: str, target_u
     if not user:
         return err("Authentication required", 401)
 
-    act = (
-        await env.DB.prepare("SELECT id, host_id FROM activities WHERE id=? OR slug=?")
-        .bind(activity_id, activity_id)
-        .first()
-    )
+    act = await env.DB.prepare("SELECT id, host_id FROM activities WHERE id=? OR slug=?").bind(activity_id, activity_id).first()
     if not act:
         return err("Activity not found", 404)
 
     req_is_host = act.host_id == user["id"]
-    req_enrolled = (
-        await env.DB.prepare("SELECT id FROM enrollments WHERE (activity_id=? OR activity_id=?) AND user_id=?")
-        .bind(act.id, activity_id, user["id"])
-        .first()
-    )
-    req_interested = (
-        await env.DB.prepare("SELECT id FROM activity_interest WHERE (activity_id=? OR activity_id=?) AND user_id=?")
-        .bind(act.id, activity_id, user["id"])
-        .first()
-    )
+    req_enrolled = await env.DB.prepare(
+        "SELECT id FROM enrollments WHERE (activity_id=? OR activity_id=?) AND user_id=?"
+    ).bind(act.id, activity_id, user["id"]).first()
+    req_interested = await env.DB.prepare(
+        "SELECT id FROM activity_interest WHERE (activity_id=? OR activity_id=?) AND user_id=?"
+    ).bind(act.id, activity_id, user["id"]).first()
     if not req_is_host and not req_enrolled and not req_interested:
         return err("Requester must be enrolled in or host of the activity", 403)
 
     target_is_host = act.host_id == target_user_id
-    target_enrolled = (
-        await env.DB.prepare("SELECT id FROM enrollments WHERE (activity_id=? OR activity_id=?) AND user_id=?")
-        .bind(act.id, activity_id, target_user_id)
-        .first()
-    )
-    target_interested = (
-        await env.DB.prepare("SELECT id FROM activity_interest WHERE (activity_id=? OR activity_id=?) AND user_id=?")
-        .bind(act.id, activity_id, target_user_id)
-        .first()
-    )
+    target_enrolled = await env.DB.prepare(
+        "SELECT id FROM enrollments WHERE (activity_id=? OR activity_id=?) AND user_id=?"
+    ).bind(act.id, activity_id, target_user_id).first()
+    target_interested = await env.DB.prepare(
+        "SELECT id FROM activity_interest WHERE (activity_id=? OR activity_id=?) AND user_id=?"
+    ).bind(act.id, activity_id, target_user_id).first()
     if not target_is_host and not target_enrolled and not target_interested:
         return err("Target user must be enrolled in or host of the activity", 403)
 
-    existing = (
-        await env.DB.prepare(
-            "SELECT id, status FROM message_requests WHERE (from_user_id=? AND to_user_id=?) OR (from_user_id=? AND to_user_id=?)"
-        )
-        .bind(user["id"], target_user_id, target_user_id, user["id"])
-        .first()
-    )
+    existing = await env.DB.prepare(
+        "SELECT id, status FROM message_requests WHERE (from_user_id=? AND to_user_id=?) OR (from_user_id=? AND to_user_id=?)"
+    ).bind(user["id"], target_user_id, target_user_id, user["id"]).first()
 
     if existing:
-        return ok(
-            {"request_id": existing.id, "status": existing.status},
-            f"Request already exists with status: {existing.status}",
-        )
+        return ok({"request_id": existing.id, "status": existing.status}, f"Request already exists with status: {existing.status}")
 
     req_id = new_id()
     await env.DB.prepare(
@@ -9379,23 +8568,12 @@ async def api_send_activity_message_request(req, env, activity_id: str, target_u
         dec_name = await decrypt_aes(s_row.name or "", enc)
         dec_uname = await decrypt_aes(getattr(s_row, "username", "") or "", enc)
         sender_name = (
-            dec_name
-            if dec_name and dec_name != "[decryption error]"
-            else (
-                dec_uname
-                if dec_uname and dec_uname != "[decryption error]"
-                else (getattr(s_row, "name", "") or getattr(s_row, "username", "") or "Someone")
-            )
+            dec_name if dec_name and dec_name != "[decryption error]"
+            else (dec_uname if dec_uname and dec_uname != "[decryption error]"
+                  else (getattr(s_row, "name", "") or getattr(s_row, "username", "") or "Someone"))
         )
 
-    await _create_notification(
-        env,
-        target_user_id,
-        "message_request",
-        "New Message Request",
-        f"{sender_name} sent you a message request.",
-        req_id,
-    )
+    await _create_notification(env, target_user_id, "message_request", "New Message Request", f"{sender_name} sent you a message request.", req_id)
 
     return ok({"request_id": req_id, "status": "accepted"}, "Activity conversation started")
 
@@ -9413,13 +8591,9 @@ async def api_send_thread_message(req, env, thread_id: str):
     if not msg_text:
         return err("Message content is required", 400)
 
-    thread = (
-        await env.DB.prepare(
-            "SELECT id, from_user_id, to_user_id, status FROM message_requests WHERE id=? AND status='accepted' AND (from_user_id=? OR to_user_id=?)"
-        )
-        .bind(thread_id, user["id"], user["id"])
-        .first()
-    )
+    thread = await env.DB.prepare(
+        "SELECT id, from_user_id, to_user_id, status FROM message_requests WHERE id=? AND status='accepted' AND (from_user_id=? OR to_user_id=?)"
+    ).bind(thread_id, user["id"], user["id"]).first()
     if not thread:
         return err("Conversation thread not found or not accepted", 403)
 
@@ -9436,7 +8610,7 @@ async def api_send_thread_message(req, env, thread_id: str):
             "thread_id": thread_id,
             "content": msg_text,
             "created_at": iso_now,
-        },
+        }
     }
     enc_payload = await encrypt_aes(json.dumps(payload_obj), env.ENCRYPTION_KEY)
 
@@ -9451,23 +8625,12 @@ async def api_send_thread_message(req, env, thread_id: str):
         dec_name = await decrypt_aes(s_row.name or "", env.ENCRYPTION_KEY)
         dec_uname = await decrypt_aes(getattr(s_row, "username", "") or "", env.ENCRYPTION_KEY)
         sender_name = (
-            dec_name
-            if dec_name and dec_name != "[decryption error]"
-            else (
-                dec_uname
-                if dec_uname and dec_uname != "[decryption error]"
-                else (getattr(s_row, "name", "") or getattr(s_row, "username", "") or "Someone")
-            )
+            dec_name if dec_name and dec_name != "[decryption error]"
+            else (dec_uname if dec_uname and dec_uname != "[decryption error]"
+                  else (getattr(s_row, "name", "") or getattr(s_row, "username", "") or "Someone"))
         )
 
-    await _create_notification(
-        env,
-        recipient_id,
-        "direct_message",
-        "New Direct Message",
-        f"{sender_name} sent you a direct message.",
-        thread_id,
-    )
+    await _create_notification(env, recipient_id, "direct_message", "New Direct Message", f"{sender_name} sent you a direct message.", thread_id)
 
     return ok({"id": msg_id, "thread_id": thread_id, "content": msg_text, "created_at": iso_now}, "Message sent")
 
@@ -9479,59 +8642,41 @@ async def api_list_message_threads(req, env):
 
     enc = env.ENCRYPTION_KEY
     try:
-        res = (
-            await env.DB.prepare(
-                "SELECT id, from_user_id, to_user_id, created_at, source, activity_id FROM message_requests"
-                " WHERE (from_user_id=? OR to_user_id=?) AND status='accepted' ORDER BY created_at DESC"
-            )
-            .bind(user["id"], user["id"])
-            .all()
-        )
+        res = await env.DB.prepare(
+            "SELECT id, from_user_id, to_user_id, created_at, source, activity_id FROM message_requests"
+            " WHERE (from_user_id=? OR to_user_id=?) AND status='accepted' ORDER BY created_at DESC"
+        ).bind(user["id"], user["id"]).all()
 
         threads_rows = res.results or []
         other_ids = list({r.to_user_id if r.from_user_id == user["id"] else r.from_user_id for r in threads_rows})
         user_map = {}
         if other_ids:
             placeholders = ",".join(["?"] * len(other_ids))
-            u_res = (
-                await env.DB.prepare(f"SELECT id, name, username FROM users WHERE id IN ({placeholders})")
-                .bind(*other_ids)
-                .all()
-            )
-            for u in u_res.results or []:
+            u_res = await env.DB.prepare(f"SELECT id, name, username FROM users WHERE id IN ({placeholders})").bind(*other_ids).all()
+            for u in (u_res.results or []):
                 dec_name = await decrypt_aes(u.name or "", enc)
                 dec_uname = await decrypt_aes(getattr(u, "username", "") or "", enc)
                 user_map[u.id] = (
-                    dec_name
-                    if dec_name and dec_name != "[decryption error]"
-                    else (
-                        dec_uname
-                        if dec_uname and dec_uname != "[decryption error]"
-                        else (getattr(u, "name", "") or getattr(u, "username", "") or "Connected User")
-                    )
+                    dec_name if dec_name and dec_name != "[decryption error]"
+                    else (dec_uname if dec_uname and dec_uname != "[decryption error]"
+                          else (getattr(u, "name", "") or getattr(u, "username", "") or "Connected User"))
                 )
 
         threads = []
         for r in threads_rows:
             other_id = r.to_user_id if r.from_user_id == user["id"] else r.from_user_id
-            unread_row = (
-                await env.DB.prepare(
-                    "SELECT id FROM notifications WHERE user_id=? AND type='direct_message' AND related_id=? AND is_read=0 LIMIT 1"
-                )
-                .bind(user["id"], r.id)
-                .first()
-            )
+            unread_row = await env.DB.prepare(
+                "SELECT id FROM notifications WHERE user_id=? AND type='direct_message' AND related_id=? AND is_read=0 LIMIT 1"
+            ).bind(user["id"], r.id).first()
 
-            threads.append(
-                {
-                    "id": r.id,
-                    "other_user_id": other_id,
-                    "other_user_name": user_map.get(other_id, "Connected User"),
-                    "source": r.source,
-                    "has_unread": bool(unread_row),
-                    "created_at": r.created_at,
-                }
-            )
+            threads.append({
+                "id": r.id,
+                "other_user_id": other_id,
+                "other_user_name": user_map.get(other_id, "Connected User"),
+                "source": r.source,
+                "has_unread": bool(unread_row),
+                "created_at": r.created_at,
+            })
     except Exception as exc:
         if _is_no_such_table_error(exc):
             threads = []
@@ -9547,13 +8692,9 @@ async def api_get_thread_messages(req, env, thread_id: str):
         return err("Authentication required", 401)
 
     enc = env.ENCRYPTION_KEY
-    thread = (
-        await env.DB.prepare(
-            "SELECT id, from_user_id, to_user_id FROM message_requests WHERE id=? AND status='accepted' AND (from_user_id=? OR to_user_id=?)"
-        )
-        .bind(thread_id, user["id"], user["id"])
-        .first()
-    )
+    thread = await env.DB.prepare(
+        "SELECT id, from_user_id, to_user_id FROM message_requests WHERE id=? AND status='accepted' AND (from_user_id=? OR to_user_id=?)"
+    ).bind(thread_id, user["id"], user["id"]).first()
     if not thread:
         return err("Conversation thread not found or access denied", 404)
 
@@ -9571,26 +8712,18 @@ async def api_get_thread_messages(req, env, thread_id: str):
         dec_name = await decrypt_aes(u_row.name or "", enc)
         dec_uname = await decrypt_aes(getattr(u_row, "username", "") or "", enc)
         other_name = (
-            dec_name
-            if dec_name and dec_name != "[decryption error]"
-            else (
-                dec_uname
-                if dec_uname and dec_uname != "[decryption error]"
-                else (getattr(u_row, "name", "") or getattr(u_row, "username", "") or "Connected User")
-            )
+            dec_name if dec_name and dec_name != "[decryption error]"
+            else (dec_uname if dec_uname and dec_uname != "[decryption error]"
+                  else (getattr(u_row, "name", "") or getattr(u_row, "username", "") or "Connected User"))
         )
 
     messages = []
     try:
-        res = (
-            await env.DB.prepare(
-                "SELECT payload, created_at FROM legacy_records WHERE legacy_model IN ('web.PeerMessage','web.Message','web.DirectMessage') AND (user_id=? OR user_id=?) ORDER BY created_at ASC"
-            )
-            .bind(user["id"], other_id)
-            .all()
-        )
+        res = await env.DB.prepare(
+            "SELECT payload, created_at FROM legacy_records WHERE legacy_model IN ('web.PeerMessage','web.Message','web.DirectMessage') AND (user_id=? OR user_id=?) ORDER BY created_at ASC"
+        ).bind(user["id"], other_id).all()
 
-        for row in res.results or []:
+        for row in (res.results or []):
             try:
                 dec_payload = await decrypt_aes(row.payload or "", enc)
                 msg_obj = json.loads(dec_payload) if dec_payload else {}
@@ -9599,48 +8732,38 @@ async def api_get_thread_messages(req, env, thread_id: str):
                 m_sender = str(fields.get("sender") or fields.get("from_user_id") or fields.get("author") or "")
                 m_receiver = str(fields.get("receiver") or fields.get("to_user_id") or "")
 
-                is_match = (
-                    (m_thread_id == str(thread_id))
-                    if m_thread_id
-                    else (
-                        (m_sender == user["id"] and m_receiver == other_id)
-                        or (m_sender == other_id and m_receiver == user["id"])
-                    )
+                is_match = (m_thread_id == str(thread_id)) if m_thread_id else (
+                    (m_sender == user["id"] and m_receiver == other_id) or (m_sender == other_id and m_receiver == user["id"])
                 )
 
                 if is_match:
-                    messages.append(
-                        {
-                            "id": msg_obj.get("pk"),
-                            "sender": m_sender,
-                            "receiver": m_receiver,
-                            "content": fields.get("content") or fields.get("message") or fields.get("body") or "",
-                            "created_at": fields.get("created_at") or row.created_at,
-                        }
-                    )
+                    messages.append({
+                        "id": msg_obj.get("pk"),
+                        "sender": m_sender,
+                        "receiver": m_receiver,
+                        "content": fields.get("content") or fields.get("message") or fields.get("body") or "",
+                        "created_at": fields.get("created_at") or row.created_at,
+                    })
             except Exception:
                 pass
     except Exception as exc:
         if not _is_no_such_table_error(exc):
             raise
 
-    return ok(
-        {
-            "thread": {
-                "id": thread_id,
-                "current_user_id": user["id"],
-                "other_user_id": other_id,
-                "other_user_name": other_name,
-            },
-            "messages": messages,
-        }
-    )
+    return ok({
+        "thread": {
+            "id": thread_id,
+            "current_user_id": user["id"],
+            "other_user_id": other_id,
+            "other_user_name": other_name,
+        },
+        "messages": messages
+    })
 
 
 # ---------------------------------------------------------------------------
 # Profile & user-directory API handlers
 # ---------------------------------------------------------------------------
-
 
 async def api_upload_avatar(req, env):
     """POST /api/profile/avatar — upload a new avatar image (base64 JSON body)."""
@@ -9718,9 +8841,9 @@ async def api_remove_avatar(req, env):
         return err("Authentication required", 401)
 
     try:
-        await env.DB.prepare("UPDATE user_profiles SET avatar_url=NULL,avatar_r2_key=NULL WHERE user_id=?").bind(
-            user["id"]
-        ).run()
+        await env.DB.prepare(
+            "UPDATE user_profiles SET avatar_url=NULL,avatar_r2_key=NULL WHERE user_id=?"
+        ).bind(user["id"]).run()
     except Exception as e:
         await capture_exception(e, req, env, "api_remove_avatar")
         return err("Failed to remove avatar", 500)
@@ -9730,19 +8853,15 @@ async def api_remove_avatar(req, env):
 
 async def api_get_public_profile(username: str, _req, env):
     """GET /api/users/:username — return a user's public profile (only if is_profile_public=1)."""
-    enc = env.ENCRYPTION_KEY
+    enc    = env.ENCRYPTION_KEY
     u_hash = blind_index(username, enc)
 
-    row = (
-        await env.DB.prepare(
-            "SELECT u.id,u.name,u.username,p.bio,p.expertise,p.github_username,"
-            "p.discord_username,p.slack_username,p.avatar_url,p.is_teacher,"
-            "p.is_profile_public,u.created_at"
-            " FROM users u LEFT JOIN user_profiles p ON p.user_id=u.id WHERE u.username_hash=?"
-        )
-        .bind(u_hash)
-        .first()
-    )
+    row = await env.DB.prepare(
+        "SELECT u.id,u.name,u.username,p.bio,p.expertise,p.github_username,"
+        "p.discord_username,p.slack_username,p.avatar_url,p.is_teacher,"
+        "p.is_profile_public,u.created_at"
+        " FROM users u LEFT JOIN user_profiles p ON p.user_id=u.id WHERE u.username_hash=?"
+    ).bind(u_hash).first()
 
     if not row:
         return err("User not found", 404)
@@ -9754,30 +8873,27 @@ async def api_get_public_profile(username: str, _req, env):
         return await decrypt_aes(val, enc) if val else ""
 
     # Fetch public hosted activities for this user
-    acts_res = (
-        await env.DB.prepare(
-            "SELECT id, title, type, format FROM activities WHERE host_id=? ORDER BY created_at DESC LIMIT 10"
-        )
-        .bind(row.id)
-        .all()
-    )
-    activities = [{"id": a.id, "title": a.title, "type": a.type, "format": a.format} for a in (acts_res.results or [])]
+    acts_res = await env.DB.prepare(
+        "SELECT id, title, type, format FROM activities WHERE host_id=? ORDER BY created_at DESC LIMIT 10"
+    ).bind(row.id).all()
+    activities = [
+        {"id": a.id, "title": a.title, "type": a.type, "format": a.format}
+        for a in (acts_res.results or [])
+    ]
 
-    return ok(
-        {
-            "username": await _d(row.username),
-            "name": await _d(row.name),
-            "bio": await _d(getattr(row, "bio", "")),
-            "expertise": await _d(getattr(row, "expertise", "")),
-            "github_username": await _d(getattr(row, "github_username", "")),
-            "discord_username": await _d(getattr(row, "discord_username", "")),
-            "slack_username": await _d(getattr(row, "slack_username", "")),
-            "avatar_url": getattr(row, "avatar_url", "") or "",
-            "is_teacher": getattr(row, "is_teacher", 0) or 0,
-            "member_since": row.created_at,
-            "activities": activities,
-        }
-    )
+    return ok({
+        "username":        await _d(row.username),
+        "name":            await _d(row.name),
+        "bio":             await _d(getattr(row, "bio", "")),
+        "expertise":       await _d(getattr(row, "expertise", "")),
+        "github_username": await _d(getattr(row, "github_username", "")),
+        "discord_username": await _d(getattr(row, "discord_username", "")),
+        "slack_username":  await _d(getattr(row, "slack_username", "")),
+        "avatar_url":      getattr(row, "avatar_url", "") or "",
+        "is_teacher":      getattr(row, "is_teacher", 0) or 0,
+        "member_since":    row.created_at,
+        "activities":      activities,
+    })
 
 
 async def api_list_users(req, env):
@@ -9794,29 +8910,23 @@ async def api_list_users(req, env):
     except Exception:
         offset = 0
 
-    rows = (
-        await env.DB.prepare(
-            "SELECT u.id,u.name,u.username,p.bio,p.expertise,p.avatar_url,p.is_teacher"
-            " FROM users u JOIN user_profiles p ON p.user_id=u.id WHERE p.is_profile_public=1"
-            " ORDER BY u.created_at DESC LIMIT ? OFFSET ?"
-        )
-        .bind(limit, offset)
-        .all()
-    )
+    rows = await env.DB.prepare(
+        "SELECT u.id,u.name,u.username,p.bio,p.expertise,p.avatar_url,p.is_teacher"
+        " FROM users u JOIN user_profiles p ON p.user_id=u.id WHERE p.is_profile_public=1"
+        " ORDER BY u.created_at DESC LIMIT ? OFFSET ?"
+    ).bind(limit, offset).all()
 
     users_list = []
     for r in rows.results or []:
         bio_plain = await decrypt_aes(r.bio, enc) if r.bio else ""
-        users_list.append(
-            {
-                "username": await decrypt_aes(r.username, enc) if r.username else "",
-                "name": await decrypt_aes(r.name, enc) if r.name else "",
-                "bio": bio_plain[:200],
-                "expertise": await decrypt_aes(r.expertise, enc) if r.expertise else "",
-                "avatar_url": r.avatar_url or "",
-                "is_teacher": r.is_teacher or 0,
-            }
-        )
+        users_list.append({
+            "username":   await decrypt_aes(r.username, enc) if r.username else "",
+            "name":       await decrypt_aes(r.name, enc) if r.name else "",
+            "bio":        bio_plain[:200],
+            "expertise":  await decrypt_aes(r.expertise, enc) if r.expertise else "",
+            "avatar_url": r.avatar_url or "",
+            "is_teacher": r.is_teacher or 0,
+        })
 
     return ok({"users": users_list, "total": len(users_list)})
 
@@ -9825,9 +8935,8 @@ async def api_list_users(req, env):
 # Main dispatcher
 # ---------------------------------------------------------------------------
 
-
 async def _dispatch(request, env):
-    path = urlparse(request.url).path
+    path   = urlparse(request.url).path
     method = request.method.upper()
     admin_path = _clean_path(getattr(env, "ADMIN_URL", ""))
     admin_path_slash = admin_path + "/" if admin_path != "/" else admin_path
@@ -10103,6 +9212,7 @@ async def _dispatch(request, env):
             await capture_exception(exc, request, env, "api_error_test")
             return ok(None, "Test error sent to Sentry v2")
 
+
         # Email verification and password reset
         if path == "/api/verify-email" and method == "GET":
             return await api_verify_email(request, env)
@@ -10166,7 +9276,6 @@ async def _dispatch(request, env):
 
 # Feedback API
 
-
 async def api_submit_feedback(request, env):
     try:
         body = json.loads(await request.text())
@@ -10182,7 +9291,7 @@ async def api_submit_feedback(request, env):
     if len(description) > 5000:
         return err("Feedback too long (max 5000 characters)", 400)
 
-    name = (body.get("name") or "Anonymous").strip() or "Anonymous"
+    name  = (body.get("name")  or "Anonymous").strip() or "Anonymous"
     email = (body.get("email") or "Not provided").strip() or "Not provided"
 
     # Send via Mailgun to admin email
@@ -10241,9 +9350,7 @@ def _is_scanner_probe(path: str) -> bool:
 
 async def on_fetch(request, env):
     if _is_scanner_probe(urlparse(request.url).path):
-        return Response(
-            "Not found", status=404, headers={"Content-Type": "text/plain", "Cache-Control": "public, max-age=86400"}
-        )
+        return Response("Not found", status=404, headers={"Content-Type": "text/plain", "Cache-Control": "public, max-age=86400"})
     try:
         init_sentry(env)
         response = await _dispatch(request, env)
@@ -10263,8 +9370,8 @@ async def on_fetch(request, env):
 # Notification category → preference column mapping
 _NOTIF_PREF_MAP = {
     "enrollment": "enrollment_notify",
-    "session": "session_notify",
-    "system": "system_notify",
+    "session":    "session_notify",
+    "system":     "system_notify",
 }
 
 _EVENT_HANDLERS = {}
@@ -10274,23 +9381,24 @@ def _event_handler(name: str):
     def decorator(fn):
         _EVENT_HANDLERS[name] = fn
         return fn
-
     return decorator
 
 
 async def _seed_notification_preferences(env, user_id: str) -> None:
     try:
-        await env.DB.prepare("INSERT OR IGNORE INTO notification_preferences (user_id) VALUES (?)").bind(user_id).run()
+        await env.DB.prepare(
+            "INSERT OR IGNORE INTO notification_preferences (user_id) VALUES (?)"
+        ).bind(user_id).run()
     except Exception:
         pass
 
 
-async def _activity_enrollee_ids(env, activity_id: str, exclude_user_id: Optional[str] = None) -> list:
-    rows = (
-        await env.DB.prepare("SELECT user_id FROM enrollments" " WHERE activity_id = ? AND status = 'active'")
-        .bind(activity_id)
-        .all()
-    )
+async def _activity_enrollee_ids(env, activity_id: str,
+                                 exclude_user_id: Optional[str] = None) -> list:
+    rows = await env.DB.prepare(
+        "SELECT user_id FROM enrollments"
+        " WHERE activity_id = ? AND status = 'active'"
+    ).bind(activity_id).all()
     ids = [r.user_id for r in (rows.results or [])]
     if exclude_user_id:
         ids = [uid for uid in ids if uid != exclude_user_id]
@@ -10305,14 +9413,10 @@ async def _get_pref_map(env, user_ids: list, pref_col: str) -> Optional[dict]:
         pref_col = "system_notify"
     placeholders = ",".join(["?"] * len(user_ids))
     try:
-        rows = (
-            await env.DB.prepare(
-                f"SELECT user_id, {pref_col} AS enabled FROM notification_preferences"
-                f" WHERE user_id IN ({placeholders})"
-            )
-            .bind(*user_ids)
-            .all()
-        )
+        rows = await env.DB.prepare(
+            f"SELECT user_id, {pref_col} AS enabled FROM notification_preferences"
+            f" WHERE user_id IN ({placeholders})"
+        ).bind(*user_ids).all()
         return {r.user_id: bool(r.enabled) for r in (rows.results or [])}
     except Exception:
         return None
@@ -10333,25 +9437,17 @@ async def _on_user_enrolled(env, p: dict) -> None:
     title = p["activity_title"]
     act_id = p["activity_id"]
     await _create_notification(
-        env,
-        p["user_id"],
-        "success",
-        "Enrollment Confirmed",
+        env, p["user_id"], "success", "Enrollment Confirmed",
         f"You have joined '{title}'.",
-        related_id=act_id,
-        category="enrollment",
+        related_id=act_id, category="enrollment",
     )
     host_id = p.get("host_id")
     if host_id and host_id != p["user_id"]:
         joiner = p.get("participant_name") or "A new participant"
         await _create_notification(
-            env,
-            host_id,
-            "info",
-            "New Participant",
+            env, host_id, "info", "New Participant",
             f"{joiner} joined '{title}'.",
-            related_id=act_id,
-            category="enrollment",
+            related_id=act_id, category="enrollment",
         )
 
 
@@ -10363,27 +9459,18 @@ async def _on_session_created(env, p: dict) -> None:
         if pref_map is not None and pref_map.get(uid) is False:
             continue
         await _create_notification(
-            env,
-            uid,
-            "info",
-            f"New Session: {p['session_title']}",
+            env, uid, "info", f"New Session: {p['session_title']}",
             f"A new session was added to '{p['activity_title']}'.",
-            related_id=p["session_id"],
-            category="session",
-            skip_pref_check=True,
+            related_id=p["session_id"], category="session", skip_pref_check=True,
         )
 
 
 @_event_handler("ACTIVITY_CREATED")
 async def _on_activity_created(env, p: dict) -> None:
     await _create_notification(
-        env,
-        p["user_id"],
-        "success",
-        "Activity Published",
+        env, p["user_id"], "success", "Activity Published",
         f"Your activity '{p['title']}' is now live.",
-        related_id=p["activity_id"],
-        category="system",
+        related_id=p["activity_id"], category="system",
     )
 
 
@@ -10395,27 +9482,16 @@ async def _on_activity_tags_updated(env, p: dict) -> None:
         if pref_map is not None and pref_map.get(uid) is False:
             continue
         await _create_notification(
-            env,
-            uid,
-            "info",
-            f"Activity Updated: {p['activity_title']}",
+            env, uid, "info", f"Activity Updated: {p['activity_title']}",
             f"New tags were added to '{p['activity_title']}'.",
-            related_id=p["activity_id"],
-            category="system",
-            skip_pref_check=True,
+            related_id=p["activity_id"], category="system", skip_pref_check=True,
         )
 
 
-async def _create_notification(
-    env,
-    user_id: str,
-    type_: str,
-    title: str,
-    message: str,
-    related_id: Optional[str] = None,
-    category: str = "system",
-    skip_pref_check: bool = False,
-) -> None:
+async def _create_notification(env, user_id: str, type_: str, title: str,
+                                message: str, related_id: Optional[str] = None,
+                                category: str = "system",
+                                skip_pref_check: bool = False) -> None:
     """Internal helper called by other handlers to create a notification.
 
     Respects user notification preferences.  Silently swallows errors so a
@@ -10424,14 +9500,10 @@ async def _create_notification(
     try:
         if not skip_pref_check:
             try:
-                pref = (
-                    await env.DB.prepare(
-                        "SELECT enrollment_notify, session_notify, system_notify"
-                        " FROM notification_preferences WHERE user_id = ?"
-                    )
-                    .bind(user_id)
-                    .first()
-                )
+                pref = await env.DB.prepare(
+                    "SELECT enrollment_notify, session_notify, system_notify"
+                    " FROM notification_preferences WHERE user_id = ?"
+                ).bind(user_id).first()
                 if pref:
                     col = _NOTIF_PREF_MAP.get(category, "system_notify")
                     if not bool(getattr(pref, col, 1)):
@@ -10441,10 +9513,12 @@ async def _create_notification(
 
         enc = env.ENCRYPTION_KEY
         await env.DB.prepare(
-            "INSERT INTO notifications (id, user_id, type, title, message, related_id)" " VALUES (?, ?, ?, ?, ?, ?)"
-        ).bind(
-            new_id(), user_id, type_, await encrypt_aes(title, enc), await encrypt_aes(message, enc), related_id or ""
-        ).run()
+            "INSERT INTO notifications (id, user_id, type, title, message, related_id)"
+            " VALUES (?, ?, ?, ?, ?, ?)"
+        ).bind(new_id(), user_id, type_,
+               await encrypt_aes(title, enc),
+               await encrypt_aes(message, enc),
+               related_id or "").run()
     except Exception as exc:
         await capture_exception(exc, _env=env, where="_create_notification")
     return None
@@ -10475,63 +9549,49 @@ async def api_list_notifications(req, env):
     parsed = urlparse(req.url)
     params = parse_qs(parsed.query)
     unread_only = (params.get("unread_only") or [""])[0].lower() == "true"
-    limit = _query_int(params, "limit", 20, 1, 50)
-    offset = _query_int(params, "offset", 0, 0, 10_000)
+    limit  = _query_int(params, "limit",  20, 1, 50)
+    offset = _query_int(params, "offset",  0, 0, 10_000)
 
     if unread_only:
-        rows = (
-            await env.DB.prepare(
-                "SELECT id, type, title, message, is_read, related_id, created_at"
-                " FROM notifications"
-                " WHERE user_id = ? AND is_read = 0"
-                " ORDER BY created_at DESC LIMIT ? OFFSET ?"
-            )
-            .bind(user["id"], limit, offset)
-            .all()
-        )
+        rows = await env.DB.prepare(
+            "SELECT id, type, title, message, is_read, related_id, created_at"
+            " FROM notifications"
+            " WHERE user_id = ? AND is_read = 0"
+            " ORDER BY created_at DESC LIMIT ? OFFSET ?"
+        ).bind(user["id"], limit, offset).all()
     else:
-        rows = (
-            await env.DB.prepare(
-                "SELECT id, type, title, message, is_read, related_id, created_at"
-                " FROM notifications"
-                " WHERE user_id = ?"
-                " ORDER BY created_at DESC LIMIT ? OFFSET ?"
-            )
-            .bind(user["id"], limit, offset)
-            .all()
-        )
+        rows = await env.DB.prepare(
+            "SELECT id, type, title, message, is_read, related_id, created_at"
+            " FROM notifications"
+            " WHERE user_id = ?"
+            " ORDER BY created_at DESC LIMIT ? OFFSET ?"
+        ).bind(user["id"], limit, offset).all()
 
     enc = env.ENCRYPTION_KEY
     key_bytes = _derive_aes_key_bytes(enc)
     crypto_key = await _import_aes_key(key_bytes)
     notifications = []
     for r in rows.results or []:
-        notifications.append(
-            {
-                "id": r.id,
-                "type": r.type,
-                "title": await decrypt_aes_with_key(r.title or "", crypto_key, enc),
-                "message": await decrypt_aes_with_key(r.message or "", crypto_key, enc),
-                "is_read": bool(r.is_read),
-                "related_id": r.related_id,
-                "created_at": r.created_at,
-            }
-        )
+        notifications.append({
+            "id":         r.id,
+            "type":       r.type,
+            "title":      await decrypt_aes_with_key(r.title or "", crypto_key, enc),
+            "message":    await decrypt_aes_with_key(r.message or "", crypto_key, enc),
+            "is_read":    bool(r.is_read),
+            "related_id": r.related_id,
+            "created_at": r.created_at,
+        })
 
-    unread_count = (
-        await env.DB.prepare("SELECT COUNT(*) AS cnt FROM notifications WHERE user_id = ? AND is_read = 0")
-        .bind(user["id"])
-        .first()
-    )
+    unread_count = await env.DB.prepare(
+        "SELECT COUNT(*) AS cnt FROM notifications WHERE user_id = ? AND is_read = 0"
+    ).bind(user["id"]).first()
 
-    return ok(
-        {
-            "notifications": notifications,
-            "unread_count": unread_count.cnt if unread_count else 0,
-            "limit": limit,
-            "offset": offset,
-        }
-    )
+    return ok({
+        "notifications": notifications,
+        "unread_count":  unread_count.cnt if unread_count else 0,
+        "limit":         limit,
+        "offset":        offset,
+    })
 
 
 async def api_unread_count(req, env):
@@ -10540,11 +9600,9 @@ async def api_unread_count(req, env):
     if not user:
         return err("Authentication required", 401)
 
-    row = (
-        await env.DB.prepare("SELECT COUNT(*) AS cnt FROM notifications WHERE user_id = ? AND is_read = 0")
-        .bind(user["id"])
-        .first()
-    )
+    row = await env.DB.prepare(
+        "SELECT COUNT(*) AS cnt FROM notifications WHERE user_id = ? AND is_read = 0"
+    ).bind(user["id"]).first()
 
     return ok({"unread_count": row.cnt if row else 0})
 
@@ -10555,16 +9613,16 @@ async def api_mark_notification_read(req, env, notification_id: str):
     if not user:
         return err("Authentication required", 401)
 
-    notif = (
-        await env.DB.prepare("SELECT id FROM notifications WHERE id = ? AND user_id = ?")
-        .bind(notification_id, user["id"])
-        .first()
-    )
+    notif = await env.DB.prepare(
+        "SELECT id FROM notifications WHERE id = ? AND user_id = ?"
+    ).bind(notification_id, user["id"]).first()
 
     if not notif:
         return err("Notification not found", 404)
 
-    await env.DB.prepare("UPDATE notifications SET is_read = 1 WHERE id = ?").bind(notification_id).run()
+    await env.DB.prepare(
+        "UPDATE notifications SET is_read = 1 WHERE id = ?"
+    ).bind(notification_id).run()
 
     return ok(msg="Notification marked as read")
 
@@ -10575,9 +9633,9 @@ async def api_mark_all_read(req, env):
     if not user:
         return err("Authentication required", 401)
 
-    await env.DB.prepare("UPDATE notifications SET is_read = 1 WHERE user_id = ? AND is_read = 0").bind(
-        user["id"]
-    ).run()
+    await env.DB.prepare(
+        "UPDATE notifications SET is_read = 1 WHERE user_id = ? AND is_read = 0"
+    ).bind(user["id"]).run()
 
     return ok(msg="All notifications marked as read")
 
@@ -10588,17 +9646,15 @@ async def api_delete_notification(req, env, notification_id: str):
     if not user:
         return err("Authentication required", 401)
 
-    notif = (
-        await env.DB.prepare("SELECT id FROM notifications WHERE id = ? AND user_id = ?")
-        .bind(notification_id, user["id"])
-        .first()
-    )
+    notif = await env.DB.prepare(
+        "SELECT id FROM notifications WHERE id = ? AND user_id = ?"
+    ).bind(notification_id, user["id"]).first()
     if not notif:
         return err("Notification not found", 404)
 
-    await env.DB.prepare("DELETE FROM notifications WHERE id = ? AND user_id = ?").bind(
-        notification_id, user["id"]
-    ).run()
+    await env.DB.prepare(
+        "DELETE FROM notifications WHERE id = ? AND user_id = ?"
+    ).bind(notification_id, user["id"]).run()
 
     return ok(msg="Notification deleted")
 
@@ -10609,7 +9665,9 @@ async def api_delete_all_notifications(req, env):
     if not user:
         return err("Authentication required", 401)
 
-    await env.DB.prepare("DELETE FROM notifications WHERE user_id = ?").bind(user["id"]).run()
+    await env.DB.prepare(
+        "DELETE FROM notifications WHERE user_id = ?"
+    ).bind(user["id"]).run()
 
     return ok(msg="All notifications deleted")
 
@@ -10620,30 +9678,23 @@ async def api_get_notification_preferences(req, env):
     if not user:
         return err("Authentication required", 401)
 
-    row = (
-        await env.DB.prepare(
-            "SELECT enrollment_notify, session_notify, system_notify" " FROM notification_preferences WHERE user_id = ?"
-        )
-        .bind(user["id"])
-        .first()
-    )
+    row = await env.DB.prepare(
+        "SELECT enrollment_notify, session_notify, system_notify"
+        " FROM notification_preferences WHERE user_id = ?"
+    ).bind(user["id"]).first()
 
     if not row:
-        return ok(
-            {
-                "enrollment_notify": True,
-                "session_notify": True,
-                "system_notify": True,
-            }
-        )
+        return ok({
+            "enrollment_notify": True,
+            "session_notify":    True,
+            "system_notify":     True,
+        })
 
-    return ok(
-        {
-            "enrollment_notify": bool(row.enrollment_notify),
-            "session_notify": bool(row.session_notify),
-            "system_notify": bool(row.system_notify),
-        }
-    )
+    return ok({
+        "enrollment_notify": bool(row.enrollment_notify),
+        "session_notify":    bool(row.session_notify),
+        "system_notify":     bool(row.system_notify),
+    })
 
 
 async def api_patch_notification_preferences(req, env):
@@ -10669,17 +9720,17 @@ async def api_patch_notification_preferences(req, env):
         return err("Provide at least one of: enrollment_notify, session_notify, system_notify")
 
     # Read current prefs (or defaults)
-    current = (
-        await env.DB.prepare(
-            "SELECT enrollment_notify, session_notify, system_notify" " FROM notification_preferences WHERE user_id = ?"
-        )
-        .bind(user["id"])
-        .first()
-    )
+    current = await env.DB.prepare(
+        "SELECT enrollment_notify, session_notify, system_notify"
+        " FROM notification_preferences WHERE user_id = ?"
+    ).bind(user["id"]).first()
 
-    en = updates.get("enrollment_notify", current.enrollment_notify if current else 1)
-    sn = updates.get("session_notify", current.session_notify if current else 1)
-    sy = updates.get("system_notify", current.system_notify if current else 1)
+    en = updates.get("enrollment_notify",
+                     current.enrollment_notify if current else 1)
+    sn = updates.get("session_notify",
+                     current.session_notify if current else 1)
+    sy = updates.get("system_notify",
+                     current.system_notify if current else 1)
 
     await env.DB.prepare(
         "INSERT INTO notification_preferences"
@@ -10692,14 +9743,11 @@ async def api_patch_notification_preferences(req, env):
         " updated_at = datetime('now')"
     ).bind(user["id"], en, sn, sy).run()
 
-    return ok(
-        {
-            "enrollment_notify": bool(en),
-            "session_notify": bool(sn),
-            "system_notify": bool(sy),
-        },
-        "Preferences updated",
-    )
+    return ok({
+        "enrollment_notify": bool(en),
+        "session_notify":    bool(sn),
+        "system_notify":     bool(sy),
+    }, "Preferences updated")
 
 
 async def run_scheduled_reminders(env):
@@ -10727,13 +9775,9 @@ async def run_scheduled_reminders(env):
     frontend_url = _frontend_url(env)
     for row in rows.results or []:
         try:
-            existing = (
-                await env.DB.prepare(
-                    "SELECT id FROM notifications WHERE user_id=? AND type='session_reminder' AND related_id=? LIMIT 1"
-                )
-                .bind(row.user_id, row.session_id)
-                .first()
-            )
+            existing = await env.DB.prepare(
+                "SELECT id FROM notifications WHERE user_id=? AND type='session_reminder' AND related_id=? LIMIT 1"
+            ).bind(row.user_id, row.session_id).first()
             if existing:
                 continue
             await _create_notification(
@@ -10745,11 +9789,9 @@ async def run_scheduled_reminders(env):
                 related_id=row.session_id,
                 category="session",
             )
-            pref = (
-                await env.DB.prepare("SELECT session_notify FROM notification_preferences WHERE user_id=?")
-                .bind(row.user_id)
-                .first()
-            )
+            pref = await env.DB.prepare(
+                "SELECT session_notify FROM notification_preferences WHERE user_id=?"
+            ).bind(row.user_id).first()
             if (not pref) or bool(getattr(pref, "session_notify", 1)):
                 email = await decrypt_aes(row.email or "", enc)
                 username = await decrypt_aes(row.username or "", enc)

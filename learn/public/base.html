@@ -1,14 +1,11 @@
 <!DOCTYPE html>
 <html lang="en" class="scroll-smooth">
-    <head>
-        <meta charset="UTF-8" />
-        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-        <meta name="description"
-              content="{% block meta_description %}Alpha One Labs - Activity Platform{% endblock %}" />
-        <title>
-            {% block title %}Alpha One Labs{% endblock %}
-        </title>
-        <style>
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="{% block meta_description %}Alpha One Labs - Activity Platform{% endblock %}" />
+  <title>{% block title %}Alpha One Labs{% endblock %}</title>
+  <style>
     html { background: #ffffff; }
     html.dark { background: #000000; }
     .hidden { display: none !important; }
@@ -51,8 +48,8 @@
     }
     @font-face { font-family: "Font Awesome 6 Free"; font-style: normal; font-weight: 900; font-display: swap; src: url("https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/webfonts/fa-solid-900.woff2") format("woff2"); }
     @font-face { font-family: "Font Awesome 6 Brands"; font-style: normal; font-weight: 400; font-display: swap; src: url("https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/webfonts/fa-brands-400.woff2") format("woff2"); }
-        </style>
-        <script>
+  </style>
+  <script>
     (function () {
       var root = document.documentElement;
       var dark = false;
@@ -142,27 +139,21 @@
         redirectToLogin();
       }
     })();
-        </script>
-        <link rel="icon" type="image/svg+xml" href="/images/logo.svg" />
-        <link rel="alternate icon" type="image/png" href="/images/logo.png" />
-        <link rel="preconnect" href="https://design.alphaonelabs.com" />
-        <link rel="preconnect" href="https://fonts.googleapis.com" />
-        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-        <link rel="stylesheet" href="https://design.alphaonelabs.com/brand.css" />
-        <link rel="stylesheet" href="/css/a1-site.css?v=2" />
-        <link rel="preconnect" href="https://cdn.tailwindcss.com" />
-        <link rel="preconnect" href="https://cdnjs.cloudflare.com" />
-        <script src="https://cdn.tailwindcss.com/3.4.17"></script>
-        <link rel="preload"
-              as="style"
-              href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css"
-              onload="this.onload=null;this.rel='stylesheet'" />
-        <noscript>
-            <link rel="stylesheet"
-                  href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" />
-        </noscript>
-        <script src="/js/a1-tailwind-theme.js?v=1"></script>
-        <style>
+  </script>
+  <link rel="icon" type="image/svg+xml" href="/images/logo.svg" />
+  <link rel="alternate icon" type="image/png" href="/images/logo.png" />
+  <link rel="preconnect" href="https://design.alphaonelabs.com" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://design.alphaonelabs.com/brand.css" />
+  <link rel="stylesheet" href="/css/a1-site.css?v=2" />
+  <link rel="preconnect" href="https://cdn.tailwindcss.com" />
+  <link rel="preconnect" href="https://cdnjs.cloudflare.com" />
+  <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+  <link rel="preload" as="style" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" onload="this.onload=null;this.rel='stylesheet'" />
+  <noscript><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" /></noscript>
+  <script src="/js/a1-tailwind-theme.js?v=1"></script>
+  <style>
     html, body { overflow-x: hidden; box-sizing: border-box; }
     html.auth-redirecting body { visibility: hidden; }
     .dark { color-scheme: dark; }
@@ -198,18 +189,19 @@
     button:disabled.bg-teal-600, button:disabled[class*="from-teal-"]:not(.bg-clip-text) { opacity: .55; }
     a1-footer { display: block; min-height: 280px; background: #000; }
     html:not(.dark) a1-footer { background: #fff; }
-        </style>
-        {% block head %}{% endblock %}
-        <script>
+  </style>
+  {% block head %}{% endblock %}
+  <script>
     /* Re-apply the brand palette after any page-level tailwind.config override. */
     if (window.applyA1TailwindTheme) window.applyA1TailwindTheme();
-        </script>
-    </head>
-    <body class="{% block body_class %}min-h-screen flex flex-col bg-white text-gray-900 dark:bg-black dark:text-gray-100 transition-colors duration-300 overflow-x-hidden{% endblock %}">
-        <div id="site-navbar" data-inline="true">{% include "partials/navbar.html" %}</div>
-        {% block content %}{% endblock %}
-        <div id="site-footer" data-inline="true">{% include "partials/footer.html" %}</div>
-        <script>
+  </script>
+</head>
+<body class="{% block body_class %}min-h-screen flex flex-col bg-white text-gray-900 dark:bg-black dark:text-gray-100 transition-colors duration-300 overflow-x-hidden{% endblock %}">
+  <div id="site-navbar" data-inline="true">{% include "partials/navbar.html" %}</div>
+  {% block content %}{% endblock %}
+  <div id="site-footer" data-inline="true">{% include "partials/footer.html" %}</div>
+
+  <script>
     function installPasswordToggles() {
       document.querySelectorAll('input[type="password"], input[data-password-toggle="true"]').forEach((input) => {
         if (input.dataset.passwordToggleInstalled === 'true') return;
@@ -234,9 +226,9 @@
       });
     }
     document.addEventListener('DOMContentLoaded', installPasswordToggles);
-        </script>
-        <script src="/js/layout.js?v=3" defer></script>
-        <script src="/js/a1-chrome.js" defer></script>
-        {% block scripts %}{% endblock %}
-    </body>
+  </script>
+  <script src="/js/layout.js?v=3" defer></script>
+  <script src="/js/a1-chrome.js" defer></script>
+  {% block scripts %}{% endblock %}
+</body>
 </html>
