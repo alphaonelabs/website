@@ -14,7 +14,12 @@
     .a1n__nav { display: flex; align-items: center; gap: 22px; margin-left: 4px; }
     .a1n__nav a.nav-link { font: 700 14px/1 var(--a1-font-body, Inter, sans-serif); padding: 8px 0; border-bottom: 2px solid transparent; color: var(--n-fg); white-space: nowrap; }
     .a1n__nav a.nav-link:hover, .a1n__nav a.nav-link[aria-current="page"] { border-bottom-color: var(--n-gold); }
-    .a1n__end { margin-left: auto; display: flex; align-items: center; gap: 6px; }
+    .a1n__end { margin-left: auto; display: flex; align-items: center; gap: 6px; min-width: 0; }
+    .a1n__end > :not(#auth-logged-in) { flex: none; }
+    .a1n #auth-logged-in { min-width: 68px; }
+    .a1n #auth-logged-in > .relative { min-width: 0; }
+    .a1n a1-sites { --a1-sites-bg: var(--n-bg); --a1-sites-text: var(--n-fg); --a1-sites-muted: var(--n-muted); --a1-sites-border: var(--n-hard); --a1-sites-border-soft: var(--n-soft); --a1-sites-hover: var(--n-hover); --a1-sites-accent: var(--n-gold); }
+    .a1n__end > a1-sites { width: 72px; }
     .a1n__icon { position: relative; display: inline-grid; place-items: center; width: 40px; height: 40px; border: 1px solid transparent; border-radius: 2px; background: none; color: var(--n-fg); cursor: pointer; font-size: 16px; list-style: none; }
     .a1n__icon:hover, .a1n details[open] > .a1n__icon { border-color: var(--n-soft); background: var(--n-hover); }
     .a1n__icon::-webkit-details-marker { display: none; }
@@ -30,7 +35,7 @@
     .a1n__search-panel form { display: flex; gap: 6px; margin: 0; }
     .a1n input[type="text"] { flex: 1; min-width: 0; min-height: 44px; padding: 0 12px; border: 1px solid var(--n-hard); border-radius: 4px; background: var(--n-bg); color: var(--n-fg); font: 500 15px var(--a1-font-body, Inter, sans-serif); }
     .a1n input[type="text"]::placeholder { color: var(--n-muted); }
-    .a1n__user { display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 8px 0 4px; border: 1px solid transparent; border-radius: 2px; background: none; color: var(--n-fg); cursor: pointer; font: 700 13px var(--a1-font-body, Inter, sans-serif); max-width: 200px; }
+    .a1n__user { display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 8px 0 4px; border: 1px solid transparent; border-radius: 2px; background: none; color: var(--n-fg); cursor: pointer; font: 700 13px var(--a1-font-body, Inter, sans-serif); max-width: min(200px, 100%); }
     .a1n__user:hover { border-color: var(--n-soft); background: var(--n-hover); }
     .a1n__avatar { width: 30px; height: 30px; flex: none; border-radius: 2px; background: var(--n-gold); color: #080808; display: flex; align-items: center; justify-content: center; font: 800 12px var(--a1-font-body, Inter, sans-serif); overflow: hidden; }
     .a1n__avatar img { border-radius: 2px !important; }
@@ -45,23 +50,25 @@
     .a1n__muted { color: var(--n-muted); font-size: 12px; }
     .a1n__burger { display: none; }
     /* Mobile drawer */
-    .a1n #mobile-menu { border-top: 1px solid var(--n-soft); background: var(--n-bg); max-height: calc(100vh - 77px); overflow-y: auto; }
+    .a1n #mobile-menu { border-top: 1px solid var(--n-soft); background: var(--n-bg); max-height: calc(100dvh - 77px); overflow-y: auto; }
     .a1n__drawer { max-width: 1280px; margin: 0 auto; padding: 12px clamp(16px, 4vw, 48px) 20px; display: grid; gap: 14px; }
     .a1n__drawer form { position: relative; display: flex; gap: 6px; margin: 0; }
     .a1n__drawer-nav { display: grid; }
     .a1n__drawer-nav a.nav-link { padding: 12px 0; border-bottom: 1px solid var(--n-soft); font: 900 24px/1 var(--a1-font-display, "Barlow Condensed", sans-serif); text-transform: uppercase; color: var(--n-fg); }
     .a1n__drawer-nav a.nav-link[aria-current="page"] { box-shadow: inset 3px 0 0 var(--n-gold); padding-left: 10px; }
+    .a1n__drawer > a1-sites { min-height: 38px; }
     .a1n__drawer-sub { display: flex; flex-wrap: wrap; gap: 6px; }
     .a1n__drawer-sub a, .a1n__drawer-sub button { display: inline-flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 12px; border: 1px solid var(--n-soft); border-radius: 2px; background: none; color: var(--n-fg); font: 700 13px var(--a1-font-body, Inter, sans-serif); cursor: pointer; }
     .a1n__drawer-row { display: flex; gap: 8px; padding-top: 4px; }
     .a1n__drawer-row > * { flex: 1; }
     .a1n__drawer-user { display: grid; gap: 4px; padding-top: 12px; border-top: 1px solid var(--n-soft); }
     .a1n__drawer-user a, .a1n__drawer-user button { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 0 4px; background: none; border: 0; color: var(--n-fg); font: 600 15px var(--a1-font-body, Inter, sans-serif); text-align: left; cursor: pointer; }
-    @media (max-width: 1179px) {
-      .a1n__nav, .a1n__divider { display: none; }
+    @media (width < 1280px) {
+      .a1n__nav, .a1n__divider, .a1n__end > a1-sites { display: none; }
       .a1n__burger { display: inline-grid; }
+      body:has(.a1n #mobile-menu:not(.hidden)) { overflow: hidden; }
     }
-    @media (min-width: 1180px) { .a1n #mobile-menu { display: none !important; } }
+    @media (min-width: 1280px) { .a1n #mobile-menu { display: none !important; } }
     @media (max-width: 767px) {
       .a1n__hide-sm { display: none !important; }
       .a1n__word { font-size: 22px; }
@@ -86,6 +93,7 @@
     </nav>
 
     <div class="a1n__end">
+      <a1-sites></a1-sites>
       <details class="a1n__search a1n__hide-sm">
         <summary class="a1n__icon" aria-label="Search activities" title="Search" onclick="setTimeout(function(){var i=document.getElementById('site-search');if(i)i.focus();},30)"><i class="fas fa-search" aria-hidden="true"></i></summary>
         <div class="a1n__search-panel">
@@ -142,7 +150,7 @@
 
       <a href="/activity" class="a1n__btn a1n__btn--gold a1n__hide-sm">Explore Activities <span aria-hidden="true">&#8599;</span></a>
 
-      <button type="button" class="a1n__icon a1n__burger" onclick="toggleMobileMenu()" aria-label="Open menu" aria-controls="mobile-menu">
+      <button type="button" class="a1n__icon a1n__burger" onclick="toggleMobileMenu()" aria-label="Open menu" aria-expanded="false" aria-controls="mobile-menu">
         <i class="fas fa-bars" aria-hidden="true"></i>
       </button>
     </div>
@@ -162,6 +170,7 @@
         <a href="/forum" class="nav-link">Community</a>
         <a href="/about" class="nav-link">About</a>
       </nav>
+      <a1-sites inline></a1-sites>
       <div class="a1n__drawer-sub">
         <a href="/requests?kind=learn"><i class="fas fa-graduation-cap" aria-hidden="true"></i>Learn requests</a>
         <a href="/requests?kind=teach"><i class="fas fa-chalkboard-user" aria-hidden="true"></i>Teach requests</a>
