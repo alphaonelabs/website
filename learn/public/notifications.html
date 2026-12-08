@@ -81,12 +81,14 @@
     let isRefreshing = false;
     const CACHE_KEY = `notif_cache_v1_${user.id || 'anon'}`;
     const CACHE_TTL_MS = 30000;
-
     const typeStyle = {
       info:    'border-l-gray-500 bg-gray-50/50 dark:bg-gray-900/20',
       success: 'border-l-gray-500 bg-gray-50/50 dark:bg-gray-900/20',
       warning: 'border-l-teal-500 bg-teal-50/50 dark:bg-teal-900/20',
       error:   'border-l-red-500 bg-red-50/50 dark:bg-red-900/20',
+      assessment_graded:    'border-l-teal-500 bg-teal-50/50 dark:bg-teal-900/20',
+      assessment_returned:  'border-l-purple-500 bg-purple-50/50 dark:bg-purple-900/20',
+      assessment_submitted: 'border-l-gray-500 bg-gray-50/50 dark:bg-gray-900/20',
     };
 
     const typeLabel = {
@@ -94,6 +96,9 @@
       success: 'Success',
       warning: 'Warning',
       error: 'Alert',
+      assessment_graded: 'Graded',
+      assessment_returned: 'Revision requested',
+      assessment_submitted: 'Submission',
     };
 
     const typeBadge = {
@@ -101,6 +106,9 @@
       success: 'bg-gray-100 text-gray-700 dark:bg-gray-900/40 dark:text-gray-200',
       warning: 'bg-teal-100 text-teal-700 dark:bg-teal-900/40 dark:text-teal-200',
       error: 'bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-200',
+      assessment_graded: 'bg-teal-100 text-teal-700 dark:bg-teal-900/40 dark:text-teal-200',
+      assessment_returned: 'bg-purple-100 text-purple-700 dark:bg-purple-900/40 dark:text-purple-200',
+      assessment_submitted: 'bg-gray-100 text-gray-700 dark:bg-gray-900/40 dark:text-gray-200',
     };
 
     function setFilter(unread) {
@@ -147,6 +155,7 @@
               </div>
               <p class="text-sm text-gray-600 dark:text-gray-400 mt-1">${esc(n.message)}</p>
               <p class="text-xs text-gray-500 mt-2">${formatWhen(n.created_at)}</p>
+              ${n.link ? `<a href="${esc(n.link)}" data-open="${safeId}" class="inline-block mt-2 text-sm font-semibold text-teal-600 dark:text-teal-400 hover:underline">View ${n.type === 'assessment_submitted' ? 'in grading dashboard' : 'submission &amp; feedback'} <i class="fas fa-arrow-right ml-1"></i></a>` : ''}
             </div>
             <div class="shrink-0 flex items-center gap-3">
               ${unread ? `<button type="button" data-mark-read="${safeId}"
@@ -162,12 +171,27 @@
     }
 
       document.getElementById('notif-list').addEventListener('click', (e) => {
+      const openLink = e.target.closest('[data-open]');
+      if (openLink) {
+        // Let the browser navigate; mark read in the background.
+        fetch(`${API}/api/notifications/${encodeURIComponent(openLink.getAttribute('data-open'))}/read`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+          keepalive: true,
+        });
+        localStorage.removeItem(CACHE_KEY);
+        return;
+      }
+
       const readBtn = e.target.closest('[data-mark-read]');
-      if (readBtn) { markRead(readBtn.getAttribute('data-mark-read')); return; }
+      if (readBtn) {
+        markRead(readBtn.getAttribute('data-mark-read'));
+        return;
+      }
+
       const delBtn = e.target.closest('[data-delete]');
       if (delBtn) deleteNotification(delBtn.getAttribute('data-delete'));
     });
-
     function renderEmpty(list) {
       list.innerHTML = `
         <div class="text-center py-16 text-gray-500 dark:text-gray-400">

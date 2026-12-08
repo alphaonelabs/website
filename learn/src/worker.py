@@ -1546,8 +1546,7 @@ async def init_db(env):
             answers       TEXT NOT NULL DEFAULT '',
             notes         TEXT NOT NULL DEFAULT '',
             is_late       INTEGER NOT NULL DEFAULT 0,
-            status        TEXT NOT NULL DEFAULT 'submitted'
-                          CHECK (status IN ('submitted','graded')),
+            status        TEXT NOT NULL DEFAULT 'submitted' CHECK (status IN ('submitted','graded','returned')),
             score         INTEGER,
             max_score     INTEGER NOT NULL DEFAULT 100,
             percent       REAL,
@@ -5431,6 +5430,19 @@ def _is_pass(percent, pass_mark) -> bool:
     except (TypeError, ValueError):
         return False
 
+def _student_state(subs, pass_mark) -> str:
+    """One learner's state for one assessment: passed | pending | returned | failed | not_started."""
+    graded = [s for s in subs if s.status == "graded"]
+    if any(_is_pass(getattr(s, "percent", None), pass_mark) for s in graded):
+        return "passed"
+    if any(s.status == "submitted" for s in subs):
+        return "pending"
+    latest = max(subs, key=lambda s: int(getattr(s, "attempt_no", 0) or 0), default=None)
+    if latest is not None and latest.status == "returned":
+        return "returned"
+    if graded:
+        return "failed"
+    return "not_started"
 
 def _norm_answer(value) -> str:
     return str(value if value is not None else "").strip().lower()
@@ -5505,6 +5517,7 @@ async def _submission_payload(row, enc: str, pass_mark) -> dict:
         "feedback": await decrypt_aes(getattr(row, "feedback", "") or "", enc),
         "graded_at": getattr(row, "graded_at", None),
         "submitted_at": getattr(row, "submitted_at", None),
+        "is_resubmission": int(row.attempt_no) > 1,
     }
 
 
@@ -5533,7 +5546,8 @@ async def api_submit_assessment(req, env, assessment_id: str):
     if any(s.status == "submitted" for s in previous):
         return err("Your previous submission is still waiting to be graded")
     limit = int(getattr(row, "max_attempts", 1) or 0)  # 0 = unlimited
-    if limit and len(previous) >= limit:
+    used = sum(1 for s in previous if s.status != "returned")  # a returned submission is free to revise
+    if limit and used >= limit:
         return err("You have used all attempts for this assessment")
 
     attempt_no = (max(int(s.attempt_no) for s in previous) if previous else 0) + 1
@@ -5607,9 +5621,12 @@ async def api_submit_assessment(req, env, assessment_id: str):
         return err("Could not save your submission — please try again", 500)
 
     if row.kind == "assignment":
+        revised = attempt_no > 1
         await _create_notification(
-            env, row.host_id, "info", "New Submission",
-            f"A learner submitted '{row.title}'.", related_id=row.activity_id, category="system",
+            env, row.host_id, "assessment_submitted",
+            "Revised submission" if revised else "New submission",
+            f"A learner {'resubmitted' if revised else 'submitted'} '{row.title}'.",
+            related_id=assessment_id, category="system",
         )
     return ok({
         "id": sub_id, "attempt_no": attempt_no, "status": cols["status"], "is_late": bool(is_late),
@@ -5629,6 +5646,11 @@ async def api_list_assessment_submissions(req, env, assessment_id: str):
     if not is_host:
         sql += " AND user_id=?"
         binds.append(user["id"])
+    else:
+        wanted = (parse_qs(urlparse(req.url).query).get("user_id") or [""])[0]
+        if wanted:
+            sql += " AND user_id=?"
+            binds.append(wanted)
     sql += " ORDER BY submitted_at DESC, attempt_no DESC LIMIT 200"
     res = await env.DB.prepare(sql).bind(*binds).all()
     enc = env.ENCRYPTION_KEY
@@ -5709,14 +5731,18 @@ async def api_download_submission_file(req, env, assessment_id: str, submission_
         },
     )
 
-
 async def api_grade_submission(req, env, submission_id: str):
-    """PATCH /api/submissions/:id/grade — host sets marks + feedback (assignments only)."""
+    """PATCH /api/submissions/:id/grade — action "grade" (default) or "return" for revision.
+
+    The learner is notified on the first grade, on a return, or when a re-grade flips pass/fail.
+    Editing marks/feedback without changing the outcome does not notify again.
+    """
     user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
     if not user:
         return err("Authentication required", 401)
     sub = await env.DB.prepare(
-        "SELECT s.id,s.user_id,s.max_score,a.kind,a.pass_mark,a.title,a.activity_id,act.host_id"
+        "SELECT s.id,s.user_id,s.assessment_id,s.status,s.percent,s.max_score,"
+        "a.kind,a.pass_mark,a.title,a.activity_id,act.host_id"
         " FROM assessment_submissions s"
         " JOIN assessments a ON a.id=s.assessment_id"
         " JOIN activities act ON act.id=a.activity_id WHERE s.id=?"
@@ -5731,36 +5757,65 @@ async def api_grade_submission(req, env, submission_id: str):
     body, bad_resp = await parse_json_object(req)
     if bad_resp:
         return bad_resp
+    action = _legacy_text(body.get("action") or "grade").strip()
+    if action not in ("grade", "return"):
+        return err("action must be grade or return")
+    if sub.status == "returned":
+        return err("This submission was already returned. Wait for the learner to resubmit.")
+
+    feedback = _legacy_text(body.get("feedback")).strip()
+    if len(feedback) > 5000:
+        return err("feedback must be at most 5000 characters")
+    enc_feedback = await encrypt_aes(feedback, env.ENCRYPTION_KEY) if feedback else ""
+
+    if action == "return":
+        if not feedback:
+            return err("Add feedback explaining what needs to be corrected")
+        try:
+            await env.DB.prepare(
+                "UPDATE assessment_submissions SET status='returned',score=NULL,percent=NULL,feedback=?,"
+                "graded_by=?,graded_at=datetime('now') WHERE id=?"
+            ).bind(enc_feedback, user["id"], submission_id).run()
+        except Exception as exc:
+            await capture_exception(exc, req, env, "api_grade_submission.return")
+            return err("Could not return the submission — please try again", 500)
+        await _create_notification(
+            env, sub.user_id, "assessment_returned", "Revision requested",
+            f"'{sub.title}' was returned for revision. Read the feedback and submit a corrected version "
+            "(this does not use up an attempt).",
+            related_id=sub.assessment_id, category="system",
+        )
+        return ok({"id": submission_id, "status": "returned", "notified": True}, "Returned for revision")
+
     max_score = int(sub.max_score or 100)
     score, bad = _bounded_int(body.get("score"), "score", 0, max_score)
     if bad:
         return bad
-    feedback = _legacy_text(body.get("feedback")).strip()
-    if len(feedback) > 5000:
-        return err("feedback must be at most 5000 characters")
-
     percent = round(score * 100 / max_score, 2)
+    passed = _is_pass(percent, sub.pass_mark)
+    was_graded = sub.status == "graded"
+    was_passed = _is_pass(getattr(sub, "percent", None), sub.pass_mark) if was_graded else None
+    notify = (not was_graded) or (was_passed != passed)
+
     try:
         await env.DB.prepare(
             "UPDATE assessment_submissions SET status='graded',score=?,percent=?,feedback=?,"
             "graded_by=?,graded_at=datetime('now') WHERE id=?"
-        ).bind(
-            score, percent, await encrypt_aes(feedback, env.ENCRYPTION_KEY) if feedback else "",
-            user["id"], submission_id,
-        ).run()
+        ).bind(score, percent, enc_feedback, user["id"], submission_id).run()
     except Exception as exc:
         await capture_exception(exc, req, env, "api_grade_submission")
         return err("Could not save the grade — please try again", 500)
 
-    passed = _is_pass(percent, sub.pass_mark)
-    await _create_notification(
-        env, sub.user_id, "success" if passed else "info", "Assignment graded",
-        f"'{sub.title}' was graded: {score}/{max_score} ({'passed' if passed else 'not passed'}).",
-        related_id=sub.activity_id, category="system",
-    )
-    return ok({"id": submission_id, "score": score, "max_score": max_score, "percent": percent, "passed": passed},
-              "Grade saved")
-
+    if notify:
+        await _create_notification(
+            env, sub.user_id, "assessment_graded", "Assignment graded",
+            f"'{sub.title}' was graded: {score}/{max_score} ({percent}%) — "
+            f"{'passed' if passed else 'not passed'}."
+            + (" Feedback is available." if feedback else ""),
+            related_id=sub.assessment_id, category="system",
+        )
+    return ok({"id": submission_id, "status": "graded", "score": score, "max_score": max_score,
+               "percent": percent, "passed": passed, "notified": notify}, "Grade saved")
 
 # --- Centralized completion / certificate eligibility -----------------------
 
@@ -5783,7 +5838,7 @@ async def compute_eligibility(env, activity_id: str, user_id: str) -> dict:
         if rows:
             placeholders = ",".join(["?"] * len(rows))
             sres = await env.DB.prepare(
-                "SELECT assessment_id,status,percent FROM assessment_submissions"
+                "SELECT assessment_id,attempt_no,status,percent FROM assessment_submissions"
                 f" WHERE user_id=? AND assessment_id IN ({placeholders})"
             ).bind(user_id, *[r.id for r in rows]).all()
             for s in sres.results or []:
@@ -5799,15 +5854,9 @@ async def compute_eligibility(env, activity_id: str, user_id: str) -> dict:
         graded = [s for s in subs if s.status == "graded"]
         best = max((float(s.percent or 0) for s in graded), default=None)
         limit = int(getattr(a, "max_attempts", 1) or 0)
-        attempts_left = None if limit == 0 else max(0, limit - len(subs))
-        if any(_is_pass(s.percent, a.pass_mark) for s in graded):
-            state = "passed"
-        elif any(s.status == "submitted" for s in subs):
-            state = "pending"
-        elif graded:
-            state = "failed"
-        else:
-            state = "not_started"
+        used = sum(1 for s in subs if s.status != "returned")  # returned work does not use an attempt
+        attempts_left = None if limit == 0 else max(0, limit - used)
+        state = _student_state(subs, a.pass_mark)
         mandatory = bool(getattr(a, "is_mandatory", 1))
         if mandatory:
             mandatory_total += 1
@@ -5817,6 +5866,8 @@ async def compute_eligibility(env, activity_id: str, user_id: str) -> dict:
                 blockers.append(f"Complete '{a.title}'")
             elif state == "pending":
                 blockers.append(f"'{a.title}' is waiting to be graded")
+            elif state == "returned":
+                blockers.append(f"Revise and resubmit '{a.title}' — your instructor returned it")
             elif attempts_left == 0:
                 blockers.append(f"'{a.title}' was not passed and no attempts are left — contact your instructor")
             else:
@@ -5824,7 +5875,7 @@ async def compute_eligibility(env, activity_id: str, user_id: str) -> dict:
         items.append({
             "assessment_id": a.id, "title": a.title, "kind": a.kind, "mandatory": mandatory,
             "state": state, "best_percent": best, "pass_mark": int(a.pass_mark or 0),
-            "attempts_used": len(subs), "attempts_left": attempts_left, "due_at": getattr(a, "due_at", None),
+            "attempts_used": used, "attempts_left": attempts_left, "due_at": getattr(a, "due_at", None),
         })
 
     enrolled = bool(enr) and enr.status != "cancelled"
@@ -5867,6 +5918,272 @@ async def api_activity_eligibility(req, env, activity_ref: str):
         "eligibility": await compute_eligibility(env, act.id, target),
     })
 
+# ---------------------------------------------------------------------------
+# Instructor analytics
+# ---------------------------------------------------------------------------
+
+_ROSTER_STATES = ("not_started", "pending", "passed", "failed", "returned")
+_ENROLLED_SQL = "e.status IN ('active','completed') AND e.user_id<>a.host_id"
+
+
+def _like_pattern(text: str) -> str:
+    cleaned = text.strip().lower()[:80]
+    cleaned = cleaned.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{cleaned}%"
+
+
+def _page_args(params, default_size: int = 10, max_size: int = 50):
+    return _query_int(params, "page", 1, 1, 100000), _query_int(params, "page_size", default_size, 1, max_size)
+
+
+def _pagination(page: int, size: int, total: int) -> dict:
+    return {"page": page, "page_size": size, "total": total, "total_pages": max(1, (total + size - 1) // size)}
+
+
+def _assessment_meta(a) -> dict:
+    is_assignment = a.kind == "assignment"
+    return {
+        "id": a.id, "kind": a.kind, "title": a.title,
+        "is_mandatory": bool(getattr(a, "is_mandatory", 1)),
+        "pass_mark": int(getattr(a, "pass_mark", 0) or 0),
+        "max_score": int(getattr(a, "max_score", 100) or 100) if is_assignment else None,
+        "max_attempts": int(getattr(a, "max_attempts", 1) or 0),
+        "due_at": getattr(a, "due_at", None),
+        "status": getattr(a, "status", "draft"),
+        "display_order": int(getattr(a, "display_order", 0) or 0),
+    }
+
+
+async def _stats_for_activity(env, act_id: str, host_id: str, assessments, only_id: Optional[str] = None) -> dict:
+    """Per-assessment counts for the enrolled learners of one activity. Two queries, no per-row lookups."""
+    enr = await env.DB.prepare(
+        "SELECT user_id FROM enrollments WHERE activity_id=? AND status IN ('active','completed')"
+        " AND user_id<>? LIMIT 5000"
+    ).bind(act_id, host_id).all()
+    enrolled = {r.user_id for r in (enr.results or [])}
+
+    sql = (
+        "SELECT s.assessment_id,s.user_id,s.attempt_no,s.status,s.percent,s.is_late"
+        " FROM assessment_submissions s JOIN assessments a ON a.id=s.assessment_id WHERE a.activity_id=?"
+    )
+    binds = [act_id]
+    if only_id:
+        sql += " AND s.assessment_id=?"
+        binds.append(only_id)
+    sres = await env.DB.prepare(sql + " LIMIT 20000").bind(*binds).all()
+
+    by = {}
+    for s in sres.results or []:
+        if s.user_id in enrolled:  # ignore learners who left or were removed
+            by.setdefault(s.assessment_id, {}).setdefault(s.user_id, []).append(s)
+
+    out = {}
+    for a in assessments:
+        users = by.get(a.id, {})
+        st = {
+            "enrolled": len(enrolled), "submitted_students": len(users),
+            "not_submitted": max(0, len(enrolled) - len(users)),
+            "total_submissions": 0, "awaiting_grading": 0, "graded": 0, "returned": 0, "late": 0,
+            "passed": 0, "failed": 0, "in_review": 0, "needs_revision": 0,
+        }
+        for subs in users.values():
+            for s in subs:
+                st["total_submissions"] += 1
+                if s.status == "submitted":
+                    st["awaiting_grading"] += 1
+                elif s.status == "graded":
+                    st["graded"] += 1
+                elif s.status == "returned":
+                    st["returned"] += 1
+                if getattr(s, "is_late", 0):
+                    st["late"] += 1
+            state = _student_state(subs, a.pass_mark)
+            if state == "passed":
+                st["passed"] += 1
+            elif state == "failed":
+                st["failed"] += 1
+            elif state == "pending":
+                st["in_review"] += 1
+            elif state == "returned":
+                st["needs_revision"] += 1
+        out[a.id] = st
+    return out
+
+
+_ACTIVITY_STAT_COLS = (
+    " (SELECT COUNT(*) FROM assessments x WHERE x.activity_id=a.id) AS assessments_total,"
+    " (SELECT COUNT(*) FROM assessments x WHERE x.activity_id=a.id AND x.status='published') AS assessments_published,"
+    " (SELECT COUNT(*) FROM assessments x WHERE x.activity_id=a.id AND x.status='published' AND x.is_mandatory=1) AS mandatory_total,"
+    " (SELECT COUNT(*) FROM enrollments e WHERE e.activity_id=a.id AND " + _ENROLLED_SQL + ") AS enrolled,"
+    " (SELECT COUNT(*) FROM assessment_submissions s JOIN assessments x ON x.id=s.assessment_id"
+    "   WHERE x.activity_id=a.id AND s.status='submitted') AS awaiting,"
+    " (SELECT COUNT(*) FROM assessment_submissions s JOIN assessments x ON x.id=s.assessment_id"
+    "   WHERE x.activity_id=a.id AND s.status='graded') AS graded,"
+    " (SELECT COUNT(*) FROM assessment_submissions s JOIN assessments x ON x.id=s.assessment_id"
+    "   WHERE x.activity_id=a.id AND s.status='returned') AS returned,"
+    " (SELECT COUNT(*) FROM assessment_submissions s JOIN assessments x ON x.id=s.assessment_id"
+    "   WHERE x.activity_id=a.id AND s.is_late=1) AS late,"
+    " (SELECT COUNT(DISTINCT s.assessment_id || ':' || s.user_id) FROM assessment_submissions s"
+    "   JOIN assessments x ON x.id=s.assessment_id WHERE x.activity_id=a.id AND x.status='published') AS submitted_pairs"
+)
+
+
+async def api_instructor_overview(req, env):
+    """GET /api/instructor/overview?q=&page=&page_size= — dashboard cards + paginated activity rows."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+    params = parse_qs(urlparse(req.url).query)
+    page, size = _page_args(params)
+    q = (params.get("q") or [""])[0].strip()
+
+    scope, scope_binds = ("1=1", []) if user.get("role") == "admin" else ("a.host_id=?", [user["id"]])
+    where, where_binds = scope, list(scope_binds)
+    if q:
+        where += " AND lower(a.title) LIKE ? ESCAPE '\\'"
+        where_binds.append(_like_pattern(q))
+
+    sub_join = " FROM assessment_submissions s JOIN assessments x ON x.id=s.assessment_id JOIN activities a ON a.id=x.activity_id"
+    try:
+        totals = await env.DB.prepare(
+            "SELECT"
+            f" (SELECT COUNT(*) FROM activities a WHERE {scope}) AS activities,"
+            f" (SELECT COUNT(*) FROM assessments x JOIN activities a ON a.id=x.activity_id WHERE {scope}) AS assessments,"
+            f" (SELECT COUNT(*) FROM enrollments e JOIN activities a ON a.id=e.activity_id WHERE {scope} AND {_ENROLLED_SQL}) AS enrollments,"
+            f" (SELECT COUNT(*){sub_join} WHERE {scope} AND s.status='submitted') AS awaiting,"
+            f" (SELECT COUNT(*){sub_join} WHERE {scope} AND s.status='graded') AS graded,"
+            f" (SELECT COUNT(*){sub_join} WHERE {scope} AND s.status='returned') AS returned,"
+            f" (SELECT COUNT(*){sub_join} WHERE {scope} AND s.is_late=1) AS late"
+        ).bind(*(scope_binds * 7)).first()
+        count_row = await env.DB.prepare(
+            "SELECT COUNT(*) AS cnt FROM activities a WHERE " + where
+        ).bind(*where_binds).first()
+        res = await env.DB.prepare(
+            "SELECT a.id,a.title,a.slug,a.status,a.created_at," + _ACTIVITY_STAT_COLS +
+            " FROM activities a WHERE " + where +
+            " ORDER BY awaiting DESC, a.created_at DESC LIMIT ? OFFSET ?"
+        ).bind(*where_binds, size, (page - 1) * size).all()
+    except Exception as exc:
+        if _is_no_such_table_error(exc):
+            return json_resp({"totals": {}, "activities": [], "pagination": _pagination(1, size, 0)})
+        raise
+
+    activities = []
+    for r in res.results or []:
+        published = int(r.assessments_published or 0)
+        enrolled = int(r.enrolled or 0)
+        activities.append({
+            "id": r.id, "title": r.title, "slug": getattr(r, "slug", "") or "", "status": r.status,
+            "assessments_total": int(r.assessments_total or 0), "assessments_published": published,
+            "mandatory_total": int(r.mandatory_total or 0), "enrolled": enrolled,
+            "awaiting_grading": int(r.awaiting or 0), "graded": int(r.graded or 0),
+            "returned": int(r.returned or 0), "late": int(r.late or 0),
+            "submitted_pairs": int(r.submitted_pairs or 0), "expected_submissions": enrolled * published,
+        })
+    total = int(getattr(count_row, "cnt", 0) or 0)
+    t = totals
+    return json_resp({
+        "totals": {k: int(getattr(t, k, 0) or 0) for k in
+                   ("activities", "assessments", "enrollments", "awaiting", "graded", "returned", "late")},
+        "activities": activities,
+        "pagination": _pagination(page, size, total),
+    })
+
+
+async def api_activity_assessment_stats(req, env, activity_ref: str):
+    """GET /api/activities/:id/assessment-stats — every assessment of an activity with its stats."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    act, error_resp = await _require_activity_host(env, user, activity_ref)
+    if error_resp:
+        return error_resp
+    res = await env.DB.prepare(
+        "SELECT id,kind,title,is_mandatory,pass_mark,max_score,max_attempts,due_at,status,display_order"
+        " FROM assessments WHERE activity_id=? ORDER BY display_order ASC, created_at ASC LIMIT 100"
+    ).bind(act.id).all()
+    rows = list(res.results or [])
+    stats = await _stats_for_activity(env, act.id, act.host_id, rows) if rows else {}
+    return json_resp({
+        "activity_id": act.id,
+        "assessments": [dict(_assessment_meta(a), stats=stats.get(a.id)) for a in rows],
+    })
+
+
+async def api_assessment_analytics(req, env, assessment_id: str):
+    """GET /api/assessments/:id/analytics — the full per-assignment analytics view."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    row, _h, error_resp = await _assessment_access(env, user, assessment_id, require_host=True)
+    if error_resp:
+        return error_resp
+    act = await env.DB.prepare("SELECT id,title,slug FROM activities WHERE id=?").bind(row.activity_id).first()
+    stats = await _stats_for_activity(env, row.activity_id, row.host_id, [row], only_id=assessment_id)
+    return json_resp({
+        "assessment": _assessment_meta(row),
+        "activity": {"id": row.activity_id, "title": getattr(act, "title", ""), "slug": getattr(act, "slug", "") or ""},
+        "stats": stats.get(row.id),
+    })
+
+
+async def api_assessment_roster(req, env, assessment_id: str):
+    """GET /api/assessments/:id/roster?state=&q=&page=&page_size= — one row per enrolled learner."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    row, _h, error_resp = await _assessment_access(env, user, assessment_id, require_host=True)
+    if error_resp:
+        return error_resp
+    params = parse_qs(urlparse(req.url).query)
+    page, size = _page_args(params)
+    state_filter = (params.get("state") or [""])[0]
+    needle = (params.get("q") or [""])[0].strip().lower()
+    enc = env.ENCRYPTION_KEY
+
+    enr = await env.DB.prepare(
+        "SELECT e.user_id,u.name AS name_enc FROM enrollments e JOIN users u ON u.id=e.user_id"
+        " WHERE e.activity_id=? AND e.status IN ('active','completed') AND e.user_id<>? LIMIT 2000"
+    ).bind(row.activity_id, row.host_id).all()
+    sres = await env.DB.prepare(
+        "SELECT id,user_id,attempt_no,status,score,max_score,percent,is_late,submitted_at,graded_at"
+        " FROM assessment_submissions WHERE assessment_id=? ORDER BY attempt_no ASC LIMIT 20000"
+    ).bind(assessment_id).all()
+    by_user = {}
+    for s in sres.results or []:
+        by_user.setdefault(s.user_id, []).append(s)
+
+    limit = int(getattr(row, "max_attempts", 1) or 0)
+    students = []
+    for e in enr.results or []:
+        name = await decrypt_aes(e.name_enc or "", enc)
+        if not name or name == "[decryption error]":
+            name = "Learner"
+        if needle and needle not in name.lower():
+            continue
+        subs = by_user.get(e.user_id, [])
+        state = _student_state(subs, row.pass_mark)
+        if state_filter in _ROSTER_STATES and state != state_filter:
+            continue
+        latest = subs[-1] if subs else None
+        used = sum(1 for s in subs if s.status != "returned")
+        students.append({
+            "user_id": e.user_id, "learner_name": name, "state": state,
+            "attempts_used": used, "attempts_left": None if limit == 0 else max(0, limit - used),
+            "latest_submission_id": latest.id if latest else None,
+            "latest_status": latest.status if latest else None,
+            "score": getattr(latest, "score", None) if latest else None,
+            "max_score": getattr(latest, "max_score", None) if latest else None,
+            "percent": getattr(latest, "percent", None) if latest else None,
+            "is_late": bool(getattr(latest, "is_late", 0)) if latest else False,
+            "is_resubmission": bool(latest and int(latest.attempt_no) > 1),
+            "submitted_at": getattr(latest, "submitted_at", None) if latest else None,
+            "graded_at": getattr(latest, "graded_at", None) if latest else None,
+        })
+    order = {"pending": 0, "returned": 1, "failed": 2, "not_started": 3, "passed": 4}
+    students.sort(key=lambda s: (order[s["state"]], s["learner_name"].lower()))
+    total = len(students)
+    start = (page - 1) * size
+    return json_resp({
+        "assessment_id": assessment_id,
+        "students": students[start:start + size],
+        "pagination": _pagination(page, size, total),
+        **_pagination(page, size, total),
+    })
 
 LEGACY_FEATURE_GROUPS = {
     "community": {
@@ -10067,6 +10384,21 @@ async def _dispatch(request, env):
             return err("Failed to connect to presence channel", 500)
 
     if path.startswith("/api/"):
+        if path == "/api/instructor/overview" and method == "GET":
+            return await api_instructor_overview(request, env)
+
+        m_act_stats = re.fullmatch(r"/api/activities/([A-Za-z0-9_-]+)/assessment-stats", path)
+        if m_act_stats and method == "GET":
+            return await api_activity_assessment_stats(request, env, m_act_stats.group(1))
+
+        m_assess_an = re.fullmatch(r"/api/assessments/([A-Za-z0-9_-]+)/analytics", path)
+        if m_assess_an and method == "GET":
+            return await api_assessment_analytics(request, env, m_assess_an.group(1))
+
+        m_assess_roster = re.fullmatch(r"/api/assessments/([A-Za-z0-9_-]+)/roster", path)
+        if m_assess_roster and method == "GET":
+            return await api_assessment_roster(request, env, m_assess_roster.group(1))
+    
         if path == "/api/init" and method == "POST":
             try:
                 await init_db(env)
@@ -10568,6 +10900,14 @@ async def _on_activity_tags_updated(env, p: dict) -> None:
             related_id=p["activity_id"], category="system", skip_pref_check=True,
         )
 
+def _notification_link(type_: str, related_id) -> Optional[str]:
+    if not related_id:
+        return None
+    if type_ in ("assessment_graded", "assessment_returned"):
+        return "/assessment?id=" + quote(str(related_id), safe="")
+    if type_ == "assessment_submitted":
+        return "/grading?assessment=" + quote(str(related_id), safe="")
+    return None
 
 async def _create_notification(env, user_id: str, type_: str, title: str,
                                 message: str, related_id: Optional[str] = None,
@@ -10661,6 +11001,7 @@ async def api_list_notifications(req, env):
             "is_read":    bool(r.is_read),
             "related_id": r.related_id,
             "created_at": r.created_at,
+            "link": _notification_link(r.type, r.related_id),
         })
 
     unread_count = await env.DB.prepare(

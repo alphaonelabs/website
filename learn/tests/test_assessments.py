@@ -420,6 +420,11 @@ class TestRouting:
         ("PATCH", "/api/submissions/s-1/grade"),
         ("GET", "/api/activities/act-1/submissions"),
         ("GET", "/api/activities/act-1/eligibility"),
+
+        ("GET", "/api/instructor/overview"),
+        ("GET", "/api/activities/act-1/assessment-stats"),
+        ("GET", "/api/assessments/as-1/analytics"),
+        ("GET", "/api/assessments/as-1/roster"),
     ])
     async def test_routes_exist_and_require_auth(self, method, path):
         req = MockRequest(
@@ -501,13 +506,45 @@ class TestSubmit:
         data = _parse(r)["data"]
         assert data["percent"] == 50.0 and data["passed"] is True
 
+    async def test_returned_submission_does_not_use_an_attempt(self, r2_put):
+        returned = MockRow(attempt_no=1, status="returned", percent=None)
+        env = self._env(
+            make_stmt(all_results=[returned]),
+            make_stmt(),
+            row=_assessment_row(max_attempts=1),
+        )
+        r = await worker.api_submit_assessment(
+            self._req(
+                {"file_name": "a.pdf", "file_data": _b64(b"%PDF-1")},
+                self._learner(),
+            ),
+            env,
+            "as-1",
+        )
+        assert r.status == 200 and _parse(r)["data"]["attempt_no"] == 2
 
 class TestGrade:
-    SUB = MockRow(id="sub-1", user_id="learner", max_score=100, kind="assignment",
-                  pass_mark=60, title="Essay", activity_id="act-1", host_id="host-1")
+    SUB = MockRow(
+        id="sub-1",
+        user_id="learner",
+        assessment_id="as-1",
+        status="submitted",
+        percent=None,
+        max_score=100,
+        kind="assignment",
+        pass_mark=60,
+        title="Essay",
+        activity_id="act-1",
+        host_id="host-1",
+    )
 
     def _req(self, payload, token):
-        return json_request("/api/submissions/sub-1/grade", payload, headers=_auth(token), method="PATCH")
+        return json_request(
+            "/api/submissions/sub-1/grade",
+            payload,
+            headers=_auth(token),
+            method="PATCH",
+        )
 
     async def test_host_grades(self):
         update = make_stmt()
@@ -602,6 +639,15 @@ class TestEligibility:
         r = await worker.compute_eligibility(env, "act-1", "u")
         assert r["eligible"] is False and r["blockers"][0].startswith("Not enrolled")
 
+    async def test_returned_blocks_and_asks_for_revision(self):
+        r = await worker.compute_eligibility(
+            _elig_env([_a()], [_s("returned")]),
+            "act-1",
+            "u",
+        )
+        assert not r["eligible"] and r["assessments"][0]["state"] == "returned"
+        assert "Revise" in r["blockers"][0]
+
 
 class TestCertificateGate:
     async def test_certificate_refused_when_not_eligible(self):
@@ -618,3 +664,103 @@ class TestCertificateGate:
                           headers=_auth(_token(uid="learner", role="member")))
         r = await worker.api_generate_certificate(req, env, "enr-1")
         assert r.status == 400 and _parse(r)["code"] == "not_eligible"
+
+def _sub_row(**over):
+    base = dict(id="sub-1", user_id="learner", assessment_id="as-1", status="submitted", percent=None,
+                max_score=100, kind="assignment", pass_mark=60, title="Essay", activity_id="act-1",
+                host_id="host-1")
+    base.update(over)
+    return MockRow(**base)
+
+
+def _notified(db):
+    return any("INSERT INTO notifications" in sql for sql in db.sqls)
+
+
+def _st(status, percent=None, attempt=1):
+    return MockRow(status=status, percent=percent, attempt_no=attempt)
+
+
+class TestStudentState:
+    def test_states(self):
+        f = worker._student_state
+        assert f([], 60) == "not_started"
+        assert f([_st("submitted")], 60) == "pending"
+        assert f([_st("graded", 80.0)], 60) == "passed"
+        assert f([_st("graded", 20.0)], 60) == "failed"
+        assert f([_st("graded", 20.0), _st("returned", None, 2)], 60) == "returned"
+        assert f([_st("returned"), _st("submitted", None, 2)], 60) == "pending"
+
+
+class TestGradeLifecycle:
+    def _req(self, payload):
+        return json_request("/api/submissions/sub-1/grade", payload, headers=_auth(_token()), method="PATCH")
+
+    async def _run(self, payload, **over):
+        db = RecordingDB([make_stmt(first=_sub_row(**over))])
+        r = await worker.api_grade_submission(self._req(payload), make_env(db=db), "sub-1")
+        return r, db
+
+    async def test_first_grade_notifies(self):
+        r, db = await self._run({"score": 80, "feedback": "Nice"})
+        assert r.status == 200 and _parse(r)["data"]["notified"] is True and _notified(db)
+
+    async def test_editing_a_grade_does_not_notify_again(self):
+        r, db = await self._run({"score": 85}, status="graded", percent=80.0)
+        assert r.status == 200 and _parse(r)["data"]["notified"] is False and not _notified(db)
+
+    async def test_outcome_flip_notifies(self):
+        r, db = await self._run({"score": 90}, status="graded", percent=40.0)
+        assert _parse(r)["data"]["notified"] is True and _notified(db)
+
+    async def test_return_requires_feedback(self):
+        r, db = await self._run({"action": "return"})
+        assert r.status == 400 and not _notified(db)
+
+    async def test_return_notifies_and_sets_status(self):
+        r, db = await self._run({"action": "return", "feedback": "Fix section 2"})
+        assert r.status == 200 and _parse(r)["data"]["status"] == "returned" and _notified(db)
+        assert any("status='returned'" in sql for sql in db.sqls)
+
+    async def test_returned_submission_cannot_be_graded(self):
+        r, _ = await self._run({"score": 50}, status="returned")
+        assert r.status == 400
+
+    async def test_unknown_action_rejected(self):
+        r, _ = await self._run({"action": "delete"})
+        assert r.status == 400
+
+class TestAnalytics:
+    async def test_stats_counts(self):
+        a = MockRow(id="as-1", pass_mark=60)
+        enrolled = [MockRow(user_id=u) for u in ("u1", "u2", "u3", "u4", "u5")]
+        mk = lambda uid, status, pct=None, late=0: MockRow(
+            assessment_id="as-1", user_id=uid, attempt_no=1, status=status, percent=pct, is_late=late)
+        subs = [mk("u1", "graded", 80.0), mk("u2", "graded", 20.0, 1), mk("u3", "submitted"), mk("u9", "graded", 90.0)]
+        env = make_env(db=MockDB([make_stmt(all_results=enrolled), make_stmt(all_results=subs)]))
+        s = (await worker._stats_for_activity(env, "act-1", "host-1", [a]))["as-1"]
+        assert s["enrolled"] == 5 and s["submitted_students"] == 3 and s["not_submitted"] == 2
+        assert s["awaiting_grading"] == 1 and s["graded"] == 2 and s["late"] == 1
+        assert s["passed"] == 1 and s["failed"] == 1 and s["in_review"] == 1   # u9 is not enrolled: ignored
+
+    async def test_overview_requires_auth(self):
+        req = MockRequest(method="GET", url="http://localhost/api/instructor/overview", headers={})
+        assert (await worker.api_instructor_overview(req, make_env())).status == 401
+
+    async def test_roster_forbidden_for_learner(self):
+        env = make_env(db=MockDB([make_stmt(first=_assessment_row())]))
+        req = MockRequest(method="GET", url="http://localhost/api/assessments/as-1/roster",
+                          headers=_auth(_token(uid="learner", role="member")))
+        assert (await worker.api_assessment_roster(req, env, "as-1")).status == 403
+
+    async def test_roster_filters_by_state(self):
+        enrolled = [MockRow(user_id="u1", name_enc=_enc("Ada")), MockRow(user_id="u2", name_enc=_enc("Bob"))]
+        subs = [MockRow(id="s1", user_id="u1", attempt_no=1, status="submitted", score=None, max_score=100,
+                        percent=None, is_late=1, submitted_at="2030-01-01 10:00:00", graded_at=None)]
+        env = make_env(db=MockDB([make_stmt(first=_assessment_row()), make_stmt(all_results=enrolled),
+                                  make_stmt(all_results=subs)]))
+        req = MockRequest(method="GET", url="http://localhost/api/assessments/as-1/roster?state=pending",
+                          headers=_auth(_token()))
+        data = _parse(await worker.api_assessment_roster(req, env, "as-1"))
+        assert data["pagination"]["total"] == 1 and data["students"][0]["learner_name"] == "Ada"
+        assert data["students"][0]["is_late"] is True
