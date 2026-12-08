@@ -68,7 +68,8 @@ persist = true
 head_sampling_rate = 1
 
 [build]
-command = "bash migrate.sh"
+command = "cp ../design-system/chrome.js public/js/a1-chrome.js && bash migrate.sh"
+watch_dir = ["src", "../design-system"]
 
 [triggers]
 crons = ["0 13 * * *"]

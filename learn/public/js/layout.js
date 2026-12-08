@@ -340,12 +340,19 @@ async function refreshCartBadge() {
 window.refreshCartBadge = refreshCartBadge;
 
 // ── Mobile menu toggle ────────────────────────────────────────────────
-window.toggleMobileMenu = function () {
+function toggleMobileMenu() {
     const menu = document.getElementById('mobile-menu');
     if (!menu) return;
-    menu.classList.toggle('hidden');
-    document.body.classList.toggle('overflow-hidden');
-};
+    const open = !menu.classList.toggle('hidden');
+    const button = document.querySelector('[aria-controls="mobile-menu"]');
+    button?.setAttribute('aria-expanded', String(open));
+    button?.setAttribute('aria-label', open ? 'Close menu' : 'Open menu');
+}
+
+matchMedia('(min-width: 1280px)').addEventListener('change', (event) => {
+    const menu = document.getElementById('mobile-menu');
+    if (event.matches && menu && !menu.classList.contains('hidden')) toggleMobileMenu();
+});
 
 // ── Accordion toggle ──────────────────────────────────────────────────
 window.toggleAccordion = function (accordionId) {
@@ -358,11 +365,17 @@ window.toggleAccordion = function (accordionId) {
 
 // ── Click outside handlers ────────────────────────────────────────────
 document.addEventListener('click', (event) => {
+    if (!(event.target instanceof Element)) return;
     const menu = document.getElementById('mobile-menu');
     const menuBtn = event.target.closest('[onclick="toggleMobileMenu()"]');
     const menuContent = event.target.closest('.mobile-menu-content');
     if (menu && !menu.classList.contains('hidden') && !menuBtn && !menuContent) {
         window.toggleMobileMenu();
+    }
+
+    // Keep the navbar panels from overlapping when opening Sites from search.
+    if (event.target.closest('a1-sites')) {
+        document.querySelector('.a1n__search[open]')?.removeAttribute('open');
     }
 
     // Close profile dropdown when clicking outside
