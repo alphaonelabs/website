@@ -35,25 +35,24 @@ Static HTML pages (public/) are served via Workers Sites (KV binding).
 """
 
 import base64
-import html as _html
 import datetime
 import hashlib
 import hmac as _hmac
+import html as _html
 import json
 import os
 import re
 import time
 import traceback
+import uuid
 from types import SimpleNamespace
 from typing import Any, Dict, Optional
-from urllib.parse import urlparse, parse_qs, urlencode, quote, unquote
-
-from workers import Response, DurableObject
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
 import js
-from pyodide.ffi import to_js
 from js import WebSocketPair, WebSocketRequestResponsePair
-import uuid
+from pyodide.ffi import to_js
+from workers import DurableObject, Response
 
 _SENTRY_INITIALIZED = False
 _SENTRY_DSN: str = ""

@@ -2,7 +2,6 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
-
 from tests.helpers import load_worker
 
 worker = load_worker()
