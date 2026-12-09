@@ -1,0 +1,14 @@
+.a1-back-to-top {
+  position: fixed;
+  z-index: 20;
+  right: max(16px, env(safe-area-inset-right));
+  bottom: max(16px, env(safe-area-inset-bottom));
+  width: 44px;
+  padding: 0;
+}
+
+.a1-back-to-top[hidden] { display: none; }
+
+@media print {
+  .a1-back-to-top { display: none; }
+}
