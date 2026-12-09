@@ -260,22 +260,30 @@ class UIController {
             }
         });
         
+        const isEditingText = (target) =>
+            Boolean(target && typeof target.closest === 'function' &&
+                target.closest('input, textarea, select, [contenteditable]'));
+
         // Keyboard shortcuts
         document.addEventListener('keydown', (e) => {
+            if (isEditingText(e.target)) {
+                return;
+            }
+
             // Delete/Backspace
-            if ((e.key === 'Delete' || e.key === 'Backspace') && 
-                e.target.tagName !== 'INPUT' && e.target.tagName !== 'TEXTAREA') {
+            if (e.key === 'Delete' || e.key === 'Backspace') {
                 if (this.state.selectedElementId) {
                     this.state.deleteElement(this.state.selectedElementId);
                 }
             }
-            
+
             // Undo/Redo
-            if ((e.ctrlKey || e.metaKey) && e.key === 'z' && !e.shiftKey) {
+            const key = e.key.toLowerCase();
+            if ((e.ctrlKey || e.metaKey) && key === 'z' && !e.shiftKey) {
                 e.preventDefault();
                 this.state.undo();
             }
-            if ((e.ctrlKey || e.metaKey) && (e.key === 'y' || (e.shiftKey && e.key === 'z'))) {
+            if ((e.ctrlKey || e.metaKey) && (key === 'y' || (e.shiftKey && key === 'z'))) {
                 e.preventDefault();
                 this.state.redo();
             }
