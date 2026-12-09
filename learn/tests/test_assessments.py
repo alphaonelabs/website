@@ -262,13 +262,15 @@ class TestDeleteAssessment:
             make_stmt(), make_stmt(), make_stmt(),
         ]
         db = RecordingDB(stmts)
+        db.batch = AsyncMock()
         env = make_env(db=db)
         env.ASSESSMENT_BUCKET = bucket
         r = await worker.api_delete_assessment(self._req(_token()), env, "as-1")
         assert r.status == 200
+        db.batch.assert_awaited_once()
+        assert len(db.batch.await_args.args[0]) == 3
         idx = next(i for i, s in enumerate(db.sqls) if s.startswith("DELETE FROM assessments WHERE id=?"))
         stmts[idx].bind.assert_called_with("as-1")
-        stmts[idx].bind.return_value.run.assert_awaited_once()
         bucket.delete.assert_awaited_once_with("assessments/as-1/k1")
 
     async def test_learner_cannot_delete(self):
@@ -796,6 +798,15 @@ class TestGradeLifecycle:
     async def test_unknown_action_rejected(self):
         r, _ = await self._run({"action": "delete"})
         assert r.status == 400
+
+    async def test_regrade_with_same_outcome_does_not_notify(self):
+        r, db = await self._run(
+            {"score": 90},
+            status="graded", percent=80.0, graded_at="2030-01-01 10:00:00",
+        )
+        assert r.status == 200
+        assert _parse(r)["data"]["notification"] == "not_needed"
+        assert not _notified(db)
 
 class TestAnalytics:
     async def test_stats_counts(self):

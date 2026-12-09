@@ -3249,6 +3249,15 @@ def _rows_changed(result):
 
     return getattr(meta, "changes", None) if meta is not None else None
 
+async def _mark_enrollment_completed(env, request, enrollment_id: str):
+    """Idempotent. Never fails the request: the certificate already exists."""
+    try:
+        await env.DB.prepare(
+            "UPDATE enrollments SET status='completed' WHERE id=? AND status<>'completed'"
+        ).bind(enrollment_id).run()
+    except Exception as exc:
+        await capture_exception(exc, request, env, "api_generate_certificate.complete")
+
 async def api_generate_certificate(request, env, target_id):
     user = verify_token(request.headers.get("Authorization"), env.JWT_SECRET)
     if not user:
@@ -3282,6 +3291,8 @@ async def api_generate_certificate(request, env, target_id):
         "SELECT id FROM certificates WHERE enrollment_id = ?"
     ).bind(enrollment_id).first()
     if existing:
+        if enrollment.status != "completed":
+            await _mark_enrollment_completed(env, request, enrollment_id)
         return ok({"uuid": existing.id, "url": "/certificate.html?uuid=" + existing.id})
 
     eligibility = await compute_eligibility(env, enrollment.activity_id, enrollment.user_id)
@@ -3300,8 +3311,15 @@ async def api_generate_certificate(request, env, target_id):
         existing_after = await env.DB.prepare(
             "SELECT id FROM certificates WHERE enrollment_id = ?"
         ).bind(enrollment_id).first()
+
         if existing_after:
-            return ok({"uuid": existing_after.id, "url": "/certificate.html?uuid=" + existing_after.id})
+            if enrollment.status != "completed":
+                await _mark_enrollment_completed(env, request, enrollment_id)
+            return ok({
+                "uuid": existing_after.id,
+                "url": "/certificate.html?uuid=" + existing_after.id,
+            })
+
         await capture_exception(exc, request, env, "api_generate_certificate.insert")
         return err("Failed to generate certificate", 500)
 
@@ -3311,8 +3329,7 @@ async def api_generate_certificate(request, env, target_id):
             "code": "not_eligible",
         }, 409)
 
-    if enrollment.status != "completed":
-        await env.DB.prepare("UPDATE enrollments SET status='completed' WHERE id=?").bind(enrollment_id).run()
+    await _mark_enrollment_completed(env, request, enrollment_id)
 
     await _create_notification(
         env, enrollment.user_id, "certificate_issued", "Certificate Issued",
@@ -5287,16 +5304,27 @@ async def api_delete_assessment(req, env, assessment_id: str):
         sub_files = await env.DB.prepare(
             "SELECT r2_key FROM assessment_submissions WHERE assessment_id=? AND r2_key IS NOT NULL"
         ).bind(assessment_id).all()
-        await env.DB.prepare("DELETE FROM assessment_resources WHERE assessment_id=?").bind(assessment_id).run()
-        await env.DB.prepare("DELETE FROM assessment_submissions WHERE assessment_id=?").bind(assessment_id).run()
-        await env.DB.prepare("DELETE FROM assessments WHERE id=?").bind(assessment_id).run()
+        await env.DB.batch([
+            env.DB.prepare(
+                "DELETE FROM assessment_resources WHERE assessment_id=?"
+            ).bind(assessment_id),
+            env.DB.prepare(
+                "DELETE FROM assessment_submissions WHERE assessment_id=?"
+            ).bind(assessment_id),
+            env.DB.prepare(
+                "DELETE FROM assessments WHERE id=?"
+            ).bind(assessment_id),
+        ])
     except Exception as exc:
         await capture_exception(exc, req, env, "api_delete_assessment")
         return err("Could not delete assessment — please try again", 500)
     bucket = _assessment_bucket(env)
     if bucket:
         for f in list(files.results or []) + list(sub_files.results or []):
-            await _r2_delete(bucket, f.r2_key)
+            try:
+                await _r2_delete(bucket, f.r2_key)
+            except Exception as exc:
+                await capture_exception(exc, req, env, "api_delete_assessment.r2")
     return ok(None, "Assessment deleted")
 
 
@@ -6209,7 +6237,7 @@ async def api_assessment_analytics(req, env, assessment_id: str):
         "activity": {"id": row.activity_id, "title": getattr(act, "title", ""), "slug": getattr(act, "slug", "") or ""},
         "stats": stats.get(row.id),
     })
-async def _roster_students(env, row, needle: str = "", state_filter: str = "", strict: bool = False) -> list:
+async def _roster_students(env, row, needle: str = "", state_filter: str = "") -> list:
     """One entry per enrolled learner, sorted for review. Shared by the roster API and the CSV export."""
     enc = env.ENCRYPTION_KEY
     enr = await env.DB.prepare(
@@ -6222,9 +6250,8 @@ async def _roster_students(env, row, needle: str = "", state_filter: str = "", s
     ).bind(row.id, _EXPORT_MAX_SUBMISSIONS + 1).all()
     enr_rows = list(enr.results or [])
     sub_rows = list(sres.results or [])
-    if strict and (len(enr_rows) > _EXPORT_MAX_LEARNERS or len(sub_rows) > _EXPORT_MAX_SUBMISSIONS):
+    if len(enr_rows) > _EXPORT_MAX_LEARNERS or len(sub_rows) > _EXPORT_MAX_SUBMISSIONS:
         raise _ExportTooLarge(_EXPORT_TOO_LARGE_MSG)
-    enr_rows, sub_rows = enr_rows[:_EXPORT_MAX_LEARNERS], sub_rows[:_EXPORT_MAX_SUBMISSIONS]
     by_user = {}
     for s in sub_rows:
         by_user.setdefault(s.user_id, []).append(s)
@@ -6271,7 +6298,11 @@ async def api_assessment_roster(req, env, assessment_id: str):
     state_filter = (params.get("state") or [""])[0]
     needle = (params.get("q") or [""])[0].strip().lower()
 
-    students = await _roster_students(env, row, needle, state_filter)
+    try:
+        students = await _roster_students(env, row, needle, state_filter)
+    except _ExportTooLarge:
+        return err(
+            "This assessment has too many learners or submissions to list. Contact an administrator.",400)
     start = (page - 1) * size
     return json_resp({
         "assessment_id": assessment_id,
@@ -6291,7 +6322,7 @@ async def api_export_assessment_csv(req, env, assessment_id: str):
     needle = (params.get("q") or [""])[0].strip().lower()
 
     try:
-        students = await _roster_students(env, row, needle, state_filter, strict=True)
+        students = await _roster_students(env, row, needle, state_filter)
     except _ExportTooLarge as exc:
         return err(str(exc))
     header = ["Learner", "Status", "Attempts used", "Latest attempt", "Marks", "Max marks",

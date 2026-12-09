@@ -181,15 +181,18 @@
       document.getElementById('notif-list').addEventListener('click', (e) => {
       const openLink = e.target.closest('[data-open]');
       if (openLink) {
-        // Let the browser navigate; mark read in the background.
         fetch(`${API}/api/notifications/${encodeURIComponent(openLink.getAttribute('data-open'))}/read`, {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${token}` },
-          keepalive: true,
-        });
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        keepalive: true,
+      }).then((res) => {
+        if (!res.ok) return;
         localStorage.removeItem(CACHE_KEY);
-        return;
-      }
+        offset = 0;
+        loadNotifications(true);   // drops it from "Unread", marks it read in "All"
+      }).catch(() => { /* navigation may cancel this; harmless */ });
+      return;
+    }
 
       const readBtn = e.target.closest('[data-mark-read]');
       if (readBtn) {

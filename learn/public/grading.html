@@ -36,6 +36,7 @@
   // does nothing if the route has changed by the time it finishes.
   let routeGen = 0;
   const stale = function (g) { return g !== routeGen; };
+  let overviewSeq = 0, rosterSeq = 0;
 
   const $ = function (id) { return document.getElementById(id); };
   const esc = function (v) {
@@ -155,7 +156,7 @@
       '<p class="text-sm text-gray-500 dark:text-gray-400 mb-6">Submissions and grading progress across your activities.</p>' +
       '<div id="ov-cards">' + skeleton(1) + '</div>' +
       '<div class="flex flex-wrap gap-3 mb-4"><label class="sr-only" for="ov-q">Search activities</label>' +
-      '<input id="ov-q" type="search" placeholder="Search activities" value="' + esc(ui.q) + '" class="' + INPUT + ' w-full sm:w-72"></div>' +
+      '<input id="ov-q" type="search" maxlength="80" placeholder="Search activities" class="' + INPUT + ' w-full sm:w-64"></div>' +
       '<div id="ov-list">' + skeleton(3) + '</div>';
     $('ov-q').addEventListener('input', debounce(function (e) { ui.q = e.target.value.trim(); ui.page = 1; loadOverview(); }, 300));
     reload = loadOverview;
@@ -163,13 +164,13 @@
   }
 
   async function loadOverview() {
-    const g = routeGen;
+    const g = routeGen, s = ++overviewSeq;
     const list = $('ov-list');
     try {
       const qs = new URLSearchParams({ page: ui.page, page_size: 10 });
       if (ui.q) qs.set('q', ui.q);
       const d = await api('/api/instructor/overview?' + qs.toString());
-      if (stale(g)) return;
+      if (stale(g)|| s !== overviewSeq) return;
       const t = d.totals || {};
       $('ov-cards').innerHTML = statGrid([
         statCard('Activities', t.activities || 0, 'fa-layer-group'),
@@ -196,7 +197,9 @@
           bar('Grading progress', a.graded, a.graded + a.awaiting_grading, 'bg-green-500') + '</div></article>';
       }).join('') + '</div>' + pager(d.pagination);
     } catch (err) {
-      if (!stale(g)) list.innerHTML = errorState(err.message);
+       if (!stale(g) && s === overviewSeq) {
+        list.innerHTML = errorState(err.message);
+      }
     }
   }
 
@@ -229,7 +232,7 @@
           statCard('Late submissions', sum('late'), 'fa-clock', 'text-red-500')
         ]) +
         '<div class="flex flex-wrap gap-3 mb-4">' +
-        '<label class="sr-only" for="ac-q">Search assessments</label><input id="ac-q" type="search" placeholder="Search assessments" class="' + INPUT + ' w-full sm:w-64">' +
+        '<label class="sr-only" for="ac-q">Search assessments</label><input id="ac-q" type="search" maxlength="80" placeholder="Search assessments" class="' + INPUT + ' w-full sm:w-64">' +
         '<label class="sr-only" for="ac-kind">Type</label><select id="ac-kind" class="' + INPUT + '"><option value="">All types</option><option value="assignment">Assignments</option><option value="quiz">Quizzes</option></select>' +
         '<label class="sr-only" for="ac-status">Status</label><select id="ac-status" class="' + INPUT + '"><option value="">Any status</option><option value="published">Published</option><option value="draft">Draft</option></select></div>' +
         '<div id="ac-list"></div>';
@@ -323,37 +326,52 @@
       view.innerHTML = errorState(err.message);
     }
   }
+  
+async function loadRoster(actId, aid, kind) {
+  const g = routeGen, s = ++rosterSeq;
+  const list = $('ro-list');
+  if (!list || stale(g)) return;
 
-  async function loadRoster(actId, aid, kind) {
-    const g = routeGen;
-    const list = $('ro-list');
-    if (!list) return;
-    try {
-      const qs = new URLSearchParams({ page: ui.page, page_size: 10 });
-      if (ui.q) qs.set('q', ui.q);
-      if (ui.state) qs.set('state', ui.state);
-      const d = await api('/api/assessments/' + encodeURIComponent(aid) + '/roster?' + qs.toString());
-      if (stale(g)) return;
-      if (!d.students.length) { list.innerHTML = empty(ui.q || ui.state ? 'No students match your filters.' : 'No students are enrolled yet.'); return; }
-      list.innerHTML = '<div class="overflow-x-auto ' + PANEL + '"><table class="min-w-full text-sm"><thead class="text-left text-xs uppercase tracking-wide text-gray-500 dark:text-gray-400">' +
-        '<tr><th class="px-4 py-3">Student</th><th class="px-4 py-3">Status</th><th class="px-4 py-3 hidden sm:table-cell">Attempts</th><th class="px-4 py-3 hidden md:table-cell">Score</th><th class="px-4 py-3 hidden md:table-cell">Submitted</th><th class="px-4 py-3"></th></tr></thead><tbody>' +
-        d.students.map(function (s) {
-          const href = '?activity=' + encodeURIComponent(actId) + '&assessment=' + encodeURIComponent(aid) + '&student=' + encodeURIComponent(s.user_id);
-          const score = s.percent === null || s.percent === undefined ? '&mdash;' : (s.score + '/' + s.max_score + ' (' + s.percent + '%)');
-          const action = s.latest_submission_id
-            ? '<a href="/grading' + href + '" data-nav="' + href + '" class="' + (s.state === 'pending' ? BTN_PRIMARY : BTN_GHOST) + '">' + (s.state === 'pending' ? 'Grade' : 'Review') + '</a>' : '';
-          return '<tr class="border-t border-gray-100 dark:border-gray-700"><td class="px-4 py-3 font-medium">' + esc(s.learner_name) + '</td>' +
-            '<td class="px-4 py-3">' + stateChip(s.state) + (s.is_resubmission && s.state === 'pending' ? ' ' + chip('Resubmission', GREY) : '') + '</td>' +
-            '<td class="px-4 py-3 hidden sm:table-cell">' + s.attempts_used + (s.attempts_left === null ? '' : ' / ' + (s.attempts_used + s.attempts_left)) + '</td>' +
-            '<td class="px-4 py-3 hidden md:table-cell">' + score + '</td>' +
-            '<td class="px-4 py-3 hidden md:table-cell">' + (s.submitted_at ? esc(when(s.submitted_at)) : '&mdash;') + (s.is_late ? ' ' + chip('Late', 'bg-red-100 text-red-800 dark:bg-red-900/40 dark:text-red-300') : '') + '</td>' +
-            '<td class="px-4 py-3 text-right">' + action + '</td></tr>';
-        }).join('') + '</tbody></table></div>' + pager(d.pagination);
-    } catch (err) {
-      if (!stale(g)) list.innerHTML = errorState(err.message);
+  try {
+    const qs = new URLSearchParams({ page: ui.page, page_size: 10 });
+    if (ui.q) qs.set('q', ui.q);
+    if (ui.state) qs.set('state', ui.state);
+
+    const d = await api('/api/assessments/' + encodeURIComponent(aid) + '/roster?' + qs.toString());
+    if (stale(g) || s !== rosterSeq) return;
+
+    if (!d.students.length) {
+      list.innerHTML = empty(ui.q || ui.state
+        ? 'No students match your filters.'
+        : 'No students are enrolled yet.');
+      return;
+    }
+
+    list.innerHTML = '<div class="overflow-x-auto ' + PANEL + '"><table class="min-w-full text-sm"><thead class="text-left text-xs uppercase tracking-wide text-gray-500 dark:text-gray-400">' +
+      '<tr><th class="px-4 py-3">Student</th><th class="px-4 py-3">Status</th><th class="px-4 py-3 hidden sm:table-cell">Attempts</th><th class="px-4 py-3 hidden md:table-cell">Score</th><th class="px-4 py-3 hidden md:table-cell">Submitted</th><th class="px-4 py-3"></th></tr></thead><tbody>' +
+      d.students.map(function (s) {
+        const href = '?activity=' + encodeURIComponent(actId) + '&assessment=' + encodeURIComponent(aid) + '&student=' + encodeURIComponent(s.user_id);
+        const score = s.percent === null || s.percent === undefined
+          ? '&mdash;'
+          : (s.score + '/' + s.max_score + ' (' + s.percent + '%)');
+        const action = s.latest_submission_id
+          ? '<a href="/grading' + href + '" data-nav="' + href + '" class="' + (s.state === 'pending' ? BTN_PRIMARY : BTN_GHOST) + '">' + (s.state === 'pending' ? 'Grade' : 'Review') + '</a>'
+          : '';
+
+        return '<tr class="border-t border-gray-100 dark:border-gray-700"><td class="px-4 py-3 font-medium">' + esc(s.learner_name) + '</td>' +
+          '<td class="px-4 py-3">' + stateChip(s.state) + (s.is_resubmission && s.state === 'pending' ? ' ' + chip('Resubmission', GREY) : '') + '</td>' +
+          '<td class="px-4 py-3 hidden sm:table-cell">' + s.attempts_used + (s.attempts_left === null ? '' : ' / ' + (s.attempts_used + s.attempts_left)) + '</td>' +
+          '<td class="px-4 py-3 hidden md:table-cell">' + score + '</td>' +
+          '<td class="px-4 py-3 hidden md:table-cell">' + (s.submitted_at ? esc(when(s.submitted_at)) : '&mdash;') + (s.is_late ? ' ' + chip('Late', 'bg-red-100 text-red-800 dark:bg-red-900/40 dark:text-red-300') : '') + '</td>' +
+          '<td class="px-4 py-3 text-right">' + action + '</td></tr>';
+      }).join('') + '</tbody></table></div>' + pager(d.pagination);
+
+  } catch (err) {
+    if (!stale(g) && s === rosterSeq) {
+      list.innerHTML = errorState(err.message);
     }
   }
-
+}
   // ---------- view 4: student submission + grading ----------
   async function viewStudent(actId, aid, uid) {
     const g = routeGen;
