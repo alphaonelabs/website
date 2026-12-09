@@ -144,6 +144,12 @@
     if (!sel) return;
     document.querySelectorAll('[data-kind]').forEach(function (el) { el.classList.toggle('hidden', el.dataset.kind !== sel.value); });
   }
+  function syncPassFromQuiz() {
+    const pass = document.getElementById('f-pass'), kindSel = document.getElementById('f-kind'), quizSel = document.getElementById('f-quiz');
+    if (!pass || !kindSel || editingId || pass.dataset.touched === '1') return;
+    const q = kindSel.value === 'quiz' ? quizzes.find(function (x) { return x.id === quizSel.value; }) : null;
+    pass.value = q ? q.passing_score : 70;   // shown value matches what the API will inherit
+  }
 
   function render() {
     const list = items.length
@@ -151,24 +157,25 @@
       : '<div class="p-8 text-center border border-dashed border-gray-300 dark:border-gray-700 rounded-lg text-gray-500 dark:text-gray-400">No assessments yet.</div>';
     app.innerHTML = (isHost ? formHtml() : '') +
       '<h2 class="text-lg font-bold mt-8 mb-3">Assessments (' + items.length + ')</h2><div class="space-y-4">' + list + '</div>';
-    applyKind();
+    applyKind(); syncPassFromQuiz();
   }
 
   // ---------- data ----------
-  async function load() {
+   async function load() {
     const a = await api('/api/activities/' + encodeURIComponent(ref));
     activity = a.activity;
-    isHost = !!a.is_host;
+    const list = await api('/api/activities/' + encodeURIComponent(activity.id) + '/assessments');
+    items = list.assessments || [];
+    isHost = !!list.can_manage;
     if (isHost) {
       const g = document.getElementById('grading-link');
       g.href = '/grading?activity=' + encodeURIComponent(activity.id);
       g.classList.remove('hidden');
     }
     document.getElementById('subtitle').textContent = activity.title || '';
-    document.getElementById('back-link').href = isHost
+    document.getElementById('back-link').href = a.is_host
       ? '/edit-activity?id=' + encodeURIComponent(activity.id)
       : '/activity/' + encodeURIComponent(activity.slug || activity.id);
-    items = (await api('/api/activities/' + encodeURIComponent(activity.id) + '/assessments')).assessments || [];
     if (isHost) {
       try { quizzes = (await api('/api/activities/' + encodeURIComponent(activity.id) + '/quizzes')).quizzes || []; }
       catch (e) { quizzes = []; }
@@ -218,6 +225,7 @@
     } else if (!isEdit) {
       body.quiz_id = v('f-quiz').value;
     }
+    if (!isEdit && kind === 'quiz' && v('f-pass').dataset.touched !== '1') delete body.pass_mark;  // let the API inherit the quiz's mark
     return body;
   }
 
@@ -231,7 +239,10 @@
       if (act === 'download') {
         await download(aid, btn.dataset.rid, btn.dataset.name);
       } else if (act === 'edit') {
-        editingId = aid; render(); window.scrollTo({ top: 0, behavior: 'smooth' });
+        editingId = aid; render();
+        const t = document.getElementById('f-title');
+        if (t) t.focus();
+        window.scrollTo({ top: 0, behavior: 'smooth' });
       } else if (act === 'cancel-edit') {
         editingId = null; render();
       } else if (act === 'toggle-status') {
@@ -251,7 +262,8 @@
   });
 
   app.addEventListener('change', async function (e) {
-    if (e.target.id === 'f-kind') { applyKind(); return; }
+    if (e.target.id === 'f-kind') { applyKind(); syncPassFromQuiz(); return; }
+    if (e.target.id === 'f-quiz') { syncPassFromQuiz(); return; }
     const input = e.target.closest('[data-upload]');
     if (!input || !input.files.length) return;
     clearError();
@@ -264,6 +276,10 @@
       });
       await load();
     } catch (err) { showError(err.message); input.value = ''; }
+  });
+
+  app.addEventListener('input', function (e) {
+    if (e.target.id === 'f-pass') e.target.dataset.touched = '1';
   });
 
   app.addEventListener('submit', async function (e) {

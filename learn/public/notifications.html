@@ -67,7 +67,14 @@
     const API = '';
     const token = localStorage.getItem('edu_token');
     const user = JSON.parse(localStorage.getItem('edu_user') || 'null');
-    const esc = window.esc || (s => String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'));
+    const esc = (s) => String(s == null ? '' : s)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+
+    function safeLink(link) {
+      // Same-site paths only.
+      return typeof link === 'string' && /^\/(?![\/\\])/.test(link) ? link : '';
+    }
     const cssEscape = window.CSS && window.CSS.escape
       ? window.CSS.escape
       : (s) => String(s || '').replace(/["\\]/g, '\\$&');
@@ -144,6 +151,7 @@
       const label = typeLabel[n.type] || 'Info';
       const unread = !n.is_read;
       const safeId = esc(n.id);
+      const href = safeLink(n.link);
       return `
         <article class="group rounded-xl border border-gray-200 dark:border-gray-700 border-l-4 ${style} p-4 ${unread ? 'ring-1 ring-teal-500/30' : 'opacity-90'}"
           data-id="${safeId}" data-read="${unread ? '0' : '1'}">
@@ -155,7 +163,7 @@
               </div>
               <p class="text-sm text-gray-600 dark:text-gray-400 mt-1">${esc(n.message)}</p>
               <p class="text-xs text-gray-500 mt-2">${formatWhen(n.created_at)}</p>
-              ${n.link ? `<a href="${esc(n.link)}" data-open="${safeId}" class="inline-block mt-2 text-sm font-semibold text-teal-600 dark:text-teal-400 hover:underline">View ${n.type === 'assessment_submitted' ? 'in grading dashboard' : 'submission &amp; feedback'} <i class="fas fa-arrow-right ml-1"></i></a>` : ''}
+              ${href ? `<a href="${esc(href)}" data-open="${safeId}" class="inline-block mt-2 text-sm font-semibold text-teal-600 dark:text-teal-400 hover:underline">View ${n.type === 'assessment_submitted' ? 'in grading dashboard' : 'submission &amp; feedback'} <i class="fas fa-arrow-right ml-1"></i></a>` : ''}
             </div>
             <div class="shrink-0 flex items-center gap-3">
               ${unread ? `<button type="button" data-mark-read="${safeId}"

@@ -32,6 +32,11 @@
   let ui = { q: '', page: 1, state: '', kind: '', status: '' };
   let reload = function () {};
 
+  // Every navigation bumps routeGen. Async work remembers the value it started with and
+  // does nothing if the route has changed by the time it finishes.
+  let routeGen = 0;
+  const stale = function (g) { return g !== routeGen; };
+
   const $ = function (id) { return document.getElementById(id); };
   const esc = function (v) {
     return String(v === undefined || v === null ? '' : v)
@@ -44,7 +49,11 @@
   }
   function debounce(fn, ms) {
     let t;
-    return function (e) { clearTimeout(t); t = setTimeout(function () { fn(e); }, ms); };
+    return function (e) {
+      const g = routeGen;
+      clearTimeout(t);
+      t = setTimeout(function () { if (!stale(g)) fn(e); }, ms);
+    };
   }
   function slug(s) {
     return String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'export';
@@ -62,7 +71,7 @@
     return body;
   }
 
-    async function download(url, name) {
+  async function download(url, name) {
     const res = await fetch(url, { headers: { Authorization: 'Bearer ' + token } });
     if (!res.ok) {
       let m = 'Download failed';
@@ -154,11 +163,13 @@
   }
 
   async function loadOverview() {
+    const g = routeGen;
     const list = $('ov-list');
     try {
       const qs = new URLSearchParams({ page: ui.page, page_size: 10 });
       if (ui.q) qs.set('q', ui.q);
       const d = await api('/api/instructor/overview?' + qs.toString());
+      if (stale(g)) return;
       const t = d.totals || {};
       $('ov-cards').innerHTML = statGrid([
         statCard('Activities', t.activities || 0, 'fa-layer-group'),
@@ -184,12 +195,15 @@
           bar('Submission progress', a.submitted_pairs, a.expected_submissions) +
           bar('Grading progress', a.graded, a.graded + a.awaiting_grading, 'bg-green-500') + '</div></article>';
       }).join('') + '</div>' + pager(d.pagination);
-    } catch (err) { list.innerHTML = errorState(err.message); }
+    } catch (err) {
+      if (!stale(g)) list.innerHTML = errorState(err.message);
+    }
   }
 
   // ---------- view 2: activity ----------
   let actCache = null;
   async function viewActivity(actId) {
+    const g = routeGen;
     view.innerHTML = skeleton(4);
     reload = function () { viewActivity(actId); };
     try {
@@ -197,6 +211,7 @@
         api('/api/activities/' + encodeURIComponent(actId)),
         api('/api/activities/' + encodeURIComponent(actId) + '/assessment-stats')
       ]);
+      if (stale(g)) return;
       const act = out[0].activity;
       actCache = { id: act.id, title: act.title, items: out[1].assessments || [] };
       setCrumbs([['Grading dashboard', ''], [act.title]]);
@@ -222,7 +237,11 @@
       $('ac-kind').addEventListener('change', function (e) { ui.kind = e.target.value; drawAssessments(); });
       $('ac-status').addEventListener('change', function (e) { ui.status = e.target.value; drawAssessments(); });
       drawAssessments();
-    } catch (err) { setCrumbs([['Grading dashboard', ''], ['Error']]); view.innerHTML = errorState(err.message); }
+    } catch (err) {
+      if (stale(g)) return;
+      setCrumbs([['Grading dashboard', ''], ['Error']]);
+      view.innerHTML = errorState(err.message);
+    }
   }
 
   function drawAssessments() {
@@ -248,10 +267,12 @@
 
   // ---------- view 3: assignment analytics + roster ----------
   async function viewAssessment(actId, aid) {
+    const g = routeGen;
     view.innerHTML = skeleton(4);
     reload = function () { viewAssessment(actId, aid); };
     try {
       const d = await api('/api/assessments/' + encodeURIComponent(aid) + '/analytics');
+      if (stale(g)) return;
       const a = d.assessment, s = d.stats, act = d.activity;
       const base = '?activity=' + encodeURIComponent(actId);
       setCrumbs([['Grading dashboard', ''], [act.title, base], [a.title]]);
@@ -286,7 +307,7 @@
         bar('Grading progress', s.graded, s.graded + s.awaiting_grading, 'bg-green-500') +
         bar('Pass rate (of decided)', s.passed, s.passed + s.failed, 'bg-teal-500') + '</div>' +
         '<div class="flex flex-wrap items-center justify-between gap-3 mb-3"><h2 class="text-xl font-bold">Students</h2>' +
-        '<button type="button" data-act="export" data-kind="assessment" data-id="' + esc(a.id) + '" data-name="' + esc(slug(a.title) + '-grades.csv')+ '" class="' + BTN_GHOST + '">' + EXPORT_BTN + '</button></div>' +
+        '<button type="button" data-act="export" data-kind="assessment" data-id="' + esc(a.id) + '" data-name="' + esc(slug(a.title) + '-grades.csv') + '" class="' + BTN_GHOST + '" title="Exports the students matching the current search and status filter">' + EXPORT_BTN + '</button></div>' +
         '<div class="flex flex-wrap gap-3 mb-4"><label class="sr-only" for="ro-q">Search students</label>' +
         '<input id="ro-q" type="search" placeholder="Search students" class="' + INPUT + ' w-full sm:w-64">' +
         '<label class="sr-only" for="ro-state">Filter by status</label><select id="ro-state" class="' + INPUT + '">' +
@@ -296,16 +317,23 @@
       $('ro-state').addEventListener('change', function (e) { ui.state = e.target.value; ui.page = 1; loadRoster(actId, aid, a.kind); });
       reload = function () { loadRoster(actId, aid, a.kind); };
       await loadRoster(actId, aid, a.kind);
-    } catch (err) { setCrumbs([['Grading dashboard', ''], ['Error']]); view.innerHTML = errorState(err.message); }
+    } catch (err) {
+      if (stale(g)) return;
+      setCrumbs([['Grading dashboard', ''], ['Error']]);
+      view.innerHTML = errorState(err.message);
+    }
   }
 
   async function loadRoster(actId, aid, kind) {
+    const g = routeGen;
     const list = $('ro-list');
+    if (!list) return;
     try {
       const qs = new URLSearchParams({ page: ui.page, page_size: 10 });
       if (ui.q) qs.set('q', ui.q);
       if (ui.state) qs.set('state', ui.state);
       const d = await api('/api/assessments/' + encodeURIComponent(aid) + '/roster?' + qs.toString());
+      if (stale(g)) return;
       if (!d.students.length) { list.innerHTML = empty(ui.q || ui.state ? 'No students match your filters.' : 'No students are enrolled yet.'); return; }
       list.innerHTML = '<div class="overflow-x-auto ' + PANEL + '"><table class="min-w-full text-sm"><thead class="text-left text-xs uppercase tracking-wide text-gray-500 dark:text-gray-400">' +
         '<tr><th class="px-4 py-3">Student</th><th class="px-4 py-3">Status</th><th class="px-4 py-3 hidden sm:table-cell">Attempts</th><th class="px-4 py-3 hidden md:table-cell">Score</th><th class="px-4 py-3 hidden md:table-cell">Submitted</th><th class="px-4 py-3"></th></tr></thead><tbody>' +
@@ -321,11 +349,14 @@
             '<td class="px-4 py-3 hidden md:table-cell">' + (s.submitted_at ? esc(when(s.submitted_at)) : '&mdash;') + (s.is_late ? ' ' + chip('Late', 'bg-red-100 text-red-800 dark:bg-red-900/40 dark:text-red-300') : '') + '</td>' +
             '<td class="px-4 py-3 text-right">' + action + '</td></tr>';
         }).join('') + '</tbody></table></div>' + pager(d.pagination);
-    } catch (err) { list.innerHTML = errorState(err.message); }
+    } catch (err) {
+      if (!stale(g)) list.innerHTML = errorState(err.message);
+    }
   }
 
   // ---------- view 4: student submission + grading ----------
   async function viewStudent(actId, aid, uid) {
+    const g = routeGen;
     view.innerHTML = skeleton(3);
     reload = function () { viewStudent(actId, aid, uid); };
     try {
@@ -333,6 +364,7 @@
         api('/api/assessments/' + encodeURIComponent(aid)),
         api('/api/assessments/' + encodeURIComponent(aid) + '/submissions?user_id=' + encodeURIComponent(uid))
       ]);
+      if (stale(g)) return;
       const a = out[0].assessment, subs = out[1].submissions || [];
       const name = subs.length ? subs[0].learner_name : 'Learner';
       const base = '?activity=' + encodeURIComponent(actId);
@@ -342,7 +374,11 @@
         '<h1 class="text-3xl font-extrabold">' + esc(name) + '</h1><p class="text-sm text-gray-500 dark:text-gray-400 mb-6">' + esc(a.title) + ' &middot; Pass mark ' + a.pass_mark + '%' +
         (a.max_score ? ' &middot; Max ' + a.max_score + ' marks' : '') + '</p>' +
         (subs.length ? '<div class="space-y-4">' + subs.map(function (s) { return submissionCard(a, s); }).join('') + '</div>' : empty('This learner has not submitted anything.'));
-    } catch (err) { setCrumbs([['Grading dashboard', ''], ['Error']]); view.innerHTML = errorState(err.message); }
+    } catch (err) {
+      if (stale(g)) return;
+      setCrumbs([['Grading dashboard', ''], ['Error']]);
+      view.innerHTML = errorState(err.message);
+    }
   }
 
   function submissionCard(a, s) {
@@ -372,7 +408,13 @@
   // ---------- events ----------
   document.addEventListener('click', async function (e) {
     const nav = e.target.closest('a[data-nav]');
-    if (nav) { e.preventDefault(); history.pushState(null, '', '/grading' + nav.getAttribute('data-nav')); route(); window.scrollTo(0, 0); return; }
+    if (nav) {
+      e.preventDefault();
+      history.pushState(null, '', '/grading' + nav.getAttribute('data-nav'));
+      route();
+      window.scrollTo(0, 0);
+      return;
+    }
     if (e.target.closest('[data-retry]')) { reload(); return; }
     const pg = e.target.closest('[data-page]');
     if (pg && !pg.disabled) { ui.page = parseInt(pg.getAttribute('data-page'), 10); reload(); return; }
@@ -388,49 +430,77 @@
 
       if (act === 'export') {
         const kind = btn.getAttribute('data-kind'), eid = encodeURIComponent(btn.getAttribute('data-id'));
-        let url = kind === 'activity' ? '/api/activities/' + eid + '/export.csv' : '/api/assessments/' + eid + '/export.csv';
-        if (kind === 'assessment') {
-          const qs = new URLSearchParams();
-          if (ui.q) qs.set('q', ui.q);
-          if (ui.state) qs.set('state', ui.state);
-          if (qs.toString()) url += '?' + qs.toString();
+        const qs = new URLSearchParams();
+        if (ui.q) qs.set('q', ui.q);
+        if (kind === 'assessment' && ui.state) qs.set('state', ui.state);
+        if (kind === 'activity') {
+          if (ui.kind) qs.set('kind', ui.kind);
+          if (ui.status) qs.set('status', ui.status);
         }
+        const base = kind === 'activity' ? '/api/activities/' + eid + '/export.csv' : '/api/assessments/' + eid + '/export.csv';
         btn.disabled = true;
-        try { await download(url, btn.getAttribute('data-name')); } finally { btn.disabled = false; }
+        try { await download(base + (qs.toString() ? '?' + qs.toString() : ''), btn.getAttribute('data-name')); }
+        finally { btn.disabled = false; }
         return;
       }
 
       const feedback = $('fb-' + sid).value;
       const payload = { action: act, feedback: feedback };
       if (act === 'grade') {
-        const raw = $('score-' + sid).value;
+        const input = $('score-' + sid);
+        const raw = input.value.trim();
         if (raw === '') throw new Error('Enter the marks first.');
-        payload.score = parseInt(raw, 10);
+        const n = Number(raw), max = Number(input.max);
+        if (!Number.isInteger(n) || n < 0 || (max && n > max)) {
+          throw new Error('Marks must be a whole number between 0 and ' + max + '.');
+        }
+        payload.score = n;
       } else if (!feedback.trim()) {
         throw new Error('Explain what needs to be corrected before returning the submission.');
       }
       btn.disabled = true;
       const res = await api('/api/submissions/' + encodeURIComponent(sid) + '/grade', { method: 'PATCH', body: JSON.stringify(payload) });
       await reload();
-      flash(act === 'return' ? 'Returned for revision. The learner was notified.'
-        : (res.data && res.data.notified ? 'Grade saved. The learner was notified.' : 'Grade updated. The learner was not notified again.'), true);
-    } catch (err) { btn.disabled = false; flash(err.message, false); }
+      const NOTE = {
+        sent: ' The learner was notified.',
+        not_sent: ' The learner was NOT notified (they have notifications turned off, or delivery failed).',
+        not_needed: ' The learner was not notified again.'
+      };
+      const outcome = res.data && res.data.notification;
+      const verb = act === 'return' ? 'Returned for revision.' : (outcome === 'not_needed' ? 'Grade updated.' : 'Grade saved.');
+      flash(verb + (NOTE[outcome] || ''), true);
+    } catch (err) {
+      btn.disabled = false;
+      if (/changed by someone else/.test(err.message)) { await reload(); }  // show the current state first
+      flash(err.message, false);
+    }
   });
+
   window.addEventListener('popstate', route);
 
   // ---------- router ----------
   async function route() {
+    const gen = ++routeGen;
     ui = { q: '', page: 1, state: '', kind: '', status: '' };
     clearFlash();
+
     const p = new URLSearchParams(location.search);
     let actId = p.get('activity');
     const aid = p.get('assessment'), uid = p.get('student');
+
     try {
       if (!actId && aid) {   // links from notifications only carry the assessment id
         actId = (await api('/api/assessments/' + encodeURIComponent(aid))).assessment.activity_id;
+        if (stale(gen)) return;
         history.replaceState(null, '', '/grading?activity=' + encodeURIComponent(actId) + '&assessment=' + encodeURIComponent(aid));
       }
-    } catch (err) { view.innerHTML = errorState(err.message); return; }
+    } catch (err) {
+      if (!stale(gen)) view.innerHTML = errorState(err.message);
+      return;
+    }
+
+    if (stale(gen)) return;
+
     if (actId && aid && uid) return viewStudent(actId, aid, uid);
     if (actId && aid) return viewAssessment(actId, aid);
     if (actId) return viewActivity(actId);

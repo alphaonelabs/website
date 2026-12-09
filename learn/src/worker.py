@@ -3229,6 +3229,26 @@ async def api_express_activity_interest(activity_ref: str, req, env):
         "interest_count": count_row.cnt if count_row else 1,
     }, "Interest recorded")
 
+_CERT_INSERT_IF_ELIGIBLE = (
+    "INSERT INTO certificates (id, enrollment_id) SELECT ?, ?"
+    " WHERE NOT EXISTS ("
+    "  SELECT 1 FROM assessments a"
+    "  WHERE a.activity_id=? AND a.status='published' AND a.is_mandatory=1"
+    "  AND NOT EXISTS ("
+    "   SELECT 1 FROM assessment_submissions s"
+    "   WHERE s.assessment_id=a.id AND s.user_id=? AND s.status='graded'"
+    "   AND s.percent IS NOT NULL AND s.percent >= a.pass_mark))"
+)
+
+def _rows_changed(result):
+    """Return the number of rows changed by a D1 database operation."""
+    meta = getattr(result, "meta", None)
+
+    if isinstance(meta, dict):
+        return meta.get("changes")
+
+    return getattr(meta, "changes", None) if meta is not None else None
+
 async def api_generate_certificate(request, env, target_id):
     user = verify_token(request.headers.get("Authorization"), env.JWT_SECRET)
     if not user:
@@ -3271,17 +3291,11 @@ async def api_generate_certificate(request, env, target_id):
             "code": "not_eligible",
             "eligibility": eligibility,
         }, 400)
-
-    if enrollment.status != "completed":
-        await env.DB.prepare(
-            "UPDATE enrollments SET status='completed' WHERE id=?"
-        ).bind(enrollment_id).run()
-
     cert_uuid = new_id()
     try:
-        await env.DB.prepare(
-            "INSERT INTO certificates (id, enrollment_id) VALUES (?, ?)"
-        ).bind(cert_uuid, enrollment_id).run()
+        res = await env.DB.prepare(_CERT_INSERT_IF_ELIGIBLE).bind(
+            cert_uuid, enrollment_id, enrollment.activity_id, enrollment.user_id
+        ).run()
     except Exception as exc:
         existing_after = await env.DB.prepare(
             "SELECT id FROM certificates WHERE enrollment_id = ?"
@@ -3291,16 +3305,20 @@ async def api_generate_certificate(request, env, target_id):
         await capture_exception(exc, request, env, "api_generate_certificate.insert")
         return err("Failed to generate certificate", 500)
 
-    await _create_notification(
-        env,
-        enrollment.user_id,
-        "certificate_issued",
-        "Certificate Issued",
-        "Your certificate is ready. View and download it from your activity page.",
-        related_id=cert_uuid,
-        category="system",
-    )
+    if _rows_changed(res) == 0:  # a mandatory assessment stopped being passed since the check above
+        return json_resp({
+            "error": "A mandatory assessment is no longer passed, so the certificate was not issued. Refresh and try again.",
+            "code": "not_eligible",
+        }, 409)
 
+    if enrollment.status != "completed":
+        await env.DB.prepare("UPDATE enrollments SET status='completed' WHERE id=?").bind(enrollment_id).run()
+
+    await _create_notification(
+        env, enrollment.user_id, "certificate_issued", "Certificate Issued",
+        "Your certificate is ready. View and download it from your activity page.",
+        related_id=cert_uuid, category="system",
+    )
     return ok({"uuid": cert_uuid, "url": "/certificate.html?uuid=" + cert_uuid})
 
 async def api_get_certificate(request, env, cert_uuid):
@@ -4907,9 +4925,9 @@ _ASSESSMENT_MAX_FILE_BYTES = 8 * 1024 * 1024
 _ASSESSMENT_MAX_RESOURCES = 10
 
 
-def _r2_bucket(env):
-    # The codebase binds R2 as both `R2` (avatars) and `MY_BUCKET` (media); accept either.
-    return getattr(env, "R2", None) or getattr(env, "MY_BUCKET", None)
+def _assessment_bucket(env):
+    """Private storage for assessment files. Never the public avatar (R2) or media bucket."""
+    return getattr(env, "ASSESSMENT_BUCKET", None)
 
 
 async def _r2_put(bucket, key: str, data: bytes, content_type: str):
@@ -5199,17 +5217,20 @@ async def api_list_assessments(req, env, activity_ref: str):
 
     enc = env.ENCRYPTION_KEY
     assessments = [await _assessment_payload(r, enc, resources.get(r.id)) for r in rows]
-    return json_resp({"activity_id": act.id, "assessments": assessments})
+    return json_resp({"activity_id": act.id, "can_manage": is_host, "assessments": assessments})
 
 
 async def api_get_assessment(req, env, assessment_id: str):
     """GET /api/assessments/:id"""
     user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
-    row, _is_host, error_resp = await _assessment_access(env, user, assessment_id)
+    row, is_host, error_resp = await _assessment_access(env, user, assessment_id)
     if error_resp:
         return error_resp
     resources = await _assessment_resources(env, [row.id])
-    return json_resp({"assessment": await _assessment_payload(row, env.ENCRYPTION_KEY, resources.get(row.id))})
+    return json_resp({
+        "can_manage": is_host,
+        "assessment": await _assessment_payload(row, env.ENCRYPTION_KEY, resources.get(row.id)),
+    })
 
 
 async def api_update_assessment(req, env, assessment_id: str):
@@ -5270,8 +5291,9 @@ async def api_delete_assessment(req, env, assessment_id: str):
         await env.DB.prepare("DELETE FROM assessment_submissions WHERE assessment_id=?").bind(assessment_id).run()
         await env.DB.prepare("DELETE FROM assessments WHERE id=?").bind(assessment_id).run()
     except Exception as exc:
-        ...
-    bucket = _r2_bucket(env)
+        await capture_exception(exc, req, env, "api_delete_assessment")
+        return err("Could not delete assessment — please try again", 500)
+    bucket = _assessment_bucket(env)
     if bucket:
         for f in list(files.results or []) + list(sub_files.results or []):
             await _r2_delete(bucket, f.r2_key)
@@ -5285,7 +5307,7 @@ async def api_upload_assessment_resource(req, env, assessment_id: str):
     if error_resp:
         return error_resp
 
-    bucket = _r2_bucket(env)
+    bucket = _assessment_bucket(env)
     if not bucket:
         return err("File storage is not configured", 500)
 
@@ -5367,7 +5389,7 @@ async def api_download_assessment_resource(req, env, assessment_id: str, resourc
     if not res:
         return err("Resource not found", 404)
 
-    bucket = _r2_bucket(env)
+    bucket = _assessment_bucket(env)
     if not bucket:
         return err("File storage is not configured", 500)
     try:
@@ -5409,7 +5431,7 @@ async def api_delete_assessment_resource(req, env, assessment_id: str, resource_
         await capture_exception(exc, req, env, "api_delete_assessment_resource")
         return err("Could not delete resource", 500)
 
-    bucket = _r2_bucket(env)
+    bucket = _assessment_bucket(env)
     if bucket:
         await _r2_delete(bucket, res.r2_key)
     return ok(None, "Resource deleted")
@@ -5422,7 +5444,7 @@ _SUB_COLS = (
     "id,assessment_id,user_id,attempt_no,file_name,content_type,size_bytes,r2_key,answers,notes,"
     "is_late,status,score,max_score,percent,feedback,graded_by,graded_at,submitted_at"
 )
-_SUBMISSION_STATUSES = ("submitted", "graded")
+_SUBMISSION_STATUSES = ("submitted", "graded", "returned")
 
 def _is_pass(percent, pass_mark) -> bool:
     try:
@@ -5591,7 +5613,7 @@ async def api_submit_assessment(req, env, assessment_id: str):
         parsed, bad = _decode_upload(body, allowed)
         if bad:
             return bad
-        bucket = _r2_bucket(env)
+        bucket = _assessment_bucket(env)
         if not bucket:
             return err("File storage is not configured", 500)
         file_name, ext, raw = parsed
@@ -5710,7 +5732,7 @@ async def api_download_submission_file(req, env, assessment_id: str, submission_
         return err("Submission file not found", 404)
     if not is_host and sub.user_id != user["id"]:
         return err("Submission file not found", 404)
-    bucket = _r2_bucket(env)
+    bucket = _assessment_bucket(env)
     if not bucket:
         return err("File storage is not configured", 500)
     try:
@@ -5730,18 +5752,18 @@ async def api_download_submission_file(req, env, assessment_id: str, submission_
             **_CORS,
         },
     )
-
 async def api_grade_submission(req, env, submission_id: str):
     """PATCH /api/submissions/:id/grade — action "grade" (default) or "return" for revision.
 
-    The learner is notified on the first grade, on a return, or when a re-grade flips pass/fail.
-    Editing marks/feedback without changing the outcome does not notify again.
+    The write is conditional on the state the host saw, so two tabs cannot both "first grade"
+    a submission or overwrite a return. The learner is notified only after the write commits,
+    on a first grade, a return, or a pass/fail flip.
     """
     user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
     if not user:
         return err("Authentication required", 401)
     sub = await env.DB.prepare(
-        "SELECT s.id,s.user_id,s.assessment_id,s.status,s.percent,s.max_score,"
+        "SELECT s.id,s.user_id,s.assessment_id,s.status,s.percent,s.graded_at,s.max_score,"
         "a.kind,a.pass_mark,a.title,a.activity_id,act.host_id"
         " FROM assessment_submissions s"
         " JOIN assessments a ON a.id=s.assessment_id"
@@ -5768,24 +5790,32 @@ async def api_grade_submission(req, env, submission_id: str):
         return err("feedback must be at most 5000 characters")
     enc_feedback = await encrypt_aes(feedback, env.ENCRYPTION_KEY) if feedback else ""
 
+    observed_percent = getattr(sub, "percent", None)
+    guard_sql = " AND status=? AND COALESCE(graded_at,'')=? AND COALESCE(percent,-1)=?"
+    guard = (sub.status, getattr(sub, "graded_at", None) or "", -1 if observed_percent is None else observed_percent)
+    conflict = "This submission was changed by someone else while you were working. Reload and review it again."
+
     if action == "return":
         if not feedback:
             return err("Add feedback explaining what needs to be corrected")
         try:
-            await env.DB.prepare(
+            res = await env.DB.prepare(
                 "UPDATE assessment_submissions SET status='returned',score=NULL,percent=NULL,feedback=?,"
-                "graded_by=?,graded_at=datetime('now') WHERE id=?"
-            ).bind(enc_feedback, user["id"], submission_id).run()
+                "graded_by=?,graded_at=datetime('now') WHERE id=?" + guard_sql
+            ).bind(enc_feedback, user["id"], submission_id, *guard).run()
         except Exception as exc:
             await capture_exception(exc, req, env, "api_grade_submission.return")
             return err("Could not return the submission — please try again", 500)
-        await _create_notification(
+        if _rows_changed(res) == 0:
+            return err(conflict, 409)
+        saved = await _create_notification(
             env, sub.user_id, "assessment_returned", "Revision requested",
             f"'{sub.title}' was returned for revision. Read the feedback and submit a corrected version "
             "(this does not use up an attempt).",
             related_id=sub.assessment_id, category="system",
         )
-        return ok({"id": submission_id, "status": "returned", "notified": True}, "Returned for revision")
+        return ok({"id": submission_id, "status": "returned", "notified": saved,
+                   "notification": "sent" if saved else "not_sent"}, "Returned for revision")
 
     max_score = int(sub.max_score or 100)
     score, bad = _bounded_int(body.get("score"), "score", 0, max_score)
@@ -5794,29 +5824,34 @@ async def api_grade_submission(req, env, submission_id: str):
     percent = round(score * 100 / max_score, 2)
     passed = _is_pass(percent, sub.pass_mark)
     was_graded = sub.status == "graded"
-    was_passed = _is_pass(getattr(sub, "percent", None), sub.pass_mark) if was_graded else None
-    notify = (not was_graded) or (was_passed != passed)
+    was_passed = _is_pass(observed_percent, sub.pass_mark) if was_graded else None
+    wants_notify = (not was_graded) or (was_passed != passed)
 
     try:
-        await env.DB.prepare(
+        res = await env.DB.prepare(
             "UPDATE assessment_submissions SET status='graded',score=?,percent=?,feedback=?,"
-            "graded_by=?,graded_at=datetime('now') WHERE id=?"
-        ).bind(score, percent, enc_feedback, user["id"], submission_id).run()
+            "graded_by=?,graded_at=datetime('now') WHERE id=?" + guard_sql
+        ).bind(score, percent, enc_feedback, user["id"], submission_id, *guard).run()
     except Exception as exc:
         await capture_exception(exc, req, env, "api_grade_submission")
         return err("Could not save the grade — please try again", 500)
+    if _rows_changed(res) == 0:
+        return err(conflict, 409)
 
-    if notify:
-        await _create_notification(
+    notification = "not_needed"
+    saved = False
+    if wants_notify:
+        saved = await _create_notification(
             env, sub.user_id, "assessment_graded", "Assignment graded",
             f"'{sub.title}' was graded: {score}/{max_score} ({percent}%) — "
             f"{'passed' if passed else 'not passed'}."
             + (" Feedback is available." if feedback else ""),
             related_id=sub.assessment_id, category="system",
         )
+        notification = "sent" if saved else "not_sent"
     return ok({"id": submission_id, "status": "graded", "score": score, "max_score": max_score,
-               "percent": percent, "passed": passed, "notified": notify}, "Grade saved")
-
+               "percent": percent, "passed": passed, "notified": saved, "notification": notification},
+              "Grade saved")
 # --- Centralized completion / certificate eligibility -----------------------
 
 async def compute_eligibility(env, activity_id: str, user_id: str) -> dict:
@@ -5836,11 +5871,11 @@ async def compute_eligibility(env, activity_id: str, user_id: str) -> dict:
         ).bind(activity_id).all()
         rows = list(res.results or [])
         if rows:
-            placeholders = ",".join(["?"] * len(rows))
             sres = await env.DB.prepare(
-                "SELECT assessment_id,attempt_no,status,percent FROM assessment_submissions"
-                f" WHERE user_id=? AND assessment_id IN ({placeholders})"
-            ).bind(user_id, *[r.id for r in rows]).all()
+                "SELECT s.assessment_id,s.attempt_no,s.status,s.percent"
+                " FROM assessment_submissions s JOIN assessments a ON a.id=s.assessment_id"
+                " WHERE a.activity_id=? AND a.status='published' AND s.user_id=?"
+            ).bind(activity_id, user_id).all()
             for s in sres.results or []:
                 subs_by.setdefault(s.assessment_id, []).append(s)
     except Exception as exc:
@@ -5913,8 +5948,13 @@ async def api_activity_eligibility(req, env, activity_ref: str):
         if act.host_id != user["id"] and user.get("role") != "admin":
             return err("Forbidden", 403)
         target = requested
+    cert = await env.DB.prepare(
+        "SELECT c.id FROM certificates c JOIN enrollments e ON e.id=c.enrollment_id"
+        " WHERE e.activity_id=? AND e.user_id=? LIMIT 1"
+    ).bind(act.id, target).first()
     return json_resp({
         "activity_id": act.id, "user_id": target,
+        "certificate_uuid": cert.id if cert else None,
         "eligibility": await compute_eligibility(env, act.id, target),
     })
 
@@ -6036,6 +6076,14 @@ _STATE_LABELS = {
     "returned": "Returned for revision",
 }
 
+_EXPORT_MAX_LEARNERS = 2000
+_EXPORT_MAX_SUBMISSIONS = 20000
+
+
+class _ExportTooLarge(Exception):
+    pass
+
+_EXPORT_TOO_LARGE_MSG = "This is too large to export in one file. Narrow it down or contact an administrator."
 
 def _csv_cell(value) -> str:
     """One CSV cell: quoted when needed, and neutralised against spreadsheet formula injection."""
@@ -6161,25 +6209,29 @@ async def api_assessment_analytics(req, env, assessment_id: str):
         "activity": {"id": row.activity_id, "title": getattr(act, "title", ""), "slug": getattr(act, "slug", "") or ""},
         "stats": stats.get(row.id),
     })
-
-async def _roster_students(env, row, needle: str = "", state_filter: str = "") -> list:
+async def _roster_students(env, row, needle: str = "", state_filter: str = "", strict: bool = False) -> list:
     """One entry per enrolled learner, sorted for review. Shared by the roster API and the CSV export."""
     enc = env.ENCRYPTION_KEY
     enr = await env.DB.prepare(
         "SELECT e.user_id,u.name AS name_enc FROM enrollments e JOIN users u ON u.id=e.user_id"
-        " WHERE e.activity_id=? AND e.status IN ('active','completed') AND e.user_id<>? LIMIT 2000"
-    ).bind(row.activity_id, row.host_id).all()
+        " WHERE e.activity_id=? AND e.status IN ('active','completed') AND e.user_id<>? LIMIT ?"
+    ).bind(row.activity_id, row.host_id, _EXPORT_MAX_LEARNERS + 1).all()
     sres = await env.DB.prepare(
         "SELECT id,user_id,attempt_no,status,score,max_score,percent,is_late,submitted_at,graded_at"
-        " FROM assessment_submissions WHERE assessment_id=? ORDER BY attempt_no ASC LIMIT 20000"
-    ).bind(row.id).all()
+        " FROM assessment_submissions WHERE assessment_id=? ORDER BY attempt_no ASC LIMIT ?"
+    ).bind(row.id, _EXPORT_MAX_SUBMISSIONS + 1).all()
+    enr_rows = list(enr.results or [])
+    sub_rows = list(sres.results or [])
+    if strict and (len(enr_rows) > _EXPORT_MAX_LEARNERS or len(sub_rows) > _EXPORT_MAX_SUBMISSIONS):
+        raise _ExportTooLarge(_EXPORT_TOO_LARGE_MSG)
+    enr_rows, sub_rows = enr_rows[:_EXPORT_MAX_LEARNERS], sub_rows[:_EXPORT_MAX_SUBMISSIONS]
     by_user = {}
-    for s in sres.results or []:
+    for s in sub_rows:
         by_user.setdefault(s.user_id, []).append(s)
 
     limit = int(getattr(row, "max_attempts", 1) or 0)
     students = []
-    for e in enr.results or []:
+    for e in enr_rows:
         name = await decrypt_aes(e.name_enc or "", enc)
         if not name or name == "[decryption error]":
             name = "Learner"
@@ -6238,7 +6290,10 @@ async def api_export_assessment_csv(req, env, assessment_id: str):
     state_filter = (params.get("state") or [""])[0]
     needle = (params.get("q") or [""])[0].strip().lower()
 
-    students = await _roster_students(env, row, needle, state_filter)
+    try:
+        students = await _roster_students(env, row, needle, state_filter, strict=True)
+    except _ExportTooLarge as exc:
+        return err(str(exc))
     header = ["Learner", "Status", "Attempts used", "Latest attempt", "Marks", "Max marks",
               "Percent", "Late", "Resubmission", "Submitted at (UTC)", "Graded at (UTC)"]
     rows = [[
@@ -6257,38 +6312,61 @@ async def api_export_assessment_csv(req, env, assessment_id: str):
     today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
     return _csv_response(f"{_safe_filename(row.title)}-{today}.csv", header, rows)
 
-
 async def api_export_activity_csv(req, env, activity_ref: str):
-    """GET /api/activities/:id/export.csv — gradebook: one row per learner, columns per published assessment."""
+    """GET /api/activities/:id/export.csv[?q=&kind=&status=] — gradebook for the published assessments
+    matching the same filters the dashboard shows. Refuses to export a truncated dataset."""
     user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
     act, error_resp = await _require_activity_host(env, user, activity_ref)
     if error_resp:
         return error_resp
 
+    params = parse_qs(urlparse(req.url).query)
+    kind = (params.get("kind") or [""])[0]
+    if kind and kind not in _ASSESSMENT_KINDS:
+        return err("kind must be quiz or assignment")
+    if (params.get("status") or [""])[0] == "draft":
+        return err("Draft assessments have no submissions to export")
+    needle = (params.get("q") or [""])[0].strip()
+
+    filt, fbinds = "", []
+    if kind:
+        filt += " AND a.kind=?"
+        fbinds.append(kind)
+    if needle:
+        filt += " AND lower(a.title) LIKE ? ESCAPE '\\'"
+        fbinds.append(_like_pattern(needle))
+
     ares = await env.DB.prepare(
-        "SELECT id,title,is_mandatory,pass_mark FROM assessments"
-        " WHERE activity_id=? AND status='published' ORDER BY display_order ASC, created_at ASC LIMIT 100"
-    ).bind(act.id).all()
+        "SELECT a.id,a.title,a.is_mandatory,a.pass_mark FROM assessments a"
+        " WHERE a.activity_id=? AND a.status='published'" + filt +
+        " ORDER BY a.display_order ASC, a.created_at ASC LIMIT 101"
+    ).bind(act.id, *fbinds).all()
     assessments = list(ares.results or [])
     if not assessments:
-        return err("This activity has no published assessments to export")
+        return err("No published assessments match, so there is nothing to export")
+    if len(assessments) > 100:
+        return err("Too many assessments to export in one file. Filter by type or title first.")
 
     enr = await env.DB.prepare(
         "SELECT e.user_id,u.name AS name_enc FROM enrollments e JOIN users u ON u.id=e.user_id"
-        " WHERE e.activity_id=? AND e.status IN ('active','completed') AND e.user_id<>? LIMIT 2000"
-    ).bind(act.id, act.host_id).all()
+        " WHERE e.activity_id=? AND e.status IN ('active','completed') AND e.user_id<>? LIMIT ?"
+    ).bind(act.id, act.host_id, _EXPORT_MAX_LEARNERS + 1).all()
     sres = await env.DB.prepare(
         "SELECT s.assessment_id,s.user_id,s.attempt_no,s.status,s.percent"
         " FROM assessment_submissions s JOIN assessments a ON a.id=s.assessment_id"
-        " WHERE a.activity_id=? AND a.status='published' LIMIT 20000"
-    ).bind(act.id).all()
+        " WHERE a.activity_id=? AND a.status='published'" + filt + " LIMIT ?"
+    ).bind(act.id, *fbinds, _EXPORT_MAX_SUBMISSIONS + 1).all()
+    enr_rows, sub_rows = list(enr.results or []), list(sres.results or [])
+    if len(enr_rows) > _EXPORT_MAX_LEARNERS or len(sub_rows) > _EXPORT_MAX_SUBMISSIONS:
+        return err(_EXPORT_TOO_LARGE_MSG)
+
     by = {}
-    for s in sres.results or []:
+    for s in sub_rows:
         by.setdefault((s.assessment_id, s.user_id), []).append(s)
 
     enc = env.ENCRYPTION_KEY
     learners = []
-    for e in enr.results or []:
+    for e in enr_rows:
         name = await decrypt_aes(e.name_enc or "", enc)
         learners.append((e.user_id, name if name and name != "[decryption error]" else "Learner"))
     learners.sort(key=lambda t: t[1].lower())
@@ -6533,6 +6611,7 @@ STATIC_CLEAN_ROUTES = {
     "/feature-votes": "/feature-votes.html",
     "/messages": "/messages.html",
     "/assessments": "/assessments.html",
+    "/assessment": "/assessment.html",
     "/grading": "/grading.html",
 }
 
@@ -11051,12 +11130,8 @@ def _notification_link(type_: str, related_id) -> Optional[str]:
 async def _create_notification(env, user_id: str, type_: str, title: str,
                                 message: str, related_id: Optional[str] = None,
                                 category: str = "system",
-                                skip_pref_check: bool = False) -> None:
-    """Internal helper called by other handlers to create a notification.
-
-    Respects user notification preferences.  Silently swallows errors so a
-    notification failure never breaks the parent operation.
-    """
+                                skip_pref_check: bool = False) -> bool:
+    """Returns True only when a notification row was saved (False if skipped by preference or failed)."""
     try:
         if not skip_pref_check:
             try:
@@ -11067,7 +11142,7 @@ async def _create_notification(env, user_id: str, type_: str, title: str,
                 if pref:
                     col = _NOTIF_PREF_MAP.get(category, "system_notify")
                     if not bool(getattr(pref, col, 1)):
-                        return
+                        return False
             except Exception:
                 pass  # table may not exist yet; default to enabled
 
@@ -11079,9 +11154,10 @@ async def _create_notification(env, user_id: str, type_: str, title: str,
                await encrypt_aes(title, enc),
                await encrypt_aes(message, enc),
                related_id or "").run()
+        return True
     except Exception as exc:
         await capture_exception(exc, _env=env, where="_create_notification")
-    return None
+        return False
 
 
 def _query_int(params: dict, key: str, default: int, min_val: int, max_val: int) -> int:

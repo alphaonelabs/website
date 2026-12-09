@@ -493,6 +493,14 @@
       const body = await res.json();
       if (!res.ok) throw new Error(body.error || 'failed');
       const e = body.eligibility;
+      if (body.certificate_uuid) {   // already issued: always reachable, even if requirements changed later
+        button.innerHTML = '<i class="fas fa-certificate"></i>View certificate';
+        button.disabled = false;
+        button.classList.add('a1-btn--primary');
+        button.onclick = function () { window.location.href = '/certificate.html?uuid=' + encodeURIComponent(body.certificate_uuid); };
+        note.textContent = 'Your certificate has been issued.';
+        return;
+      }
       if (e.eligible) {
         button.innerHTML = '<i class="fas fa-certificate"></i>Generate Certificate';
         button.disabled = false;
@@ -551,7 +559,7 @@
       }
       if (certWin) certWin.close();
 
-      if (res.status === 400) {
+      if (res.status === 400|| res.status === 409) {
         error.textContent = payload.error || 'Something went wrong. Please try again.';
       } else {
         error.textContent = 'Something went wrong. Please try again.';

@@ -32,10 +32,13 @@ class RecordingDB(MockDB):
     def __init__(self, stmts=None):
         super().__init__(stmts)
         self.sqls = []
+        self.prepared = []   # (sql, statement) so tests can check what actually ran
 
     def prepare(self, sql):
         self.sqls.append(sql)
-        return super().prepare(sql)
+        stmt = super().prepare(sql)
+        self.prepared.append((sql, stmt))
+        return stmt
 
 
 ACT = MockRow(id="act-1", title="Course", host_id="host-1")
@@ -252,19 +255,20 @@ class TestDeleteAssessment:
     async def test_deletes_row_and_files(self):
         bucket = MagicMock()
         bucket.delete = AsyncMock()
-        env = make_env(db=MockDB([
-            make_stmt(first=_assessment_row()),  # access check
-            make_stmt(all_results=[
-                MockRow(r2_key="assessments/as-1/k1")
-        ]),                                  # resource files
-            make_stmt(all_results=[]),           # submission files
-            make_stmt(), 
-            make_stmt(), 
-            make_stmt(),  # three DELETEs
-       ]))
-        env.R2 = bucket
+        stmts = [
+            make_stmt(first=_assessment_row()),
+            make_stmt(all_results=[MockRow(r2_key="assessments/as-1/k1")]),
+            make_stmt(all_results=[]),
+            make_stmt(), make_stmt(), make_stmt(),
+        ]
+        db = RecordingDB(stmts)
+        env = make_env(db=db)
+        env.ASSESSMENT_BUCKET = bucket
         r = await worker.api_delete_assessment(self._req(_token()), env, "as-1")
         assert r.status == 200
+        idx = next(i for i, s in enumerate(db.sqls) if s.startswith("DELETE FROM assessments WHERE id=?"))
+        stmts[idx].bind.assert_called_with("as-1")
+        stmts[idx].bind.return_value.run.assert_awaited_once()
         bucket.delete.assert_awaited_once_with("assessments/as-1/k1")
 
     async def test_learner_cannot_delete(self):
@@ -304,7 +308,7 @@ class TestResourceUpload:
 
     def _env(self, *stmts):
         env = make_env(db=MockDB([make_stmt(first=_assessment_row())] + list(stmts)))
-        env.R2 = MagicMock()
+        env.ASSESSMENT_BUCKET = MagicMock()
         return env
 
     async def test_uploads_pdf(self, r2_put):
@@ -340,8 +344,7 @@ class TestResourceUpload:
 
     async def test_storage_not_configured(self, r2_put):
         env = make_env(db=MockDB([make_stmt(first=_assessment_row())]))
-        env.R2 = None
-        env.MY_BUCKET = None
+        env.ASSESSMENT_BUCKET = None
         r = await worker.api_upload_assessment_resource(
             self._req({"file_name": "a.pdf", "file_data": _b64(b"%PDF-1")}, _token()), env, "as-1"
         )
@@ -368,7 +371,7 @@ class TestResourceDownload:
             make_stmt(first=MockRow(id="res-1", file_name="brief.pdf", content_type="application/pdf",
                                     r2_key="assessments/as-1/res-1-brief.pdf")),
         ]))
-        env.R2 = bucket
+        env.ASSESSMENT_BUCKET = bucket
         r = await worker.api_download_assessment_resource(self._req(_token(uid="learner", role="member")), env, "as-1", "res-1")
         assert r.status == 200
         assert 'filename="brief.pdf"' in r.headers["Content-Disposition"]
@@ -387,7 +390,7 @@ class TestResourceDownload:
             make_stmt(first=_assessment_row()),
             make_stmt(first=MockRow(id="res-1", file_name="a.pdf", content_type="application/pdf", r2_key="k")),
         ]))
-        env.R2 = bucket
+        env.ASSESSMENT_BUCKET = bucket
         r = await worker.api_download_assessment_resource(self._req(_token()), env, "as-1", "res-1")
         assert r.status == 404
 
@@ -453,7 +456,7 @@ class TestSubmit:
 
     def _env(self, *stmts, row=None):
         env = make_env(db=MockDB([make_stmt(first=row or _assessment_row()), make_stmt(first=MockRow(id="enr-1"))] + list(stmts)))
-        env.R2 = MagicMock()
+        env.ASSESSMENT_BUCKET = MagicMock()
         return env
 
     async def test_host_cannot_submit(self):
@@ -652,6 +655,24 @@ class TestEligibility:
 
 
 class TestCertificateGate:
+    async def test_insert_refused_when_mandatory_pass_disappears(self):
+        enrollment = MockRow(id="enr-1", user_id="learner", host_id="host-1", status="active", activity_id="act-1")
+        insert = make_stmt()
+        insert.bind.return_value.run = AsyncMock(return_value=MockRow(meta={"changes": 0}))
+        db = RecordingDB([
+            make_stmt(first=enrollment),
+            make_stmt(first=None),
+            make_stmt(first=MockRow(id="enr-1", status="active")),
+            make_stmt(first=MockRow(id="c")),
+            make_stmt(all_results=[]),
+            insert,
+        ])
+        req = MockRequest(method="POST", url="http://localhost/api/certificates/generate/enr-1",
+                          headers=_auth(_token(uid="learner", role="member")))
+        r = await worker.api_generate_certificate(req, make_env(db=db), "enr-1")
+        assert r.status == 409 and _parse(r)["code"] == "not_eligible"
+        assert not any(s.startswith("UPDATE enrollments") for s in db.sqls)
+
     async def test_certificate_refused_when_not_eligible(self):
         enrollment = MockRow(id="enr-1", user_id="learner", host_id="host-1", status="active", activity_id="act-1")
         env = make_env(db=MockDB([
@@ -668,15 +689,19 @@ class TestCertificateGate:
         assert r.status == 400 and _parse(r)["code"] == "not_eligible"
 
 def _sub_row(**over):
-    base = dict(id="sub-1", user_id="learner", assessment_id="as-1", status="submitted", percent=None,
-                max_score=100, kind="assignment", pass_mark=60, title="Essay", activity_id="act-1",
-                host_id="host-1")
+    base = dict(
+        id="sub-1", user_id="learner", assessment_id="as-1",
+        status="submitted", percent=None, graded_at=None,
+        max_score=100, kind="assignment", pass_mark=60,
+        title="Essay", activity_id="act-1", host_id="host-1"
+    )
     base.update(over)
-    return MockRow(**base)
+    return MockRow(**base) 
 
 
 def _notified(db):
-    return any("INSERT INTO notifications" in sql for sql in db.sqls)
+    return any("INSERT INTO notifications" in sql and stmt.bind.return_value.run.await_count > 0
+               for sql, stmt in db.prepared)
 
 
 def _st(status, percent=None, attempt=1):
@@ -705,15 +730,55 @@ class TestGradeLifecycle:
 
     async def test_first_grade_notifies(self):
         r, db = await self._run({"score": 80, "feedback": "Nice"})
-        assert r.status == 200 and _parse(r)["data"]["notified"] is True and _notified(db)
+        assert _parse(r)["data"]["notification"] == "sent" and _notified(db)
 
-    async def test_editing_a_grade_does_not_notify_again(self):
-        r, db = await self._run({"score": 85}, status="graded", percent=80.0)
-        assert r.status == 200 and _parse(r)["data"]["notified"] is False and not _notified(db)
+    async def test_conflict_returns_409_and_does_not_notify(self):
+        upd = make_stmt()
+        upd.bind.return_value.run = AsyncMock(
+            return_value=MockRow(meta={"changes": 0})
+        )
+        db = RecordingDB([make_stmt(first=_sub_row()), upd])
+        r = await worker.api_grade_submission(
+            self._req({"score": 80}),
+            make_env(db=db),
+            "sub-1"
+        )
+        assert r.status == 409 and not _notified(db)
+
+    async def test_notification_skipped_by_preference_is_reported(self):
+        pref = make_stmt(
+            first=MockRow(
+                enrollment_notify=1,
+                session_notify=1,
+                system_notify=0
+            )
+        )
+        db = RecordingDB([
+            make_stmt(first=_sub_row()),
+            make_stmt(),
+            pref
+        ])
+
+        r = await worker.api_grade_submission(
+            self._req({"score": 80}),
+            make_env(db=db),
+            "sub-1"
+        )
+
+        assert (
+            r.status == 200
+            and _parse(r)["data"]["notification"] == "not_sent"
+            and not _notified(db)
+        )
 
     async def test_outcome_flip_notifies(self):
-        r, db = await self._run({"score": 90}, status="graded", percent=40.0)
-        assert _parse(r)["data"]["notified"] is True and _notified(db)
+        r, db = await self._run(
+            {"score": 90},
+            status="graded",
+            percent=40.0,
+            graded_at="2030-01-01 10:00:00"
+        )
+        assert _parse(r)["data"]["notification"] == "sent" and _notified(db)
 
     async def test_return_requires_feedback(self):
         r, db = await self._run({"action": "return"})
@@ -819,3 +884,23 @@ class TestCsvExport:
         r = await worker.api_export_activity_csv(
             self._req("/api/activities/act-1/export.csv", _token()), env, "act-1")
         assert r.status == 400
+
+    async def test_gradebook_applies_filters(self):
+        db = RecordingDB([make_stmt(first=ACT),
+                          make_stmt(all_results=[MockRow(id="as-1", title="Essay", is_mandatory=1, pass_mark=60)]),
+                          make_stmt(all_results=[]), make_stmt(all_results=[])])
+        req = MockRequest(method="GET", url="http://localhost/api/activities/act-1/export.csv?kind=assignment&q=ess",
+                          headers=_auth(_token()))
+        r = await worker.api_export_activity_csv(req, make_env(db=db), "act-1")
+        assert r.status == 200 and "a.kind=?" in db.sqls[1] and "LIKE" in db.sqls[1]
+
+    async def test_gradebook_refuses_truncated_data(self, monkeypatch):
+        monkeypatch.setattr(worker, "_EXPORT_MAX_LEARNERS", 1)
+        enrolled = [MockRow(user_id="u1", name_enc=_enc("Ada")), MockRow(user_id="u2", name_enc=_enc("Bob"))]
+        env = make_env(db=MockDB([make_stmt(first=ACT),
+                                  make_stmt(all_results=[MockRow(id="as-1", title="E", is_mandatory=1, pass_mark=60)]),
+                                  make_stmt(all_results=enrolled), make_stmt(all_results=[])]))
+        r = await worker.api_export_activity_csv(
+            MockRequest(method="GET", url="http://localhost/api/activities/act-1/export.csv", headers=_auth(_token())),
+            env, "act-1")
+        assert r.status == 400 and "too large" in _parse(r)["error"]

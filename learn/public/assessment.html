@@ -100,11 +100,12 @@
       if (!questions.length) return '<p class="text-sm text-gray-500">This quiz has no questions yet.</p>';
       return '<form id="submit-form" class="space-y-5" novalidate>' + questions.map(function (q, i) {
         const name = 'q-' + esc(q.id);
+        const labelId = 'ql-' + esc(q.id);
         const opts = (q.options || []).map(function (o) {
           return '<label class="flex items-center gap-2 text-sm py-0.5"><input type="radio" name="' + name + '" value="' + esc(o) + '">' + esc(o) + '</label>';
         }).join('');
-        return '<fieldset><legend class="font-medium mb-2">' + (i + 1) + '. ' + esc(q.prompt) + '</legend>' +
-          (opts || '<input type="text" name="' + name + '" class="' + INPUT + '" placeholder="Your answer">') + '</fieldset>';
+        return '<fieldset><legend id="' + labelId + '" class="font-medium mb-2">' + (i + 1) + '. ' + esc(q.prompt) + '</legend>' +
+          (opts || '<input type="text" name="' + name + '" aria-labelledby="' + labelId + '" class="' + INPUT + '" placeholder="Your answer">') + '</fieldset>';
       }).join('') + '<p id="form-status" class="text-sm text-red-600 dark:text-red-400" role="status" aria-live="polite"></p>' +
         '<button type="submit" class="' + BTN + '">Submit answers</button></form>';
     }
@@ -164,62 +165,86 @@
   }
 
   // ---------- data ----------
-  async function load() {
-    a = (await api('/api/assessments/' + encodeURIComponent(id))).assessment;
-    const act = await api('/api/activities/' + encodeURIComponent(a.activity_id));
-    if (act.is_host) {   // hosts review work in the grading dashboard
-      location.replace('/grading?activity=' + encodeURIComponent(a.activity_id) + '&assessment=' + encodeURIComponent(a.id));
-      return;
-    }
-    document.getElementById('back-link').href = '/assessments?activity=' + encodeURIComponent(a.activity_id);
-    subs = (await api('/api/assessments/' + encodeURIComponent(id) + '/submissions')).submissions || [];
-    questions = a.kind === 'quiz' && a.quiz_id
-      ? ((await api('/api/quizzes/' + encodeURIComponent(a.quiz_id) + '/questions')).questions || [])
-      : [];
-    render();
+ async function load() {
+  const body = await api('/api/assessments/' + encodeURIComponent(id));
+  a = body.assessment;
+  if (body.can_manage) {   // hosts and admins review work in the grading dashboard
+    location.replace('/grading?activity=' + encodeURIComponent(a.activity_id) + '&assessment=' + encodeURIComponent(a.id));
+    return;
   }
+  document.getElementById('back-link').href = '/assessments?activity=' + encodeURIComponent(a.activity_id);
+  subs = (await api('/api/assessments/' + encodeURIComponent(id) + '/submissions')).submissions || [];
+  questions = a.kind === 'quiz' && a.quiz_id
+    ? ((await api('/api/quizzes/' + encodeURIComponent(a.quiz_id) + '/questions')).questions || [])
+    : [];
+  render();
+}
 
   // ---------- events ----------
-  app.addEventListener('click', async function (e) {
-    const b = e.target.closest('[data-act]');
-    if (!b) return;
-    clearError();
-    try {
-      if (b.dataset.act === 'dl-res') {
-        await download('/api/assessments/' + encodeURIComponent(id) + '/resources/' + encodeURIComponent(b.dataset.rid), b.dataset.name);
-      } else if (b.dataset.act === 'dl-sub') {
-        await download('/api/assessments/' + encodeURIComponent(id) + '/submissions/' + encodeURIComponent(b.dataset.sid) + '/file', b.dataset.name);
-      }
-    } catch (err) { showError(err.message); }
-  });
+  
+app.addEventListener('click', async function (e) {
+  const b = e.target.closest('[data-act]');
+  if (!b) return;
+  clearError();
+  try {
+    if (b.dataset.act === 'reload') {
+      location.reload();
+      return;
+    } else if (b.dataset.act === 'dl-res') {
+      await download('/api/assessments/' + encodeURIComponent(id) + '/resources/' + encodeURIComponent(b.dataset.rid), b.dataset.name);
+    } else if (b.dataset.act === 'dl-sub') {
+      await download('/api/assessments/' + encodeURIComponent(id) + '/submissions/' + encodeURIComponent(b.dataset.sid) + '/file', b.dataset.name);
+    }
+  } catch (err) { showError(err.message); }
+});
 
-  app.addEventListener('submit', async function (e) {
-    e.preventDefault();
-    clearError();
-    const status = document.getElementById('form-status');
-    const btn = e.target.querySelector('button[type="submit"]');
-    let body;
-    try {
-      if (a.kind === 'quiz') {
-        const answers = {};
-        questions.forEach(function (q) {
-          const field = e.target.querySelector('input[type="radio"][name="q-' + q.id + '"]:checked') ||
-                        e.target.querySelector('input[type="text"][name="q-' + q.id + '"]');
-          answers[q.id] = field ? field.value : '';
-        });
-        if (Object.keys(answers).every(function (k) { return !answers[k]; })) { status.textContent = 'Answer at least one question.'; return; }
-        body = { answers: answers };
-      } else {
-        const f = document.getElementById('f-file').files[0];
-        if (!f) { status.textContent = 'Choose a file first.'; return; }
-        if (f.size > 8 * 1024 * 1024) { status.textContent = 'File must be 8 MB or smaller.'; return; }
-        body = { file_name: f.name, file_data: await readAsDataUrl(f), notes: document.getElementById('f-notes').value };
+app.addEventListener('submit', async function (e) {
+  e.preventDefault();
+  clearError();
+  const status = document.getElementById('form-status');
+  const btn = e.target.querySelector('button[type="submit"]');
+  let body;
+  try {
+    if (a.kind === 'quiz') {
+      const answers = {};
+      questions.forEach(function (q) {
+        const field = e.target.querySelector('input[type="radio"][name="q-' + q.id + '"]:checked') ||
+                      e.target.querySelector('input[type="text"][name="q-' + q.id + '"]');
+        answers[q.id] = field ? field.value : '';
+      });
+      if (Object.keys(answers).every(function (k) { return !answers[k]; })) {
+        status.textContent = 'Answer at least one question.';
+        return;
       }
-      btn.disabled = true; status.textContent = 'Submitting…';
-      await api('/api/assessments/' + encodeURIComponent(id) + '/submissions', { method: 'POST', body: JSON.stringify(body) });
-      await load();
-    } catch (err) { status.textContent = err.message; btn.disabled = false; }
-  });
+      body = { answers: answers };
+    } else {
+      const f = document.getElementById('f-file').files[0];
+      if (!f) { status.textContent = 'Choose a file first.'; return; }
+      if (f.size > 8 * 1024 * 1024) { status.textContent = 'File must be 8 MB or smaller.'; return; }
+      body = { file_name: f.name, file_data: await readAsDataUrl(f), notes: document.getElementById('f-notes').value };
+    }
+
+    btn.disabled = true;
+    status.textContent = 'Submitting…';
+    await api('/api/assessments/' + encodeURIComponent(id) + '/submissions', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    });
+  } catch (err) {
+    status.textContent = err.message;
+    btn.disabled = false;
+    return;
+  }
+
+  try {
+    await load();
+  } catch (err) {
+    app.innerHTML = '<div class="rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-900/20 p-5 text-sm">' +
+      '<p class="font-semibold mb-2">Your submission was received.</p>' +
+      '<p class="mb-3">We could not refresh this page (' + esc(err.message) + '). Reload to see its status.</p>' +
+      '<button type="button" data-act="reload" class="' + BTN + '">Reload</button></div>';
+  }
+});
 
   // ---------- init ----------
   (async function init() {
