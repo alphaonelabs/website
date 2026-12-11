@@ -100,7 +100,7 @@ We follow these standards in this repository:
 
 ```bash
 cd learn
-python3 -m venv .venv
+python3.12 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements-dev.txt
 python -m pytest -q
@@ -109,7 +109,7 @@ python -m pytest -q
 Notes:
 
 - `pytest-asyncio` is required. `pytest.ini` sets `asyncio_mode = auto`, and without the plugin every `async def` test fails with "async def functions are not natively supported".
-- To run a single file or test: `python -m pytest tests/test_quizzes.py -q` or `python -m pytest tests/test_quizzes.py::TestQuizCreation -q`.
+- To run a single file or test: `python -m pytest tests/test_quizzes.py -q` or `python -m pytest tests/test_quizzes.py::TestQuizCreation::test_missing_title_returns_400 -q`.
 - If you see failures in areas you did not touch, run the suite on a clean checkout of `main` to compare before assuming you broke them.
 
 #### Manual checks
