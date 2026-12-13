@@ -4390,6 +4390,11 @@ async def _quiz_db(env, fn):
         raise
 
 
+def _quiz_passing_score(value) -> int:
+    """Return a stored passing score, keeping 0 and defaulting only when it is missing."""
+    return 70 if value is None else int(value)
+
+
 async def _require_activity_host(env, user, activity_id: str):
     """
     Verify caller is authenticated and is host of activity (or admin).
@@ -4534,7 +4539,7 @@ async def api_list_activity_quizzes(req, env, activity_id: str):
                 "title": r.title,
                 "description": r.description or "",
                 "time_limit_minutes": int(r.time_limit_minutes or 0),
-                "passing_score": int(r.passing_score or 70),
+                "passing_score": _quiz_passing_score(r.passing_score),
                 "question_count": int(r.question_count or 0),
                 "created_at": r.created_at,
                 "updated_at": getattr(r, "updated_at", None),
@@ -4740,7 +4745,7 @@ async def api_get_quiz(req, env, quiz_id: str):
             "title": row.title,
             "description": row.description or "",
             "time_limit_minutes": int(row.time_limit_minutes or 0),
-            "passing_score": int(row.passing_score or 70),
+            "passing_score": _quiz_passing_score(row.passing_score),
             "created_at": row.created_at,
             "updated_at": getattr(row, "updated_at", None),
             "is_host": is_host,
@@ -4793,7 +4798,7 @@ async def api_list_quizzes(req, env):
                 "title": r.title,
                 "description": r.description or "",
                 "time_limit_minutes": int(r.time_limit_minutes or 0),
-                "passing_score": int(r.passing_score or 70),
+                "passing_score": _quiz_passing_score(r.passing_score),
                 "question_count": int(r.question_count or 0),
                 "created_at": r.created_at,
                 "updated_at": getattr(r, "updated_at", None),
