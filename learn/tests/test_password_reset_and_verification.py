@@ -49,6 +49,14 @@ class RecordingDB(MockDB):
     def ran(self, prefix):
         return any(sql.startswith(prefix) for sql in self.sqls())
 
+    def executed(self, prefix):
+        """True if the statement starting with prefix was prepared AND run (not only bound)."""
+        for sql, stmt in self.prepared:
+            if sql.startswith(prefix):
+                stmt.bind.return_value.run.assert_awaited_once()
+                return True
+        raise AssertionError("no statement starting with " + prefix)
+
 
 def _failing(exc="db down"):
     """A statement whose first(), run() and all() all raise."""
@@ -129,6 +137,7 @@ class TestForgotPassword:
         assert stored[1] == "u-1"
         assert stored[2] == worker.hash_token(token)
         assert token not in stored  # the plain token is only in the email
+        assert db.executed("INSERT INTO password_reset_tokens")
 
     async def test_email_lookup_uses_the_blind_index_not_the_plain_email(self, monkeypatch):
         _sent_mail(monkeypatch, "send_password_reset_email")
@@ -141,6 +150,7 @@ class TestForgotPassword:
         db = RecordingDB([make_stmt(first=await _user()), make_stmt(first=None), make_stmt(), make_stmt()])
         await worker.api_forgot_password(self._req({"email": "alice@example.com"}), make_env(db=db))
         assert db.args_of("DELETE FROM password_reset_tokens WHERE user_id") == ("u-1",)
+        assert db.executed("DELETE FROM password_reset_tokens WHERE user_id")
         assert db.sqls().index(next(s for s in db.sqls() if s.startswith("DELETE FROM password_reset_tokens"))) < \
             db.sqls().index(next(s for s in db.sqls() if s.startswith("INSERT INTO password_reset_tokens")))
 
@@ -226,7 +236,7 @@ class TestResetPassword:
         assert not db.ran("UPDATE")
 
     async def test_a_weak_password_is_rejected_before_anything_is_written(self):
-        weak = ["short1!", "alllowercase1!", "ALLUPPERCASE1!", "NoNumbers!!", "NoSymbols123", "x" * 129 + "A1!"]
+        weak = ["Sh0rt!x", "alllowercase1!", "ALLUPPERCASE1!", "NoNumbers!!", "NoSymbols123", "x" * 129 + "A1!"]
         for password in weak:
             db = RecordingDB([make_stmt(first=MockRow(id="t-1", user_id="u-1")),
                               make_stmt(first=MockRow(username=await worker.encrypt_aes("alice", KEY)))])
@@ -252,6 +262,8 @@ class TestResetPassword:
         assert update == (worker.hash_password(STRONG, "alice"), "u-1")
         assert STRONG not in update  # only the hash is written
         assert db.args_of("DELETE FROM password_reset_tokens WHERE id=?") == ("t-1",)
+        assert db.executed("UPDATE users SET password_hash=?, email_verified=1 WHERE id=?")
+        assert db.executed("DELETE FROM password_reset_tokens WHERE id=?")
 
     async def test_a_failing_update_is_a_500(self):
         db = RecordingDB([make_stmt(first=MockRow(id="t-1", user_id="u-1")),
@@ -292,6 +304,8 @@ class TestVerifyEmail:
         assert r.status == 200
         assert db.args_of("UPDATE users SET email_verified=1 WHERE id=?") == ("u-1",)
         assert db.args_of("DELETE FROM email_verification_tokens WHERE id=?") == ("v-1",)
+        assert db.executed("UPDATE users SET email_verified=1 WHERE id=?")
+        assert db.executed("DELETE FROM email_verification_tokens WHERE id=?")
 
     async def test_a_lookup_error_is_a_500_without_details(self):
         db = RecordingDB([_failing("secret db detail")])
@@ -344,6 +358,8 @@ class TestResendVerification:
         assert stored[1] == "u-1" and stored[2] == worker.hash_token(token)
         assert token not in stored
         assert db.args_of("DELETE FROM email_verification_tokens WHERE user_id") == ("u-1",)
+        assert db.executed("INSERT INTO email_verification_tokens")
+        assert db.executed("DELETE FROM email_verification_tokens WHERE user_id")
 
     async def test_a_recent_token_blocks_a_second_mail(self, monkeypatch):
         sent = _sent_mail(monkeypatch, "send_verification_email")
