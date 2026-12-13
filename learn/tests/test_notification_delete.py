@@ -75,6 +75,8 @@ class TestDeleteOneNotification:
         db = RecordingDB([make_stmt(first=None)])
         await worker.api_delete_notification(_delete("/api/notifications/n1", _headers("user-7")), make_env(db=db), "n1")
         assert db.args_of("SELECT id FROM notifications") == ("n1", "user-7")
+        sql = next(s for s, _ in db.prepared if s.startswith("SELECT id FROM notifications"))
+        assert "WHERE id = ? AND user_id = ?" in sql
 
     async def test_your_own_notification_is_deleted(self):
         db = RecordingDB([make_stmt(first=MockRow(id="n1")), make_stmt()])
