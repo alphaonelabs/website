@@ -102,7 +102,7 @@ class StateManager {
             width: config.width,
             height: config.height,
             text: config.label,
-            zIndex: page.elements.length
+            zIndex: this.nextLayerIndex(page)
         };
 
         page.elements.push(newElement);
@@ -137,7 +137,7 @@ class StateManager {
             width: config.width,
             height: config.height,
             text: config.label,
-            zIndex: page.elements.length
+            zIndex: this.nextLayerIndex(page)
         };
 
         page.elements.push(newElement);
@@ -183,6 +183,10 @@ class StateManager {
     }
 
     // Layer ordering
+    nextLayerIndex(page) {
+        return page.elements.reduce((highest, element) => Math.max(highest, element.zIndex), -1) + 1;
+    }
+
     bringToFront(id) {
         const page = this.getCurrentPage();
         if (!page) return;
