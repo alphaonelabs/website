@@ -23,7 +23,9 @@ Security model
   * HMAC-SHA256 blind indexes (username_hash, email_hash) allow O(1) row
     lookups without ever storing plaintext PII in an indexed column.
   * Activity descriptions and session locations/descriptions are encrypted.
-  * Passwords: PBKDF2-SHA256, per-user derived salt (username + global pepper).
+  * Passwords: PBKDF2-SHA256 with a random per-password salt
+    (pbkdf2_sha256$iterations$salt$hash); legacy username + pepper hashes
+    are still accepted and upgraded on login.
   * Auth tokens: HMAC-SHA256 signed, stateless (JWT-lite).
   AES-256-GCM authenticated encryption via js.crypto.subtle.
     96-bit random IV generated per encryption call.
@@ -42,6 +44,7 @@ import hmac as _hmac
 import json
 import os
 import re
+import secrets
 import time
 import traceback
 from types import SimpleNamespace
@@ -350,17 +353,33 @@ def _user_salt(username: str) -> bytes:
 
 
 def hash_password(password: str, username: str) -> str:
-    """PBKDF2-SHA256 with per-user derived salt."""
-    dk = hashlib.pbkdf2_hmac(
-        "sha256", password.encode("utf-8"), _user_salt(username), _PBKDF2_IT
-    )
+    """PBKDF2-SHA256 with a random salt: pbkdf2_sha256$iterations$salt$hash.
+
+    ``username`` is unused; it is kept so existing callers don't change.
+    """
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), _PBKDF2_IT)
+    encoded = base64.b64encode(dk).decode("ascii")
+    return f"pbkdf2_sha256${_PBKDF2_IT}${salt}${encoded}"
+
+
+def _legacy_hash_password(password: str, username: str) -> str:
+    """Old format: Base64 PBKDF2-SHA256 with salt derived from username + pepper."""
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), _user_salt(username), _PBKDF2_IT)
     return base64.b64encode(dk).decode("ascii")
+
+
+def is_legacy_password_hash(stored: str) -> bool:
+    """True for old Base64-only hashes, which have no ``$``-separated fields."""
+    return bool(stored) and "$" not in stored
 
 
 def verify_password(password: str, stored: str, username: str) -> bool:
     if _verify_django_password(password, stored):
         return True
-    return _hmac.compare_digest(hash_password(password, username), stored or "")
+    if not is_legacy_password_hash(stored):
+        return False
+    return _hmac.compare_digest(_legacy_hash_password(password, username), stored)
 
 
 def _verify_django_password(password: str, stored: str) -> bool:
@@ -1878,6 +1897,17 @@ async def api_login(req, env):
             },
             403,
         )
+
+    if is_legacy_password_hash(password_hash):
+        try:
+            new_hash = hash_password(password, stored_username)
+            await env.DB.prepare("UPDATE users SET password_hash=? WHERE id=? AND password_hash=?").bind(
+                new_hash, user_id, password_hash
+            ).run()
+        except Exception as exc:
+            # Login still succeeds; the hash is upgraded on a later login. Log only the error type.
+            warning = {"level": "warn", "where": "api_login.upgrade_password_hash", "error_type": type(exc).__name__}
+            print(json.dumps(warning))
 
     real_role = await decrypt_aes(role_enc, enc)
     real_name = await decrypt_aes(name_enc, enc)
