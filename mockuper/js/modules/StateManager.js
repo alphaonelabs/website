@@ -184,7 +184,16 @@ class StateManager {
 
     // Layer ordering
     nextLayerIndex(page) {
-        return page.elements.reduce((highest, element) => Math.max(highest, element.zIndex), -1) + 1;
+        let highest = -1;
+        for (const { zIndex } of page.elements) {
+            if (typeof zIndex === 'number' || typeof zIndex === 'string') {
+                const index = Number(zIndex);
+                if (Number.isFinite(index)) {
+                    highest = Math.max(highest, index);
+                }
+            }
+        }
+        return highest + 1;
     }
 
     bringToFront(id) {
