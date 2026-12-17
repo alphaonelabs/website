@@ -49,4 +49,22 @@ for (const [label, add] of [
         add(state);
         assert.equal(state.getCurrentPage().elements.at(-1).zIndex, 8);
     });
+
+    test(`a new element added by ${label} gets an integer above fractional layers`, () => {
+        const state = createState();
+        state.importFromJSON(JSON.stringify({
+            pages: [{
+                id: '1',
+                elements: [
+                    { id: '1', zIndex: 2 },
+                    { id: '2', zIndex: 2.5 }
+                ]
+            }],
+            currentPageId: '1',
+            nextElementId: 3
+        }));
+
+        add(state);
+        assert.equal(state.getCurrentPage().elements.at(-1).zIndex, 3);
+    });
 }

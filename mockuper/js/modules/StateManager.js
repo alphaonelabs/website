@@ -193,7 +193,7 @@ class StateManager {
                 }
             }
         }
-        return highest + 1;
+        return Math.floor(highest) + 1;
     }
 
     bringToFront(id) {
