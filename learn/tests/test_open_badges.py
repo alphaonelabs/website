@@ -73,30 +73,127 @@ class _Stmt:
         return self
 
     async def first(self):
-        # Active-credential lookup: bind(user_id, activity_id)
-        for row in self.db.rows:
-            if (
-                row["user_id"] == self.args[0]
-                and row["activity_id"] == self.args[1]
-                and row["status"] == "active"
-            ):
-                return type("R", (), {"id": row["id"]})()
-        return None
+        a = self.args
+
+        # Find an existing active credential.
+        if "SELECT id FROM credentials" in self.sql:
+            for row in self.db.rows:
+                if (
+                    row["user_id"] == a[0]
+                    and row["activity_id"] == a[1]
+                    and row["status"] == "active"
+                ):
+                    return type("R", (), {"id": row["id"]})()
+            return None
+
+        # Reclaim an expired, unused status-list slot.
+        if "UPDATE status_list_slots SET credential_id=?" in self.sql:
+            token = a[0]
+            for slot in self.db.slots:
+                if (
+                    slot["expired"]
+                    and not any(
+                        row.get("status_list_index") == slot["idx"]
+                        for row in self.db.rows
+                    )
+                ):
+                    slot["credential_id"] = token
+                    slot["expired"] = False
+                    return type("R", (), {"idx": slot["idx"]})()
+            return None
+
+        # Allocate the next status-list slot.
+        if "INSERT INTO status_list_slots" in self.sql:
+            token, capacity = a
+            idx = max(
+                (slot["idx"] for slot in self.db.slots),
+                default=-1,
+            ) + 1
+
+            if idx >= capacity:
+                return None
+
+            self.db.slots.append({
+                "idx": idx,
+                "credential_id": token,
+                "expired": False,
+            })
+            return type("R", (), {"idx": idx})()
+
+        raise AssertionError(f"Unexpected SQL in first(): {self.sql}")
 
     async def run(self):
         a = self.args
-        self.db.rows.append(
-            dict(
-                id=a[0], certificate_id=a[1], user_id=a[2], activity_id=a[3],
-                subject_id=a[4], name_disclosed=a[5], credential_jws=a[6],
-                kid=a[7], status="active", issued_at=a[8],
-            )
-        )
+
+        # Release a reservation after a failed issuance.
+        if "UPDATE status_list_slots SET reserved_at=" in self.sql:
+            idx, token = a
+            for slot in self.db.slots:
+                if (
+                    slot["idx"] == idx
+                    and slot["credential_id"] == token
+                ):
+                    slot["expired"] = True
+                    break
+            return type(
+                "R", (),
+                {"meta": {"changes": 1}}
+            )()
+
+        # Insert a credential after successful signing.
+        if "INSERT INTO credentials" in self.sql:
+            (
+                credential_id,
+                certificate_id,
+                user_id,
+                activity_id,
+                subject_id,
+                name_disclosed,
+                credential_jws,
+                kid,
+                issued_at,
+                status_list_index,
+                check_certificate_id,
+                check_user_id,
+            ) = a
+
+            if (
+                check_certificate_id != certificate_id
+                or check_user_id != user_id
+                or not self.db.enrollment_exists
+            ):
+                return type(
+                    "R", (),
+                    {"meta": {"changes": 0}}
+                )()
+
+            self.db.rows.append({
+                "id": credential_id,
+                "certificate_id": certificate_id,
+                "user_id": user_id,
+                "activity_id": activity_id,
+                "subject_id": subject_id,
+                "name_disclosed": name_disclosed,
+                "credential_jws": credential_jws,
+                "kid": kid,
+                "status": "active",
+                "issued_at": issued_at,
+                "status_list_index": status_list_index,
+            })
+
+            return type(
+                "R", (),
+                {"meta": {"changes": 1}}
+            )()
+
+        raise AssertionError(f"Unexpected SQL in run(): {self.sql}")
 
 
 class FakeDB:
     def __init__(self):
         self.rows = []
+        self.slots = []
+        self.enrollment_exists = True
 
     def prepare(self, sql):
         return _Stmt(self, sql)
@@ -105,19 +202,25 @@ class FakeDB:
 async def _fake_sign(payload, kid):
     return f"hdr.{payload['id']}.sig"
 
-
 async def _issue(db, **kw):
     args = dict(
-        db=db, sign_fn=_fake_sign, kid="k1", base_url=BASE,
-        issuer_name="Alpha One Labs", user_id="u1", certificate_id="c1",
-        activity_id="a7", achievement_name="Intro to Python",
+        db=db,
+        sign_fn=_fake_sign,
+        kid="k1",
+        base_url=BASE,
+        issuer_name="Alpha One Labs",
+        user_id="u1",
+        certificate_id="c1",
+        activity_id="a7",
+        achievement_name="Intro to Python",
         achievement_description="Learn Python basics",
         criteria_narrative="Completed all lessons.",
-        learner_name="Jane Doe", include_name=False,
+        learner_name="Jane Doe",
+        include_name=False,
+        status_list_url=f"{BASE}/api/credentials/status-list/k1",
     )
     args.update(kw)
     return await ob.issue_open_badge(**args)
-
 
 @pytest.mark.asyncio
 async def test_issue_is_idempotent():
@@ -185,6 +288,11 @@ CREATE TABLE credentials (
 );
 CREATE UNIQUE INDEX uq_active ON credentials (user_id, activity_id)
     WHERE user_id IS NOT NULL AND status = 'active';
+CREATE TABLE status_list_slots (
+    idx INTEGER PRIMARY KEY,
+    credential_id TEXT NOT NULL UNIQUE,
+    reserved_at TEXT NOT NULL DEFAULT '1970-01-01 00:00:00'
+);
 """
 
 

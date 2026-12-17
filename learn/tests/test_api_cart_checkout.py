@@ -151,7 +151,9 @@ class TestApiAddCartItem:
         return json_request("/api/cart/items", payload, headers=headers or {})
 
     async def test_missing_activity_id_returns_400(self):
-        env = make_env()
+        env = make_env(db=MockDB([
+            make_stmt(first=MockRow(id="usr-1")),
+        ]))
         r = await worker.api_add_cart_item(self._req({}, headers=_user_headers()), env)
         assert r.status == 400
         data = _parse(r)
@@ -159,6 +161,7 @@ class TestApiAddCartItem:
 
     async def test_activity_not_found_returns_404(self):
         env = make_env(db=MockDB([
+            make_stmt(first=MockRow(id="usr-1")), 
             make_stmt(first=None),  # SELECT id,title,price_cents,status FROM activities
         ]))
         r = await worker.api_add_cart_item(
@@ -171,6 +174,7 @@ class TestApiAddCartItem:
     async def test_waitlist_activity_rejected_with_400(self):
         act_row = MockRow(id="act-wl", title="Waitlist Activity", price_cents=1000, status="waitlist")
         env = make_env(db=MockDB([
+            make_stmt(first=MockRow(id="usr-1")),
             make_stmt(first=act_row),  # SELECT id,title,price_cents,status FROM activities
         ]))
         r = await worker.api_add_cart_item(
@@ -220,13 +224,14 @@ class TestApiAddCartItem:
         )
 
         env = make_env(db=MockDB([
-            make_stmt(first=act_row),   # 1. SELECT activity
-            make_stmt(first=None),      # 2. SELECT active cart (not found -> create)
-            make_stmt(),                # 3. INSERT INTO activity_carts
-            make_stmt(),                # 4. INSERT OR IGNORE INTO activity_cart_items
-            make_stmt(),                # 5. UPDATE activity_carts set updated_at
-            make_stmt(first=MockRow(id="cart-new")),  # 6. _cart_payload -> _active_cart_id
-            make_stmt(all_results=[item_row]),        # 7. _cart_payload -> SELECT items
+            make_stmt(first=MockRow(id="usr-1")),  # 1. Active account check
+            make_stmt(first=act_row),              # 2. SELECT activity
+            make_stmt(first=None),                 # 3. SELECT active cart
+            make_stmt(),                           # 4. INSERT INTO activity_carts
+            make_stmt(),                           # 5. INSERT OR IGNORE INTO activity_cart_items
+            make_stmt(),                           # 6. UPDATE activity_carts
+            make_stmt(first=MockRow(id="cart-new")),  # 7. _cart_payload -> active cart
+            make_stmt(all_results=[item_row]),       # 8. _cart_payload -> items
         ]))
 
         r = await worker.api_add_cart_item(
@@ -378,6 +383,7 @@ class TestApiCreateCheckout:
 
     async def test_empty_cart_returns_400(self):
         env = make_env(db=MockDB([
+            make_stmt(first=MockRow(id="usr-1")),
             make_stmt(first=None),  # no active cart
         ]))
         r = await worker.api_create_checkout(self._req(headers=_user_headers()), env)
@@ -404,13 +410,15 @@ class TestApiCreateCheckout:
             return_value=MockRow(meta={"changes": 1})
         )
 
+
         env = make_env(db=MockDB([
-            make_stmt(first=cart_row),            # 1. _active_cart_id
-            make_stmt(all_results=[free_item]),   # 2. _cart_payload items
-            mock_enroll_stmt,                     # 3. guarded enrollment INSERT
+            make_stmt(first=MockRow(id="usr-1")),  # Active account check
+            make_stmt(first=cart_row),             # 1. _active_cart_id
+            make_stmt(all_results=[free_item]),    # 2. _cart_payload items
+            mock_enroll_stmt,                      # 3. guarded enrollment INSERT
             make_stmt(first=MockRow(id="usr-1")),
-            make_stmt(),                          # 4. INSERT checkout session
-            make_stmt(),                          # 5. UPDATE activity cart
+            make_stmt(),                           # 4. INSERT checkout session
+            make_stmt(),                           # 5. UPDATE activity cart
         ]))
 
         r = await worker.api_create_checkout(self._req(headers=_user_headers()), env)
@@ -474,9 +482,10 @@ class TestApiCreateCheckout:
         )
 
         env = make_env(db=MockDB([
-            make_stmt(first=cart_row),            # 1. _active_cart_id
-            make_stmt(all_results=[paid_item]),   # 2. _cart_payload items
-            make_stmt(),                          # 3. INSERT INTO activity_checkout_sessions
+            make_stmt(first=MockRow(id="usr-1")),  # Active account check
+            make_stmt(first=cart_row),             # 1. _active_cart_id
+            make_stmt(all_results=[paid_item]),    # 2. _cart_payload items
+            make_stmt(),                            # 3. INSERT INTO activity_checkout_sessions
         ]))
 
         stripe_mock = AsyncMock(return_value={
@@ -511,6 +520,7 @@ class TestApiCreateCheckout:
         )
 
         env = make_env(db=MockDB([
+            make_stmt(first=MockRow(id="usr-1")), 
             make_stmt(first=cart_row),
             make_stmt(all_results=[paid_item]),
         ]))

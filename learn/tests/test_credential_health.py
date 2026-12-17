@@ -11,7 +11,71 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey 
 import credentials  # noqa: E402
 import status_list as sl  # noqa: E402
 from tests.helpers import MockDB, MockRequest, MockRow, load_worker, make_env, make_stmt  # noqa: E402
+import sqlite3
+from types import SimpleNamespace
 
+
+HEALTH_SCHEMA = """
+CREATE TABLE credentials (
+    id TEXT PRIMARY KEY,
+    kid TEXT,
+    status TEXT,
+    status_list_index INTEGER
+);
+
+CREATE TABLE status_list_slots (
+    idx INTEGER PRIMARY KEY,
+    credential_id TEXT,
+    reserved_at TEXT
+);
+
+INSERT INTO credentials VALUES
+    ('1','k1','active',0),
+    ('2','k1','active',1),
+    ('3','k1','revoked',2),
+    ('4','old','active',3);
+
+INSERT INTO status_list_slots VALUES
+    (0,'1','x'),
+    (1,'2','x'),
+    (2,'3','x'),
+    (3,'4','x'),
+    (4,'z','x');
+"""
+class SqlD1:
+    def __init__(self, schema):
+        self.conn = sqlite3.connect(":memory:")
+        self.conn.row_factory = sqlite3.Row
+        self.conn.executescript(schema)
+
+    def prepare(self, sql):
+        return SqlStatement(self.conn, sql)
+
+
+class SqlStatement:
+    def __init__(self, conn, sql):
+        self.conn = conn
+        self.sql = sql
+        self.params = ()
+
+    def bind(self, *params):
+        self.params = params
+        return self
+
+    async def all(self):
+        cursor = self.conn.execute(self.sql, self.params)
+        rows = [
+            SimpleNamespace(**dict(row))
+            for row in cursor.fetchall()
+        ]
+        return SimpleNamespace(results=rows)
+
+    async def first(self):
+        cursor = self.conn.execute(self.sql, self.params)
+        row = cursor.fetchone()
+        return SimpleNamespace(**dict(row)) if row else None
+
+    
 worker = load_worker()
 
 ISSUER = "https://learn.example.org"
@@ -70,6 +134,20 @@ async def test_healthy_configuration_reports_ok_and_usage_by_kid():
     assert body["credentials_by_kid"] == [{"kid": KID, "total": 3, "active": 2, "published": True}]
     assert body["status_list"] == {"used": 3, "capacity": sl.STATUS_LIST_SIZE}
 
+async def test_health_accepts_line_wrapped_signing_key():
+    env = _env(_db([]))
+
+    key_b64 = env.CREDENTIAL_SIGNING_KEY
+    mid = len(key_b64) // 2
+    env.CREDENTIAL_SIGNING_KEY = key_b64[:mid] + "\n" + key_b64[mid:]
+
+    r = await worker.api_admin_credential_health(_req(), env)
+    body = json.loads(r.body)
+
+    assert r.status == 200
+    assert body["signing_key_matches_published"] is True
+    assert "CREDENTIAL_SIGNING_KEY is not valid base64" not in body["warnings"]
+
 
 async def test_warns_when_a_used_kid_is_not_published():
     rows = [MockRow(kid=KID, total=1, active=1), MockRow(kid="old", total=4, active=4)]
@@ -112,3 +190,45 @@ async def test_missing_tables_are_reported_not_fatal():
     r = await worker.api_admin_credential_health(_req(), env)
     assert r.status == 200
     assert any("POST /api/init" in w for w in json.loads(r.body)["warnings"])
+
+async def test_health_route_is_registered_and_requires_admin_auth():
+    env = _env(_db([]))
+
+    anon = MockRequest(
+        method="GET",
+        url="http://localhost/api/admin/credentials/health",
+        headers={},
+    )
+    assert (await worker._dispatch(anon, env)).status == 401
+
+    wrong = MockRequest(
+        method="GET",
+        url="http://localhost/api/admin/credentials/health",
+        headers={
+            "Authorization": "Basic "
+            + base64.b64encode(b"admin:nope").decode()
+        },
+    )
+    assert (await worker._dispatch(wrong, env)).status == 401
+
+    good = await worker._dispatch(_req(), env)
+    assert good.status == 200
+    assert "warnings" in json.loads(good.body)
+
+async def test_health_aggregates_active_and_revoked_per_kid_from_real_sql():
+    db = SqlD1(HEALTH_SCHEMA)
+
+    body = json.loads(
+        (await worker.api_admin_credential_health(_req(), _env(db))).body
+    )
+
+    by = {c["kid"]: c for c in body["credentials_by_kid"]}
+
+    assert by["k1"] == {
+        "kid": "k1",
+        "total": 3,
+        "active": 2,
+        "published": True,
+    }
+    assert by["old"]["published"] is False
+    assert body["status_list"]["used"] == 5

@@ -105,7 +105,11 @@ async def test_issued_credential_carries_status_entry_and_stores_index():
 
 
 async def test_full_status_list_aborts_issuance():
-    db = MockDB([make_stmt(first=None), make_stmt(first=MockRow(idx=sl.STATUS_LIST_SIZE))])
+    db = MockDB([
+        make_stmt(first=None),
+        make_stmt(first=None),
+        make_stmt(first=None),
+    ])
 
     async def sign(payload, kid):
         raise AssertionError("must not sign")
@@ -135,7 +139,26 @@ async def test_status_list_is_signed_and_marks_exactly_the_revoked_slots():
     bits = sl.decode_list(subject["encodedList"])
     assert {i for i in range(64) if sl.is_set(bits, i)} == {3, 12}
 
+async def test_status_list_accepts_line_wrapped_signing_key():
+    env = _env(MockDB([make_stmt(all_results=[])]))
 
+    key_b64 = env.CREDENTIAL_SIGNING_KEY
+    mid = len(key_b64) // 2
+    env.CREDENTIAL_SIGNING_KEY = key_b64[:mid] + "\n" + key_b64[mid:]
+
+    r = await worker.api_get_status_list(MockRequest(), env)
+
+    assert r.status == 200
+    assert r.headers["Content-Type"] == "application/vc+jwt"
+
+    payload = await credentials.verify_jws(r.body, PUB)
+    assert payload is not None
+    assert payload["type"] == [
+        "VerifiableCredential",
+        "BitstringStatusListCredential",
+    ]
+
+    
 async def test_status_list_404_when_unconfigured():
     r = await worker.api_get_status_list(MockRequest(), _env(MockDB([]), configured=False))
     assert r.status == 404

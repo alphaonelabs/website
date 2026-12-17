@@ -181,6 +181,15 @@ async def test_cleanup_failure_after_commit_does_not_fail_the_deletion() -> None
     resp = await _delete(db)
     assert resp.status == 200
     assert len(db.batch_attempts) == 1
+    execs = [(e[1], e[2]) for e in db.events if e[0] == "exec"]
+    failed = execs.index((CART_ITEMS_SQL, ("cart-1",)))
+    later = execs[failed + 1:]
+
+    assert ("DELETE FROM user_profiles WHERE user_id=?", ("u1",)) in later
+    assert (
+        "UPDATE activities SET status='archived' WHERE host_id=? AND status <> 'archived'",
+        ("u1",),
+    ) in later
 
 
 def _enroll_db() -> sqlite3.Connection:

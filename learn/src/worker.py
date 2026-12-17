@@ -668,6 +668,10 @@ async def _ensure_user_profile(env, user_id: str, enc: str, referred_by_user_id:
     ).run()
     return {"referral_code": code, "referral_earnings_cents": 0, "referred_by_user_id": referred_by_user_id or ""}
 
+_ACTIVE_USER_SQL = (
+    "EXISTS (SELECT 1 FROM users WHERE id=? "
+    "AND password_hash NOT LIKE 'deleted:%')"
+)
 async def _account_is_active(env, user_id: str) -> bool:
     row = await env.DB.prepare(
         "SELECT id FROM users WHERE id=? AND password_hash NOT LIKE 'deleted:%'"
@@ -1106,6 +1110,7 @@ _DDL = [
     """CREATE TABLE IF NOT EXISTS status_list_slots (
         idx           INTEGER PRIMARY KEY AUTOINCREMENT,
         credential_id TEXT NOT NULL UNIQUE
+        reserved_at   TEXT NOT NULL DEFAULT (datetime('now'))
     )""",
     """CREATE UNIQUE INDEX IF NOT EXISTS uq_credentials_status_index
         ON credentials (status_list_index)
@@ -1277,6 +1282,7 @@ async def init_db(env):
         "ALTER TABLE session_attendance ADD COLUMN updated_at TEXT",
         "ALTER TABLE notifications ADD COLUMN legacy_notification_id TEXT",
         "ALTER TABLE user_profiles ADD COLUMN referral_code_hash TEXT",
+        "ALTER TABLE status_list_slots ADD COLUMN reserved_at TEXT NOT NULL DEFAULT '1970-01-01 00:00:00'",
     ]
     for sql in legacy_alters:
         try:
@@ -3236,15 +3242,23 @@ def _env_str(env, name: str) -> str:
     value = getattr(env, name, "")
     return value.strip() if isinstance(value, str) else ""
 
+def _decode_signing_key(key_b64: str) -> bytes:
+    """Strict base64, tolerant of line wrapping. Raises ValueError if invalid."""
+    return base64.b64decode("".join(key_b64.split()), validate=True)
+
 def _credential_issuer_url(env) -> str:
     """Canonical public origin used inside credential ids. Empty means not configured."""
-    url = (getattr(env, "CREDENTIAL_ISSUER_URL", "") or "").strip().rstrip("/")
-    parsed = urlparse(url)
+    url = _env_str(env, "CREDENTIAL_ISSUER_URL").rstrip("/")
+    try:
+        parsed = urlparse(url)
+        hostname = parsed.hostname
+    except ValueError:
+        return ""
     if parsed.path or parsed.query or parsed.fragment or not parsed.netloc:
         return ""
     if parsed.scheme == "https":
         return url
-    if parsed.scheme == "http" and parsed.hostname in ("localhost", "127.0.0.1"):
+    if parsed.scheme == "http" and hostname in ("localhost", "127.0.0.1"):
         return url
     return ""
 
@@ -3281,14 +3295,16 @@ async def _signing_key_matches_published(private_pkcs8: bytes, kid: str, public_
     ])
     if cache_key in _KEY_CHECK_CACHE:
         return _KEY_CHECK_CACHE[cache_key]
-    matched = False
     try:
         jwk = next((k for k in credentials.load_public_jwks(public_raw) if k["kid"] == kid), None)
-        if jwk:
+        if jwk is None:
+            matched = False                      # confirmed: kid not published
+        else:
             probe = await credentials.sign_jws({"probe": kid}, private_pkcs8, kid, typ="JWT")
-            matched = await credentials.verify_jws(probe, credentials.b64url_decode(jwk["x"])) is not None
+            matched = await credentials.verify_jws(
+                probe, credentials.b64url_decode(jwk["x"])) is not None  # confirmed either way
     except Exception:
-        matched = False
+        return False                             # transient or bad input: fail closed, do not cache
     if len(_KEY_CHECK_CACHE) < 16:
         _KEY_CHECK_CACHE[cache_key] = matched
     return matched
@@ -3327,7 +3343,15 @@ async def _issue_credential_for_certificate(env, request, enrollment, cert_uuid,
             return ""  # credentials not configured on this deployment
 
         # Never issue a credential nobody can verify.
-        private_pkcs8 = base64.b64decode(key_b64)
+        try:
+            private_pkcs8 = _decode_signing_key(key_b64)
+        except ValueError:
+            print(json.dumps({
+                "level": "warn",
+                "where": "issue_credential",
+                "error": "CREDENTIAL_SIGNING_KEY is not valid base64",
+            }))
+            return ""
         if not await _signing_key_matches_published(private_pkcs8, kid, public_raw):
             print(json.dumps({"level": "warn", "where": "issue_credential",
                               "error": "signing key does not match the published JWK"}))
@@ -3581,7 +3605,7 @@ def _credential_format(request, suffix) -> str:
 
 
 def _credential_page_html(*, valid, reason, revoked, name, achievement, description,
-                          issuer, issued_at, kid, token) -> str:
+                          issuer, issued_at, kid, token, show_links) -> str:
     if revoked:
         banner_cls, banner = "bg-red-100 text-red-800", "This credential has been revoked."
     elif valid:
@@ -3591,6 +3615,11 @@ def _credential_page_html(*, valid, reason, revoked, name, achievement, descript
     detail = "" if valid else f'<p class="mt-2 text-sm">{_html_escape(reason)}</p>'
     who = _html_escape(name) if name else "Name not disclosed by the holder"
     t = _html_escape(token)
+    links = (
+        '<p class="mt-6 text-sm">Machine-readable: '
+        f'<a class="underline" href="/credentials/{t}.json">JSON-LD</a> · '
+        f'<a class="underline" href="/credentials/{t}.jwt">Signed JWT</a></p>'
+    ) if show_links else ""
     return (
         '<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1.0">'
@@ -3612,9 +3641,7 @@ def _credential_page_html(*, valid, reason, revoked, name, achievement, descript
         f'<div><dt class="font-bold">Issued</dt><dd>{_html_escape(issued_at)}</dd></div>'
         f'<div><dt class="font-bold">Signing key</dt><dd>{_html_escape(kid)}</dd></div>'
         '</dl>'
-        '<p class="mt-6 text-sm">Machine-readable: '
-        f'<a class="underline" href="/credentials/{t}.json">JSON-LD</a> · '
-        f'<a class="underline" href="/credentials/{t}.jwt">Signed JWT</a></p>'
+        + links +
         '</article></main>' + _ssr_footer() + '</body></html>'
     )
 
@@ -3674,10 +3701,11 @@ async def api_get_credential(request, env, token: str, suffix=None):
     name = identifiers[0].get("identityHash", "") if identifiers and isinstance(identifiers[0], dict) else ""
     issuer = (payload.get("issuer") or {}).get("name", "") if check["valid"] else ""
     page = _credential_page_html(
-        valid=check["valid"], reason=check["reason"], revoked=revoked,
-        name=name, achievement=achievement.get("name", "Credential"),
-        description=achievement.get("description", ""), issuer=issuer,
-        issued_at=row.issued_at, kid=row.kid, token=token,
+    valid=check["valid"], reason=check["reason"], revoked=revoked,
+    name=name, achievement=achievement.get("name", "Credential"),
+    description=achievement.get("description", ""), issuer=issuer,
+    issued_at=row.issued_at, kid=row.kid, token=token,
+    show_links=check["valid"] and not revoked,
     )
     return Response(page, headers={
         "Content-Type": "text/html; charset=utf-8",
@@ -3706,7 +3734,7 @@ async def api_get_status_list(request, env):
         if not isinstance(public_raw, str):
             raise ValueError("CREDENTIAL_PUBLIC_JWKS must be configured")
 
-        private_pkcs8 = base64.b64decode(key_b64, validate=True)
+        private_pkcs8 = _decode_signing_key(key_b64)
 
         if not await _signing_key_matches_published(
             private_pkcs8, kid, public_raw
@@ -3852,13 +3880,19 @@ async def api_admin_credential_health(req, env):
     key_matches = False
     if kid and key_b64 and isinstance(public_raw, str) and signing_kid_published:
         try:
-            key_matches = await _signing_key_matches_published(
-                base64.b64decode(key_b64), kid, public_raw
+            private_pkcs8 = _decode_signing_key(key_b64)
+        except ValueError:
+            warnings.append("CREDENTIAL_SIGNING_KEY is not valid base64")
+        else:
+            try:
+                key_matches = await _signing_key_matches_published(
+                private_pkcs8, kid, public_raw
             )
-        except Exception:
-            key_matches = False
-        if not key_matches:
-            warnings.append("signing key does not match the published JWK")
+            except Exception:
+                key_matches = False
+                
+            if not key_matches:
+                warnings.append("signing key does not match the published JWK")
 
     by_kid = []
     slots_used = 0
@@ -3881,7 +3915,7 @@ async def api_admin_credential_health(req, env):
                     "which is not published; they cannot be verified"
                 )
         used_row = await env.DB.prepare(
-            "SELECT COALESCE(MAX(idx), 0) AS used FROM status_list_slots"
+            "SELECT COALESCE(MAX(idx) + 1, 0) AS used FROM status_list_slots"
         ).first()
         slots_used = int(getattr(used_row, "used", 0) or 0)
     except Exception as exc:
@@ -6857,6 +6891,8 @@ async def api_add_cart_item(req, env):
     owner, owner_err = _cart_owner(req, env, body, require_human=True)
     if owner_err:
         return owner_err
+    if owner["kind"] == "user" and not await _account_is_active(env, owner["user_id"]):
+        return err("Account is no longer active", 401)
     activity_id = _legacy_text(body.get("activity_id")).strip()
     session_id = _legacy_text(body.get("session_id")).strip()
     if not activity_id:
@@ -6979,85 +7015,127 @@ async def api_create_checkout(req, env):
     body, bad_resp = await parse_json_object(req)
     if bad_resp:
         return bad_resp
+
     owner, owner_err = _cart_owner(req, env, body, require_human=True)
     if owner_err:
         return owner_err
+
+    if owner["kind"] == "user" and not await _account_is_active(env, owner["user_id"]):
+        return err("Account is no longer active", 401)
+
     cart = await _cart_payload(env, owner)
     cart_id = (cart.get("cart") or {}).get("id") or ""
     items = cart.get("items") or []
-    paid_items = [i for i in items if int(i.get("unit_price_cents") or 0) > 0]
+
+    paid_items = [
+        item for item in items
+        if int(item.get("unit_price_cents") or 0) > 0
+    ]
+
     if not cart_id or not items:
         return err("Add at least one activity to your cart before checkout", 400)
 
+    # FREE CHECKOUT
     if not paid_items:
-        enrolled = 0
-        if owner["kind"] == "user":
-            for item in items:
-                try:
-                    insert_res = await env.DB.prepare(_CHECKOUT_ENROLL_SQL).bind(
-                       new_id(),
-                       item.get("activity_id", ""),
-                       owner["user_id"],
-                       "participant",
-                       "active",
-                        owner["user_id"],
-                    ).run()
-                    meta = getattr(insert_res, "meta", None)
-                    changes = meta.get("changes") if isinstance(meta, dict) else getattr(meta, "changes", None)
-                    if changes != 0:
-                        enrolled += 1
-                except Exception as exc:
-                    await capture_exception(exc, req, env, "api_create_checkout.free_enroll")
-        if owner["kind"] == "user" and not await _account_is_active(
-            env, owner["user_id"]
-        ):
-            return err("Account is no longer active", 401)
         free_session_id = "free_" + new_id()
+
         if owner["kind"] == "user":
-            await env.DB.prepare(
-                "INSERT INTO activity_checkout_sessions"
-                " (id,user_id,guest_id,owner_kind,cart_id,stripe_session_id,status,amount_total,currency,completed_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,datetime('now'))"
-            ).bind(
-                new_id(),
-                owner["user_id"],
-                "",
-                "user",
-                cart_id,
-                free_session_id,
-                "paid",
-                0,
-                "USD",
-            ).run()
-        else:
-            await env.DB.prepare(
-                "INSERT INTO activity_checkout_sessions"
-                " (id,user_id,guest_id,owner_kind,cart_id,stripe_session_id,status,amount_total,currency,completed_at)"
-                " VALUES (?,NULL,?,?,?,?,?,?,?,datetime('now'))"
-            ).bind(
-                new_id(),
-                owner["guest_id"],
-                "guest",
-                cart_id,
-                free_session_id,
-                "paid",
-                0,
-                "USD",
-            ).run()
-        if owner["kind"] == "user":
-            await env.DB.prepare(
-                "UPDATE activity_carts SET status='checked_out', updated_at=datetime('now') WHERE id=? AND user_id=? AND owner_kind='user'"
-            ).bind(cart_id, owner["user_id"]).run()
-            return ok({"free_checkout": True, "enrolled": enrolled, "guest": False, "session_id": free_session_id}, "Free activities joined")
+            statements = []
+
+            for item in items:
+                statements.append(
+                    env.DB.prepare(_CHECKOUT_ENROLL_SQL).bind(
+                        new_id(),
+                        item.get("activity_id", ""),
+                        owner["user_id"],
+                        "participant",
+                        "active",
+                        owner["user_id"],
+                    )
+                )
+
+            statements.extend([
+                env.DB.prepare(
+                    "INSERT INTO activity_checkout_sessions"
+                    " (id,user_id,guest_id,owner_kind,cart_id,stripe_session_id,status,amount_total,currency,completed_at)"
+                    " SELECT ?,?,?,?,?,?,?,?,?,datetime('now') WHERE "
+                    + _ACTIVE_USER_SQL
+                ).bind(
+                    new_id(),
+                    owner["user_id"],
+                    "",
+                    "user",
+                    cart_id,
+                    free_session_id,
+                    "paid",
+                    0,
+                    "USD",
+                    owner["user_id"],
+                ),
+                env.DB.prepare(
+                    "UPDATE activity_carts SET status='checked_out', updated_at=datetime('now')"
+                    " WHERE id=? AND user_id=? AND owner_kind='user' AND "
+                    + _ACTIVE_USER_SQL
+                ).bind(
+                    cart_id,
+                    owner["user_id"],
+                    owner["user_id"],
+                ),
+            ])
+
+            results = await env.DB.batch(statements)
+
+            if results and _rows_changed(results[-2]) == 0:
+                return err("Account is no longer active", 401)
+
+            enrolled = sum(
+                1 for result in (results or [])[:-2]
+                if _rows_changed(result) != 0
+            )
+
+            return ok(
+                {
+                    "free_checkout": True,
+                    "enrolled": enrolled,
+                    "guest": False,
+                    "session_id": free_session_id,
+                },
+                "Free activities joined",
+            )
+
         await env.DB.prepare(
-            "UPDATE activity_carts SET status='checked_out', updated_at=datetime('now') WHERE id=? AND guest_id=? AND owner_kind='guest'"
+            "INSERT INTO activity_checkout_sessions"
+            " (id,user_id,guest_id,owner_kind,cart_id,stripe_session_id,status,amount_total,currency,completed_at)"
+            " VALUES (?,NULL,?,?,?,?,?,?,?,datetime('now'))"
+        ).bind(
+            new_id(),
+            owner["guest_id"],
+            "guest",
+            cart_id,
+            free_session_id,
+            "paid",
+            0,
+            "USD",
+        ).run()
+
+        await env.DB.prepare(
+            "UPDATE activity_carts SET status='checked_out', updated_at=datetime('now')"
+            " WHERE id=? AND guest_id=? AND owner_kind='guest'"
         ).bind(cart_id, owner["guest_id"]).run()
+
         return ok(
-            {"free_checkout": True, "enrolled": 0, "guest": True, "session_id": free_session_id},
+            {
+                "free_checkout": True,
+                "enrolled": 0,
+                "guest": True,
+                "session_id": free_session_id,
+            },
             "Free activities selected. Create or sign in to attach them to your dashboard.",
         )
 
+    # PAID CHECKOUT
     origin = f"{urlparse(req.url).scheme}://{urlparse(req.url).netloc}"
+
     fields: Dict[str, Any] = {
         "mode": "payment",
         "success_url": origin + "/checkout-success?session_id={CHECKOUT_SESSION_ID}",
@@ -7068,16 +7146,22 @@ async def api_create_checkout(req, env):
         "metadata[guest_id]": owner["guest_id"],
         "metadata[cart_id]": cart_id,
     }
+
     for idx, item in enumerate(paid_items):
         name = item.get("title") or "Alpha One Labs activity"
         fields[f"line_items[{idx}][quantity]"] = int(item.get("quantity") or 1)
         fields[f"line_items[{idx}][price_data][currency]"] = "usd"
-        fields[f"line_items[{idx}][price_data][unit_amount]"] = int(item.get("unit_price_cents") or 0)
+        fields[f"line_items[{idx}][price_data][unit_amount]"] = int(
+            item.get("unit_price_cents") or 0
+        )
         fields[f"line_items[{idx}][price_data][product_data][name]"] = name[:120]
-        fields[f"line_items[{idx}][price_data][product_data][metadata][activity_id]"] = item.get("activity_id", "")
+        fields[f"line_items[{idx}][price_data][product_data][metadata][activity_id]"] = (
+            item.get("activity_id", "")
+        )
 
     try:
         session = await _stripe_form_request(env, "/checkout/sessions", fields)
+
         if owner["kind"] == "user":
             await env.DB.prepare(
                 "INSERT INTO activity_checkout_sessions"
@@ -7111,7 +7195,15 @@ async def api_create_checkout(req, env):
                 int(session.get("amount_total") or cart.get("subtotal_cents") or 0),
                 (session.get("currency") or "usd").upper(),
             ).run()
-        return ok({"checkout_url": session.get("url"), "session_id": session.get("id")}, "Checkout created")
+
+        return ok(
+            {
+                "checkout_url": session.get("url"),
+                "session_id": session.get("id"),
+            },
+            "Checkout created",
+        )
+
     except Exception as exc:
         await capture_exception(exc, req, env, "api_create_checkout")
         return err(str(exc), 500)
@@ -10034,7 +10126,9 @@ async def _dispatch(request, env):
             return await api_revoke_credential(
                 request, env, m_cred_revoke.group(1)
             )
-
+        if path == "/api/admin/credentials/health" and method == "GET":
+            return await api_admin_credential_health(request, env)
+        
         return err("API endpoint not found", 404)
 
     return await serve_static(path, env, request)

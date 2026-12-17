@@ -561,12 +561,34 @@
       const payload = await res.json();
 
       if (res.ok) {
-        if (certWin) certWin.location.href = '/certificate.html?uuid=' + encodeURIComponent(payload.data.uuid);
-        else window.location.href = '/certificate.html?uuid=' + encodeURIComponent(payload.data.uuid);
-        button.disabled = false;
-        button.innerHTML = originalHtml;
-        return;
+
+    const credentialId = payload.data && payload.data.credential_id;
+    if (credentialId) {
+      const note = document.getElementById('certificate-note');
+      if (note) {
+        const link = document.createElement('a');
+        link.href = '/my-credentials';
+        link.className = 'underline';
+        link.textContent = 'View it in My credentials';
+
+        note.replaceChildren(
+          document.createTextNode('Your digital credential was issued. '),
+          link
+        );
       }
+    }
+
+    // Existing PDF generation flow — unchanged
+    if (certWin) {
+      certWin.location.href = '/certificate.html?uuid=' + encodeURIComponent(payload.data.uuid);
+    } else {
+      window.location.href = '/certificate.html?uuid=' + encodeURIComponent(payload.data.uuid);
+    }
+
+    button.disabled = false;
+    button.innerHTML = originalHtml;
+    return;
+    }
       if (certWin) certWin.close();
 
       if (res.status === 400) {

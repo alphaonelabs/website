@@ -760,13 +760,11 @@
       note.textContent = 'Complete all sessions in this activity to unlock your certificate.';
       error.classList.add('hidden');
     }
-
     async function generateCertificate() {
       const error = document.getElementById('certificate-error');
       const button = document.getElementById('btn-certificate');
       error.classList.add('hidden');
       error.textContent = '';
-
       if (!token) {
         window.location.href = '/login.html';
         return;
@@ -776,11 +774,10 @@
         error.classList.remove('hidden');
         return;
       }
-
       const originalHtml = button.innerHTML;
       button.disabled = true;
       button.innerHTML = '<i class="fas fa-spinner fa-spin"></i>Generating...';
-
+      
       try {
         const includeName = document.getElementById('credential-name-consent').checked;
         const res = await fetch(
@@ -797,47 +794,50 @@
           }
         );
         const payload = await res.json();
-
         if (res.ok) {
-          window.open('/certificate.html?uuid=' + encodeURIComponent(payload.data.uuid), '_blank');
-          button.disabled = false;
-          button.innerHTML = originalHtml;
-          return;
-        }
+          const credentialId = payload.data && payload.data.credential_id;
+        if (credentialId) {
+          const note = document.getElementById('certificate-note');
+          if (note) {
+            const link = document.createElement('a');
+            link.href = '/my-credentials';
+            link.className = 'underline';
+            link.textContent = 'View it in My credentials';
 
-        if (res.status === 400) {
-          error.textContent = payload.error || 'Something went wrong. Please try again.';
-        } else {
-          error.textContent = 'Something went wrong. Please try again.';
+          note.replaceChildren(
+            document.createTextNode('Your digital credential was issued. '),
+            link
+          );
         }
-        error.classList.remove('hidden');
-      } catch (e) {
-        error.textContent = 'Something went wrong. Please try again.';
-        error.classList.remove('hidden');
       }
+
+      // Existing PDF generation flow
+      window.open(
+        '/certificate.html?uuid=' + encodeURIComponent(payload.data.uuid),
+        '_blank'
+      );
 
       button.disabled = false;
       button.innerHTML = originalHtml;
+      return;
     }
 
-    let serverActivityDetailPayloadRead = false;
-    let serverActivityDetailPayload = null;
-    function readServerActivityDetail(activityRef) {
-      if (token) return null;
-      if (!serverActivityDetailPayloadRead) {
-        serverActivityDetailPayloadRead = true;
-        const el = document.getElementById('server-activity-detail-data');
-        if (el) {
-          try { serverActivityDetailPayload = JSON.parse(el.textContent || '{}'); }
-          catch (_) { serverActivityDetailPayload = null; }
-        }
-      }
-      const a = serverActivityDetailPayload && serverActivityDetailPayload.activity;
-      if (!a) return null;
-      const ref = String(activityRef || '');
-      if (String(a.slug || '') !== ref && String(a.id || '') !== ref) return null;
-      return serverActivityDetailPayload;
+    if (res.status === 400) {
+      error.textContent = payload.error || 'Something went wrong. Please try again.';
+    } else {
+      error.textContent = 'Something went wrong. Please try again.';
     }
+
+    error.classList.remove('hidden');
+
+  } catch (e) {
+    error.textContent = 'Something went wrong. Please try again.';
+    error.classList.remove('hidden');
+  }
+
+  button.disabled = false;
+  button.innerHTML = originalHtml;
+}
 
     function normalizeActivityDetailPayload(body) {
       const payload = body && body.data && body.data.activity ? body.data : body;

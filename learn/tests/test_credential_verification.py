@@ -95,8 +95,10 @@ async def test_revoked_is_410_for_machines_and_flagged_in_html():
     r = await worker.api_get_credential(_req(), _env(_row(jws, "revoked")), TOKEN, ".json")
     assert r.status == 410
     page = await worker.api_get_credential(_req(), _env(_row(jws, "revoked")), TOKEN)
-    assert page.status == 200 and "revoked" in page.body
-
+    assert page.status == 200
+    assert "revoked" in page.body.lower()
+    assert ".json" not in page.body
+    assert ".jwt" not in page.body
 
 async def test_unknown_token_is_404():
     r = await worker.api_get_credential(_req(), _env(None), TOKEN)
@@ -133,7 +135,7 @@ async def test_tampered_signature_is_reported_invalid():
     assert "could not be verified" in page.body
     assert "signature does not match" in page.body
     machine = await worker.api_get_credential(
-    _req(), _env(_row(bad)), TOKEN, ".json"
+        _req(), _env(_row(bad)), TOKEN, ".json"
     )
     assert machine.status == 500
     _assert_no_store(machine)

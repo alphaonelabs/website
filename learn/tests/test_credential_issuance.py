@@ -109,7 +109,31 @@ async def test_hook_issues_signed_credential_with_consented_name():
     "identityHash": "Jane Doe",
 }]
 
+async def test_hook_accepts_line_wrapped_signing_key():
+    insert = make_stmt()
+    db = MockDB([
+        make_stmt(first=_activity()),
+        make_stmt(first=_learner_name()),
+        make_stmt(first=None),
+        make_stmt(first=MockRow(idx=1)),
+        insert,
+    ])
+    env, pub = _env(db)
 
+    key_b64 = env.CREDENTIAL_SIGNING_KEY
+    mid = len(key_b64) // 2
+    env.CREDENTIAL_SIGNING_KEY = key_b64[:mid] + "\n" + key_b64[mid:]
+
+    cred_id = await worker._issue_credential_for_certificate(
+        env, MockRequest(), _enrollment(), "cert-1", "u1", True
+    )
+
+    assert cred_id
+    token = insert.bind.call_args.args[6]
+    payload = await credentials.verify_jws(token, pub)
+    assert payload is not None
+
+    
 async def test_hook_without_consent_signs_no_name():
     insert = make_stmt()
     db = MockDB([make_stmt(first=_activity()), make_stmt(first=None), make_stmt(first=MockRow(idx=1)),insert,])
@@ -143,6 +167,57 @@ async def test_hook_skips_when_not_configured():
     )
     assert out == "" and db._idx == 0
 
+async def test_hook_returns_empty_for_malformed_signing_key():
+    db = MockDB([])
+    env, _ = _env(db)
+    env.CREDENTIAL_SIGNING_KEY = "not base64!!"
+
+    out = await worker._issue_credential_for_certificate(
+        env, MockRequest(), _enrollment(), "cert-1", "u1", True
+    )
+
+    assert out == ""
+    assert db._idx == 0
+
+async def test_signing_key_probe_retries_after_signing_failure(monkeypatch):
+    worker._KEY_CHECK_CACHE.clear()
+
+    real_sign = credentials.sign_jws
+    calls = 0
+
+    async def flaky_sign(payload, key, kid, typ="JWT"):
+        nonlocal calls
+        calls += 1
+
+        if calls == 1:
+            raise RuntimeError("temporary signing failure")
+
+        return await real_sign(payload, key, kid, typ=typ)
+
+    monkeypatch.setattr(credentials, "sign_jws", flaky_sign)
+
+    db = MockDB([])
+    env, pub = _env(db)
+
+    try:
+        first = await worker._signing_key_matches_published(
+            base64.b64decode(env.CREDENTIAL_SIGNING_KEY),
+            KID,
+            env.CREDENTIAL_PUBLIC_JWKS,
+        )
+        assert first is False
+
+        second = await worker._signing_key_matches_published(
+            base64.b64decode(env.CREDENTIAL_SIGNING_KEY),
+            KID,
+            env.CREDENTIAL_PUBLIC_JWKS,
+        )
+
+        assert second is True
+        assert calls == 2
+    finally:
+        worker._KEY_CHECK_CACHE.clear()
+    
 async def test_hook_never_raises_when_signing_fails(monkeypatch):
     real = credentials.sign_jws
 
@@ -263,6 +338,7 @@ async def test_generate_issues_credential_for_pre_existing_certificate():
     "https://learn.example.org?tenant=x",
     "https://learn.example.org#frag",
     "https://learn.example.org/sub",
+    "https://[",
 ])
 def test_issuer_url_rejects_query_fragment_and_path(url):
     env = make_env()

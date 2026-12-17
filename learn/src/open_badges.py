@@ -133,25 +133,40 @@ async def _find_active_credential(db, user_id, activity_id):
         .first()
     )
 
-async def _allocate_status_index(db, token):
-    """Reserve a unique status-list slot within the configured capacity."""
-    row = await (
-        db.prepare(
-            """
-            INSERT INTO status_list_slots (credential_id)
-            SELECT ?
-            WHERE (SELECT COUNT(*) FROM status_list_slots) < ?
-            RETURNING idx
-            """
-        )
-        .bind(token, STATUS_LIST_SIZE)
-        .first()
-    )
+_SLOT_RECLAIM_SQL = (
+    "UPDATE status_list_slots SET credential_id=?, reserved_at=datetime('now')"
+    " WHERE idx = (SELECT s.idx FROM status_list_slots s"
+    "   WHERE s.reserved_at < datetime('now', '-10 minutes')"
+    "   AND NOT EXISTS (SELECT 1 FROM credentials c WHERE c.status_list_index = s.idx)"
+    "   ORDER BY s.idx LIMIT 1)"
+    " RETURNING idx"
+)
+_SLOT_NEW_SQL = (
+    "INSERT INTO status_list_slots (idx, credential_id, reserved_at)"
+    " SELECT n, ?, datetime('now') FROM"
+    " (SELECT COALESCE(MAX(idx) + 1, 0) AS n FROM status_list_slots) WHERE n < ?"
+    " RETURNING idx"
+)
 
+
+async def _allocate_status_index(db, token):
+    row = await db.prepare(_SLOT_RECLAIM_SQL).bind(token).first()
+    if row is None:
+        row = await db.prepare(_SLOT_NEW_SQL).bind(token, STATUS_LIST_SIZE).first()
     if row is None:
         raise ValueError("status list is full")
-
     return int(row.idx)
+
+
+async def _release_status_slot(db, idx, token):
+    """Make an abandoned reservation reclaimable. A slot a credential uses is never reclaimed."""
+    try:
+        await db.prepare(
+            "UPDATE status_list_slots SET reserved_at='1970-01-01 00:00:00'"
+            " WHERE idx=? AND credential_id=?"
+        ).bind(idx, token).run()
+    except Exception:
+        pass
 
 def _rows_changed(result):
     meta = getattr(result, "meta", None)
@@ -213,55 +228,62 @@ async def issue_open_badge(
     token = new_credential_token()
     subject_id = new_subject_id()
     issued_at = utc_now_iso()
+
     status_index = None
     status_entry = None
 
-    if status_list_url:
-        status_index = await _allocate_status_index(db, token)
-        if status_index >= STATUS_LIST_SIZE:
-            raise ValueError("status list is full")
-        status_entry = build_status_entry(status_list_url, status_index)
-    disclosed_name = clean_learner_name(learner_name) if include_name else None
-
-    credential = build_open_badge_credential(
-        base_url=base_url,
-        token=token,
-        issuer_name=issuer_name,
-        achievement_id=f"{base_url.rstrip('/')}/achievements/{activity_id}",
-        achievement_name=achievement_name,
-        achievement_description=achievement_description,
-        criteria_narrative=criteria_narrative,
-        issued_at=issued_at,
-        subject_id=subject_id,
-        learner_name=disclosed_name,
-        status_entry=status_entry,
-    )
-
-    jws = await sign_fn(credential, kid)
-
     try:
-        inserted = await _insert_credential(
-            db,
-            {
-                "id": token,
-                "certificate_id": certificate_id,
-                "user_id": user_id,
-                "activity_id": activity_id,
-                "subject_id": subject_id,
-                "name_disclosed": disclosed_name is not None,
-                "credential_jws": jws,
-                "kid": kid,
-                "status_list_index": status_index,
-                "issued_at": issued_at,
-            },
+        if status_list_url:
+            status_index = await _allocate_status_index(db, token)
+            status_entry = build_status_entry(status_list_url, status_index)
+
+        disclosed_name = clean_learner_name(learner_name) if include_name else None
+
+        credential = build_open_badge_credential(
+            base_url=base_url,
+            token=token,
+            issuer_name=issuer_name,
+            achievement_id=f"{base_url.rstrip('/')}/achievements/{activity_id}",
+            achievement_name=achievement_name,
+            achievement_description=achievement_description,
+            criteria_narrative=criteria_narrative,
+            issued_at=issued_at,
+            subject_id=subject_id,
+            learner_name=disclosed_name,
+            status_entry=status_entry,
         )
+
+        jws = await sign_fn(credential, kid)
+
+        row = {
+            "id": token,
+            "certificate_id": certificate_id,
+            "user_id": user_id,
+            "activity_id": activity_id,
+            "subject_id": subject_id,
+            "name_disclosed": disclosed_name is not None,
+            "credential_jws": jws,
+            "kid": kid,
+            "status_list_index": status_index,
+            "issued_at": issued_at,
+        }
+
+        inserted = await _insert_credential(db, row)
+
     except Exception:
+        if status_index is not None:
+            await _release_status_slot(db, status_index, token)
+
         winner = await _find_active_credential(db, user_id, activity_id)
-        if winner is None:
-            raise
-        return winner.id  # ADAPT as above
+        if winner is not None:
+            return winner.id
+
+        raise
 
     if not inserted:
-        return None   # learner or certificate disappeared while signing
+        if status_index is not None:
+            await _release_status_slot(db, status_index, token)
+
+        return None
 
     return token

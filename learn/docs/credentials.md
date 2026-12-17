@@ -87,7 +87,13 @@ verify. In practice that means indefinitely.
 
 If a private key is compromised: rotate as above, then decide whether to remove
 the compromised public key. Removing it makes every credential it signed
-unverifiable; those learners must reissue.
+unverifiable. Generating the certificate again will NOT replace such a credential
+while it is still active; it returns the existing one. Affected learners must:
+
+1. Open `/my-credentials` and revoke the affected credential. Revocation checks
+   ownership only and does not need the removed key.
+2. Generate the certificate again from the activity page.
+3. Open the new credential's URL and confirm it shows "Signature valid".
 
 ## Limitations and open questions
 
