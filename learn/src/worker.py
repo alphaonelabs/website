@@ -3818,6 +3818,94 @@ async def api_revoke_credential(request, env, token: str):
         return err("Credential not found or already revoked", 404)
     return ok({"id": token, "status": "revoked"}, "Credential revoked")
 
+async def api_admin_credential_health(req, env):
+    """GET /api/admin/credentials/health - config and key-usage report (no secrets)."""
+    if not _is_basic_auth_valid(req, env):
+        return _unauthorized_basic()
+    import credentials
+    import status_list
+
+    warnings = []
+    issuer_url = _credential_issuer_url(env)
+    kid = _env_str(env, "CREDENTIAL_SIGNING_KID")
+    key_b64 = _env_str(env, "CREDENTIAL_SIGNING_KEY")
+    public_raw = getattr(env, "CREDENTIAL_PUBLIC_JWKS", None)
+
+    if not issuer_url:
+        warnings.append("CREDENTIAL_ISSUER_URL is missing or invalid")
+
+    published = []
+    if isinstance(public_raw, str):
+        try:
+            published = [k["kid"] for k in credentials.load_public_jwks(public_raw)]
+        except Exception:
+            warnings.append("CREDENTIAL_PUBLIC_JWKS is not valid")
+    else:
+        warnings.append("CREDENTIAL_PUBLIC_JWKS is not set")
+
+    signing_kid_published = bool(kid) and kid in published
+    if not kid or not key_b64:
+        warnings.append("signing key or kid is not configured")
+    elif not signing_kid_published:
+        warnings.append("signing kid is not in the published JWKS")
+
+    key_matches = False
+    if kid and key_b64 and isinstance(public_raw, str) and signing_kid_published:
+        try:
+            key_matches = await _signing_key_matches_published(
+                base64.b64decode(key_b64), kid, public_raw
+            )
+        except Exception:
+            key_matches = False
+        if not key_matches:
+            warnings.append("signing key does not match the published JWK")
+
+    by_kid = []
+    slots_used = 0
+    try:
+        res = await env.DB.prepare(
+            "SELECT kid, COUNT(*) AS total,"
+            " SUM(CASE WHEN status='active' THEN 1 ELSE 0 END) AS active"
+            " FROM credentials GROUP BY kid"
+        ).all()
+        for r in res.results or []:
+            by_kid.append({
+                "kid": r.kid,
+                "total": int(r.total or 0),
+                "active": int(r.active or 0),
+                "published": r.kid in published,
+            })
+            if r.kid not in published:
+                warnings.append(
+                    f"{int(r.total or 0)} credential(s) were signed with kid '{r.kid}', "
+                    "which is not published; they cannot be verified"
+                )
+        used_row = await env.DB.prepare(
+            "SELECT COALESCE(MAX(idx), 0) AS used FROM status_list_slots"
+        ).first()
+        slots_used = int(getattr(used_row, "used", 0) or 0)
+    except Exception as exc:
+        if _is_no_such_table_error(exc):
+            warnings.append("credential tables are missing; call POST /api/init")
+        else:
+            await capture_exception(exc, req, env, "api_admin_credential_health")
+            return err("Could not read credential data", 500)
+
+    if slots_used >= int(status_list.STATUS_LIST_SIZE * 0.8):
+        warnings.append("status list is over 80% full; plan for a second list")
+
+    return json_resp({
+        "ok": not warnings,
+        "issuer_configured": bool(issuer_url),
+        "signing_kid": kid,
+        "signing_kid_published": signing_kid_published,
+        "signing_key_matches_published": key_matches,
+        "published_kids": published,
+        "credentials_by_kid": by_kid,
+        "status_list": {"used": slots_used, "capacity": status_list.STATUS_LIST_SIZE},
+        "warnings": warnings,
+    })
+
 async def api_join(req, env):
     user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
     if not user:
