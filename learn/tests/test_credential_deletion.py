@@ -124,7 +124,9 @@ async def test_critical_changes_commit_in_one_batch_before_any_other_write() -> 
     assert resp.status == 200
 
     assert len(db.batch_attempts) == 1
-    record, revoke, unlink, enrollments, anonymize = db.batch_attempts[0]
+    ensure, record, revoke, unlink, enrollments, anonymize = db.batch_attempts[0]
+    assert ensure == (worker._PAYMENT_EXCEPTIONS_DDL, ())
+    assert record == (RECORD_PAYMENT_EXCEPTIONS_SQL, ("u1",))
     assert record == (RECORD_PAYMENT_EXCEPTIONS_SQL, ("u1",))
 
     assert revoke[0].startswith("UPDATE credentials SET status='revoked'")
@@ -161,40 +163,52 @@ async def test_cart_lookup_failure_aborts_before_any_change() -> None:
     assert db.batch_attempts == []
     assert db.writes() == []
 
-
 async def test_missing_credentials_table_retries_without_unlink() -> None:
     db = _DB(batch_error="no such table: credentials")
     resp = await _delete(db)
-    assert resp.status == 200
-    assert len(db.batch_attempts) == 2
-    first, second = db.batch_attempts
-
-    assert first[0] == (RECORD_PAYMENT_EXCEPTIONS_SQL, ("u1",))
-    assert first[1][0].startswith("UPDATE credentials SET status='revoked'")
-    assert first[1][1] == ("u1",)
-
-    assert first[2] == (UNLINK_SQL, ("u1",))
-    assert first[3] == (ENROLLMENTS_SQL, ("u1",))
-    assert len(first) == 5
-
-    assert second[0] == (RECORD_PAYMENT_EXCEPTIONS_SQL, ("u1",))
-    assert second[1] == (ENROLLMENTS_SQL, ("u1",))
-    assert len(second) == 3
-    assert second[2][0].startswith("UPDATE users SET username_hash")
-async def test_missing_payment_exceptions_table_does_not_block_deletion() -> None:
-    db = _DB(missing_table="payment_exceptions")
-    resp = await _delete(db)
 
     assert resp.status == 200
     assert len(db.batch_attempts) == 2
 
-    second = db.batch_attempts[1]
+    first = db.batch_attempts[0]
+    assert len(first) == 6
 
-    assert [sql for sql, _ in second][0].startswith(
+    assert first[0] == (worker._PAYMENT_EXCEPTIONS_DDL, ())
+    assert first[1] == (RECORD_PAYMENT_EXCEPTIONS_SQL, ("u1",))
+    assert first[2][0].startswith(
         "UPDATE credentials SET status='revoked'"
     )
-    assert (ENROLLMENTS_SQL, ("u1",)) in second
+    assert first[2][1] == ("u1",)
+    assert first[3] == (UNLINK_SQL, ("u1",))
+    assert first[4] == (ENROLLMENTS_SQL, ("u1",))
+    assert first[5][0].startswith("UPDATE users SET username_hash")
+
+    second = db.batch_attempts[1]
     assert len(second) == 4
+
+    assert second[0] == (worker._PAYMENT_EXCEPTIONS_DDL, ())
+    assert second[1] == (RECORD_PAYMENT_EXCEPTIONS_SQL, ("u1",))
+    assert second[2] == (ENROLLMENTS_SQL, ("u1",))
+    assert second[3][0].startswith("UPDATE users SET username_hash")
+
+    assert all(sql != UNLINK_SQL for sql, _ in second)
+
+
+async def test_payment_exceptions_table_is_created_inside_the_deletion_batch() -> None:
+    db = _DB(carts=True)
+    resp = await _delete(db)
+    assert resp.status == 200
+    first = db.batch_attempts[0]
+    assert first[0] == (worker._PAYMENT_EXCEPTIONS_DDL, ())
+    assert first[1] == (RECORD_PAYMENT_EXCEPTIONS_SQL, ("u1",))
+
+
+async def test_payment_exceptions_failure_aborts_without_losing_records() -> None:
+    db = _DB(missing_table="payment_exceptions")
+    resp = await _delete(db)
+    assert resp.status == 500
+    assert len(db.batch_attempts) == 1
+    assert db.writes() == []
 
 async def test_other_missing_table_is_not_swallowed() -> None:
     db = _DB(batch_error="no such table: enrollments")

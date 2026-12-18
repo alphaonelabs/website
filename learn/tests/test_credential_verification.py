@@ -209,3 +209,10 @@ def test_accept_q_zero_is_honored():
     ) == "json"
 
     assert worker._credential_format(_req("*/*"), None) == "html"
+
+def test_muted_paragraph_color_does_not_apply_inside_the_banner():
+    import re
+
+    css = worker._CREDENTIAL_PAGE_CSS
+    assert "article p{color:var(--mut)}" in css
+    assert not re.search(r"(?:^|})p\{[^}]*\bcolor\s*:", css)

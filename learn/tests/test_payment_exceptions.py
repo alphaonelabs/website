@@ -237,3 +237,47 @@ async def test_recording_resolved_session_does_not_claim_success(db):
 
     assert row.resolution == "refunded"
     assert row.amount_total == 4500
+
+
+@pytest.mark.asyncio
+async def test_not_paid_exception_is_reopened_by_a_later_payment(db):
+    env = SimpleNamespace(DB=db)
+    await worker._record_payment_exception(env, "cs_test_5", 4500, "inr", "open_session_at_deletion")
+    await db.prepare(
+        "UPDATE payment_exceptions SET resolved_at=datetime('now'), resolution='not_paid'"
+        " WHERE stripe_session_id=?"
+    ).bind("cs_test_5").run()
+
+    result = await worker._record_payment_exception(
+        env, "cs_test_5", 4500, "inr", "paid_for_inactive_account"
+    )
+
+    assert result == "recorded"
+    row = await db.prepare(
+        "SELECT * FROM payment_exceptions WHERE stripe_session_id=?"
+    ).bind("cs_test_5").first()
+    assert row.resolved_at is None
+    assert row.resolution is None
+    assert row.reason == "paid_for_inactive_account"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resolution", ["refunded", "fulfilled_manually"])
+async def test_refunded_and_manual_exceptions_stay_closed(db, resolution):
+    env = SimpleNamespace(DB=db)
+    await worker._record_payment_exception(env, "cs_test_6", 4500, "inr", "paid_for_inactive_account")
+    await db.prepare(
+        "UPDATE payment_exceptions SET resolved_at=datetime('now'), resolution=?"
+        " WHERE stripe_session_id=?"
+    ).bind(resolution, "cs_test_6").run()
+
+    result = await worker._record_payment_exception(
+        env, "cs_test_6", 9999, "usd", "paid_for_inactive_account"
+    )
+
+    assert result == "already_resolved"
+    row = await db.prepare(
+        "SELECT * FROM payment_exceptions WHERE stripe_session_id=?"
+    ).bind("cs_test_6").first()
+    assert row.resolution == resolution
+    assert row.amount_total == 4500

@@ -89,6 +89,16 @@ _OWNER_DELETED_SQL = (
     "(c.user_id IS NOT NULL AND EXISTS (SELECT 1 FROM users u"
     " WHERE u.id=c.user_id AND u.password_hash LIKE 'deleted:%'))"
 )
+_REVOKED_STATUS_INDEXES_SQL = (
+    "SELECT c.status_list_index FROM credentials c"
+    " WHERE c.status_list_index IS NOT NULL"
+    " AND (c.status='revoked' OR " + _OWNER_DELETED_SQL + ")"
+)
+_REVOKED_STATUS_INDEXES_SQL = (
+    "SELECT c.status_list_index FROM credentials c"
+    " WHERE c.status_list_index IS NOT NULL"
+    " AND (c.status='revoked' OR " + _OWNER_DELETED_SQL + ")"
+)
 _RECONCILE_DELETED_OWNERS_SQL = (
     "UPDATE credentials SET status='revoked', revoked_at=datetime('now'),"
     " revoked_reason='account_deleted'"
@@ -1050,7 +1060,16 @@ async def send_password_change_email(to_email: str, username: str, token: str, e
     )
     return await _send_email(to_email, subject, email_html, env)
 
-
+_PAYMENT_EXCEPTIONS_DDL = """CREATE TABLE IF NOT EXISTS payment_exceptions (
+    id                TEXT PRIMARY KEY,
+    stripe_session_id TEXT NOT NULL UNIQUE,
+    amount_total      INTEGER NOT NULL DEFAULT 0,
+    currency          TEXT NOT NULL DEFAULT 'USD',
+    reason            TEXT NOT NULL,
+    created_at        TEXT NOT NULL DEFAULT (datetime('now')),
+    resolved_at       TEXT,
+    resolution        TEXT
+)"""
 # ---------------------------------------------------------------------------
 # DDL - full schema (mirrors schema.sql)
 # ---------------------------------------------------------------------------
@@ -3658,7 +3677,7 @@ _CREDENTIAL_PAGE_CSS = (
     ".banner{border-radius:.5rem;padding:1rem;font-weight:700;margin-top:1.5rem}"
     ".ok{background:#dcfce7;color:#166534}.bad{background:#fee2e2;color:#991b1b}"
     "article{margin-top:1.5rem;background:var(--card);border:1px solid var(--bd);border-radius:.5rem;padding:1.5rem}"
-    "h1{font-size:1.875rem;margin:0}p{margin:.75rem 0 0;color:var(--mut)}"
+    "h1{font-size:1.875rem;margin:0}p{margin:.75rem 0 0}article p{color:var(--mut)}"
     "dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(14rem,1fr));gap:1rem;margin:1.5rem 0 0;font-size:.875rem}"
     "dt{font-weight:700}dd{margin:0;overflow-wrap:anywhere}a{color:inherit}"
 )
@@ -3773,8 +3792,6 @@ _PAYMENT_RESOLVE_RE = re.compile(
     r"/api/admin/payment-exceptions/([A-Za-z0-9_-]{1,64})/resolve"
 )
 
-
-
 async def api_get_status_list(request, env):
     """GET /status-lists/revocation/1 - signed Bitstring Status List credential."""
     import credentials
@@ -3809,11 +3826,7 @@ async def api_get_status_list(request, env):
 
     # Fetch revoked credential indices.
     try:
-        res = await env.DB.prepare(
-            "SELECT c.status_list_index FROM credentials c"
-            " WHERE c.status_list_index IS NOT NULL"
-            " AND (c.status='revoked' OR " + _OWNER_DELETED_SQL + ")"
-        ).all()
+        res = await env.DB.prepare(_REVOKED_STATUS_INDEXES_SQL).all()
         rows = list(res.results or [])
     except Exception as exc:
         await capture_exception(
@@ -4484,6 +4497,9 @@ async def api_delete_account(req, env):
             await encrypt_aes("deleted", enc),
             uid,
         )
+        ensure_exceptions_table = env.DB.prepare(
+            _PAYMENT_EXCEPTIONS_DDL
+        ).bind()
 
         record_payment_exceptions = env.DB.prepare(
             _RECORD_OPEN_SESSIONS_SQL
@@ -4505,7 +4521,8 @@ async def api_delete_account(req, env):
         # 2. Execute deletion transaction, retrying without statements that
         #    reference tables that have not yet been created.
         batch_plan = [
-            (record_payment_exceptions, "payment_exceptions"),
+            (ensure_exceptions_table, None),
+            (record_payment_exceptions, None),
             (revoke, "credentials"),
             (unlink, "credentials"),
             (drop_enrollments, None),
@@ -7376,13 +7393,17 @@ async def _record_payment_exception(
 ):
     try:
         result = await env.DB.prepare(
-            "INSERT INTO payment_exceptions (id, stripe_session_id, amount_total, currency, reason)"
+            "INSERT INTO payment_exceptions "
+            "(id, stripe_session_id, amount_total, currency, reason)"
             " VALUES (?,?,?,?,?)"
             " ON CONFLICT(stripe_session_id) DO UPDATE SET"
             " reason=excluded.reason,"
             " amount_total=excluded.amount_total,"
-            " currency=excluded.currency"
-            " WHERE resolved_at IS NULL"
+            " currency=excluded.currency,"
+            " resolved_at=NULL,"
+            " resolution=NULL"
+            " WHERE payment_exceptions.resolved_at IS NULL"
+            " OR payment_exceptions.resolution='not_paid'"
         ).bind(
             new_id(),
             stripe_session_id,
