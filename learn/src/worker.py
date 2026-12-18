@@ -77,6 +77,34 @@ _REVOKE_SQL = (
     "UPDATE credentials SET status='revoked', revoked_at=datetime('now'), revoked_reason=?"
     " WHERE id=? AND user_id=? AND status='active'"
 )
+_RECORD_OPEN_SESSIONS_SQL = (
+    "INSERT OR IGNORE INTO payment_exceptions"
+    " (id, stripe_session_id, amount_total, currency, reason)"
+    " SELECT lower(hex(randomblob(16))), stripe_session_id, amount_total, currency,"
+    " 'open_session_at_deletion' FROM activity_checkout_sessions"
+    " WHERE user_id=? AND status<>'paid' AND substr(stripe_session_id,1,3)='cs_'"
+)
+
+_OWNER_DELETED_SQL = (
+    "(c.user_id IS NOT NULL AND EXISTS (SELECT 1 FROM users u"
+    " WHERE u.id=c.user_id AND u.password_hash LIKE 'deleted:%'))"
+)
+_RECONCILE_DELETED_OWNERS_SQL = (
+    "UPDATE credentials SET status='revoked', revoked_at=datetime('now'),"
+    " revoked_reason='account_deleted'"
+    " WHERE status='active' AND user_id IS NOT NULL AND user_id IN"
+    " (SELECT id FROM users WHERE password_hash LIKE 'deleted:%')"
+)
+
+async def reconcile_deleted_owner_credentials(env) -> int:
+    """Revoke credentials whose owner was deleted by a Worker that predates revoke-on-delete."""
+    try:
+        res = await env.DB.prepare(_RECONCILE_DELETED_OWNERS_SQL).run()
+        return int(_rows_changed(res) or 0)
+    except Exception as exc:
+        if not _is_no_such_table_error(exc):
+            await capture_exception(exc, _env=env, where="reconcile_deleted_owner_credentials")
+        return 0
 
 def init_sentry(env):
     """Cache the Sentry DSN once per worker isolate."""
@@ -1232,6 +1260,17 @@ _DDL = [
         FOREIGN KEY (quiz_id) REFERENCES quizzes(id) ON DELETE CASCADE
     )""",
     "CREATE INDEX IF NOT EXISTS idx_quiz_questions_quiz ON quiz_questions(quiz_id)",
+
+        """CREATE TABLE IF NOT EXISTS payment_exceptions (
+        id                TEXT PRIMARY KEY,
+        stripe_session_id TEXT NOT NULL UNIQUE,
+        amount_total      INTEGER NOT NULL DEFAULT 0,
+        currency          TEXT NOT NULL DEFAULT 'USD',
+        reason            TEXT NOT NULL,
+        created_at        TEXT NOT NULL DEFAULT (datetime('now')),
+        resolved_at       TEXT,
+        resolution        TEXT
+    )""",
 ]
 
 
@@ -3606,22 +3645,40 @@ def _credential_format(request, suffix) -> str:
             best, best_q = fmt, score
     return best
 
+_CREDENTIAL_PAGE_CSP = (
+    "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; "
+    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+)
+_CREDENTIAL_PAGE_CSS = (
+    ":root{color-scheme:light dark;--bg:#f9fafb;--fg:#111827;--card:#fff;--bd:#e5e7eb;--mut:#4b5563}"
+    "@media(prefers-color-scheme:dark){:root{--bg:#000;--fg:#f3f4f6;--card:#111827;--bd:#374151;--mut:#d1d5db}}"
+    "body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--fg)}"
+    "main{max-width:48rem;margin:0 auto;padding:2.5rem 1rem}"
+    ".top{font-weight:800;text-decoration:none;color:inherit}"
+    ".banner{border-radius:.5rem;padding:1rem;font-weight:700;margin-top:1.5rem}"
+    ".ok{background:#dcfce7;color:#166534}.bad{background:#fee2e2;color:#991b1b}"
+    "article{margin-top:1.5rem;background:var(--card);border:1px solid var(--bd);border-radius:.5rem;padding:1.5rem}"
+    "h1{font-size:1.875rem;margin:0}p{margin:.75rem 0 0;color:var(--mut)}"
+    "dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(14rem,1fr));gap:1rem;margin:1.5rem 0 0;font-size:.875rem}"
+    "dt{font-weight:700}dd{margin:0;overflow-wrap:anywhere}a{color:inherit}"
+)
 
 def _credential_page_html(*, valid, reason, revoked, name, achievement, description,
                           issuer, issued_at, kid, token, show_links) -> str:
     if revoked:
-        banner_cls, banner = "bg-red-100 text-red-800", "This credential has been revoked."
+        banner_cls, banner = "bad", "This credential has been revoked."
     elif valid:
-        banner_cls, banner = "bg-green-100 text-green-800", "Signature valid. Issued by Alpha One Labs."
+        banner_cls, banner = "ok", "Signature valid. Issued by Alpha One Labs."
     else:
-        banner_cls, banner = "bg-red-100 text-red-800", "This credential could not be verified."
-    detail = "" if valid else f'<p class="mt-2 text-sm">{_html_escape(reason)}</p>'
-    who = _html_escape(name) if name else "Name not disclosed by the holder"
+        banner_cls, banner = "bad", "This credential could not be verified."
+    detail = "" if valid else f"<p>{_html_escape(reason)}</p>"
+    who = ("Not shown (credential revoked)" if revoked
+           else _html_escape(name) if name else "Name not disclosed by the holder")
     t = _html_escape(token)
     links = (
-        '<p class="mt-6 text-sm">Machine-readable: '
-        f'<a class="underline" href="/credentials/{t}.json">JSON-LD</a> · '
-        f'<a class="underline" href="/credentials/{t}.jwt">Signed JWT</a></p>'
+        "<p>Machine-readable: "
+        f'<a href="/credentials/{t}.json">JSON-LD</a> · '
+        f'<a href="/credentials/{t}.jwt">Signed JWT</a></p>'
     ) if show_links else ""
     return (
         '<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">'
@@ -3629,23 +3686,16 @@ def _credential_page_html(*, valid, reason, revoked, name, achievement, descript
         '<meta name="robots" content="noindex">'
         '<title>Verify credential - Alpha One Labs</title>'
         '<link rel="icon" type="image/svg+xml" href="/images/logo.svg">'
-        '<script src="https://cdn.tailwindcss.com"></script>'
-        + _SSR_BRAND_HEAD + '</head>'
-        '<body class="min-h-screen flex flex-col bg-gray-50 text-gray-900 dark:bg-black dark:text-gray-100">'
-        + _ssr_nav() +
-        '<main class="flex-1 max-w-3xl mx-auto w-full px-4 py-10">'
-        f'<div class="rounded-lg p-4 font-bold {banner_cls}" role="status">{_html_escape(banner)}{detail}</div>'
-        '<article class="mt-6 bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-lg p-6">'
-        f'<h1 class="text-3xl font-black">{_html_escape(achievement)}</h1>'
-        f'<p class="mt-3 text-gray-700 dark:text-gray-300">{_html_escape(description)}</p>'
-        '<dl class="mt-6 grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">'
-        f'<div><dt class="font-bold">Awarded to</dt><dd>{who}</dd></div>'
-        f'<div><dt class="font-bold">Issuer</dt><dd>{_html_escape(issuer)}</dd></div>'
-        f'<div><dt class="font-bold">Issued</dt><dd>{_html_escape(issued_at)}</dd></div>'
-        f'<div><dt class="font-bold">Signing key</dt><dd>{_html_escape(kid)}</dd></div>'
-        '</dl>'
-        + links +
-        '</article></main>' + _ssr_footer() + '</body></html>'
+        f"<style>{_CREDENTIAL_PAGE_CSS}</style></head><body><main>"
+        '<a class="top" href="/">Alpha One Labs</a>'
+        f'<div class="banner {banner_cls}" role="status">{_html_escape(banner)}{detail}</div>'
+        f"<article><h1>{_html_escape(achievement)}</h1>"
+        f"<p>{_html_escape(description)}</p><dl>"
+        f"<div><dt>Awarded to</dt><dd>{who}</dd></div>"
+        f"<div><dt>Issuer</dt><dd>{_html_escape(issuer)}</dd></div>"
+        f"<div><dt>Issued</dt><dd>{_html_escape(issued_at)}</dd></div>"
+        f"<div><dt>Signing key</dt><dd>{_html_escape(kid)}</dd></div>"
+        f"</dl>{links}</article></main></body></html>"
     )
 
 _JWT_ONLY_CLAIMS = ("iss", "jti", "nbf", "sub")
@@ -3660,7 +3710,9 @@ async def api_get_credential(request, env, token: str, suffix=None):
 
     try:
         row = await env.DB.prepare(
-            "SELECT id, credential_jws, kid, status, issued_at FROM credentials WHERE id=?"
+            "SELECT c.id, c.credential_jws, c.kid, c.status, c.issued_at,"
+            " " + _OWNER_DELETED_SQL + " AS owner_deleted"
+            " FROM credentials c WHERE c.id=?"
         ).bind(token).first()
     except Exception as exc:
         if _is_no_such_table_error(exc):
@@ -3673,7 +3725,7 @@ async def api_get_credential(request, env, token: str, suffix=None):
     check = await credential_verify.verify_credential_jws(
         row.credential_jws, f"{issuer_url}/credentials/{token}", row.kid, jwks_raw
     )
-    revoked = row.status == "revoked"
+    revoked = row.status == "revoked" or bool(getattr(row, "owner_deleted", 0))
     fmt = _credential_format(request, suffix)
 
     if fmt != "html":
@@ -3702,6 +3754,7 @@ async def api_get_credential(request, env, token: str, suffix=None):
     achievement = subject.get("achievement") or {}
     identifiers = subject.get("identifier") or []
     name = identifiers[0].get("identityHash", "") if identifiers and isinstance(identifiers[0], dict) else ""
+    name = "" if revoked else name
     issuer = (payload.get("issuer") or {}).get("name", "") if check["valid"] else ""
     page = _credential_page_html(
     valid=check["valid"], reason=check["reason"], revoked=revoked,
@@ -3712,9 +3765,13 @@ async def api_get_credential(request, env, token: str, suffix=None):
     )
     return Response(page, headers={
         "Content-Type": "text/html; charset=utf-8",
+        "Content-Security-Policy": _CREDENTIAL_PAGE_CSP,
         **_CREDENTIAL_NO_STORE, **_SECURITY_HEADERS, **_CORS})
 
 _CREDENTIAL_REVOKE_RE = re.compile(r"/api/credentials/([A-Za-z0-9_-]{22})/revoke")
+_PAYMENT_RESOLVE_RE = re.compile(
+    r"/api/admin/payment-exceptions/([A-Za-z0-9_-]{1,64})/resolve"
+)
 
 
 
@@ -3753,8 +3810,9 @@ async def api_get_status_list(request, env):
     # Fetch revoked credential indices.
     try:
         res = await env.DB.prepare(
-            "SELECT status_list_index FROM credentials"
-            " WHERE status='revoked' AND status_list_index IS NOT NULL"
+            "SELECT c.status_list_index FROM credentials c"
+            " WHERE c.status_list_index IS NOT NULL"
+            " AND (c.status='revoked' OR " + _OWNER_DELETED_SQL + ")"
         ).all()
         rows = list(res.results or [])
     except Exception as exc:
@@ -3944,6 +4002,57 @@ async def api_admin_credential_health(req, env):
         "status_list": {"used": slots_used, "capacity": status_list.STATUS_LIST_SIZE},
         "warnings": warnings,
     })
+
+async def api_admin_list_payment_exceptions(req, env):
+    if not _is_basic_auth_valid(req, env):
+        return _unauthorized_basic()
+    try:
+        res = await env.DB.prepare(
+            "SELECT id, stripe_session_id, amount_total, currency, reason, created_at"
+            " FROM payment_exceptions WHERE resolved_at IS NULL ORDER BY created_at"
+        ).all()
+    except Exception as exc:
+        if _is_no_such_table_error(exc):
+            return json_resp({"exceptions": [], "note": "call POST /api/init"})
+        await capture_exception(exc, req, env, "api_admin_list_payment_exceptions")
+        return err("Could not load payment exceptions", 500)
+
+    return json_resp({"exceptions": [{
+        "id": r.id,
+        "stripe_session_id": r.stripe_session_id,
+        "amount_total": int(r.amount_total or 0),
+        "currency": r.currency,
+        "reason": r.reason,
+        "created_at": r.created_at,
+    } for r in (res.results or [])]})
+
+async def api_admin_resolve_payment_exception(req, env, exc_id):
+    if not _is_basic_auth_valid(req, env):
+        return _unauthorized_basic()
+
+    body, bad = await parse_json_object(req)
+    if bad:
+        return bad
+
+    resolution = body.get("resolution")
+    if resolution not in ("refunded", "not_paid", "fulfilled_manually"):
+        return err("resolution must be refunded, not_paid or fulfilled_manually")
+
+    try:
+        upd = await env.DB.prepare(
+            "UPDATE payment_exceptions SET resolved_at=datetime('now'), resolution=?"
+            " WHERE id=? AND resolved_at IS NULL"
+        ).bind(resolution, exc_id).run()
+    except Exception as exc:
+        if _is_no_such_table_error(exc):
+            return err("Payment exception storage is not initialized; call POST /api/init", 503)
+        await capture_exception(exc, req, env, "api_admin_resolve_payment_exception")
+        return err("Could not resolve payment exception", 500)
+
+    if _rows_changed(upd) == 0:
+        return err("Not found or already resolved", 404)
+
+    return ok({"id": exc_id, "resolution": resolution}, "Resolved")
 
 async def api_join(req, env):
     user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
@@ -4337,23 +4446,31 @@ async def api_confirm_password_change(req, env):
 
     return ok(None, "Your password has been changed. You can now sign in with your new password.")
 
+
 async def api_delete_account(req, env):
     user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
     if not user:
         return err("Authentication required", 401)
+
     body, bad_resp = await parse_json_object(req)
     if bad_resp:
         return bad_resp
+
     confirmation = _legacy_text(body.get("confirmation")).strip().upper()
     if confirmation != "DELETE":
         return err("Type DELETE to confirm account deletion", 400)
+
     uid = user["id"]
     enc = env.ENCRYPTION_KEY
     deleted_label = f"deleted-{uid[:8]}"
     deleted_email = f"deleted-{uid}@alphaonelabs.invalid"
+
     try:
-        # 1. Reads and values first: a failure here changes nothing.
-        cart_rows = await env.DB.prepare("SELECT id FROM activity_carts WHERE user_id=?").bind(uid).all()
+        # 1. Read required data and prepare statements before changing anything.
+        cart_rows = await env.DB.prepare(
+            "SELECT id FROM activity_carts WHERE user_id=?"
+        ).bind(uid).all()
+
         anonymize = env.DB.prepare(
             "UPDATE users SET username_hash=?,email_hash=?,name=?,username=?,email=?,"
             "password_hash=?,role=?,email_verified=0 WHERE id=?"
@@ -4367,6 +4484,11 @@ async def api_delete_account(req, env):
             await encrypt_aes("deleted", enc),
             uid,
         )
+
+        record_payment_exceptions = env.DB.prepare(
+            _RECORD_OPEN_SESSIONS_SQL
+        ).bind(uid)
+
         revoke = env.DB.prepare(
             "UPDATE credentials SET status='revoked', revoked_at=datetime('now'),"
             " revoked_reason='account_deleted' WHERE user_id=? AND status='active'"
@@ -4379,25 +4501,60 @@ async def api_delete_account(req, env):
         drop_enrollments = env.DB.prepare(
             _DELETE_ACCOUNT_ENROLLMENTS_SQL
         ).bind(uid)
-        # 2. One transaction. Revoke and unlink credentials before removing
-        #    enrollments and anonymizing the account.
-        try:
-            await env.DB.batch([revoke, unlink, drop_enrollments, anonymize])
-        except Exception as batch_exc:
-            # Only a deployment that never ran /api/init lacks the credentials table.
-            if not (_is_no_such_table_error(batch_exc) and "credentials" in str(batch_exc)):
-                raise
-            await env.DB.batch([drop_enrollments, anonymize])
+
+        # 2. Execute deletion transaction, retrying without statements that
+        #    reference tables that have not yet been created.
+        batch_plan = [
+            (record_payment_exceptions, "payment_exceptions"),
+            (revoke, "credentials"),
+            (unlink, "credentials"),
+            (drop_enrollments, None),
+            (anonymize, None),
+        ]
+
+        missing = set()
+
+        while True:
+            try:
+                await env.DB.batch([
+                    statement
+                    for statement, table in batch_plan
+                    if table not in missing
+                ])
+                break
+
+            except Exception as batch_exc:
+                newly = set()
+
+                if _is_no_such_table_error(batch_exc):
+                    error_text = str(batch_exc)
+                    newly = {
+                        table
+                        for _, table in batch_plan
+                        if table
+                        and table not in missing
+                        and table in error_text
+                    }
+
+                if not newly:
+                    raise
+
+                missing |= newly
 
         # 3. Best-effort cleanup after the commit; failures are logged, never fatal.
         async def best_effort(sql: str, *args) -> None:
             try:
                 await env.DB.prepare(sql).bind(*args).run()
             except Exception as cleanup_exc:
-                await capture_exception(cleanup_exc, req, env, "api_delete_account.cleanup")
+                await capture_exception(
+                    cleanup_exc, req, env, "api_delete_account.cleanup"
+                )
 
         for cart in cart_rows.results or []:
-            await best_effort("DELETE FROM activity_cart_items WHERE cart_id=?", cart.id)
+            await best_effort(
+                "DELETE FROM activity_cart_items WHERE cart_id=?", cart.id
+            )
+
         for sql in (
             "DELETE FROM notification_preferences WHERE user_id=?",
             "DELETE FROM notifications WHERE user_id=?",
@@ -4415,11 +4572,13 @@ async def api_delete_account(req, env):
             "UPDATE activities SET status='archived' WHERE host_id=? AND status <> 'archived'",
         ):
             await best_effort(sql, uid)
+
     except Exception as exc:
         await capture_exception(exc, req, env, "api_delete_account")
         return err("Could not delete account", 500)
 
     return ok(None, "Account deleted. All issued credentials have been revoked.")
+
 
 async def api_feedback(req, env):
     if req.method.upper() != "POST":
@@ -7212,6 +7371,42 @@ async def api_create_checkout(req, env):
     except Exception as exc:
         await capture_exception(exc, req, env, "api_create_checkout")
         return err(str(exc), 500)
+async def _record_payment_exception(
+    env, stripe_session_id, amount_total, currency, reason, req=None
+):
+    try:
+        result = await env.DB.prepare(
+            "INSERT INTO payment_exceptions (id, stripe_session_id, amount_total, currency, reason)"
+            " VALUES (?,?,?,?,?)"
+            " ON CONFLICT(stripe_session_id) DO UPDATE SET"
+            " reason=excluded.reason,"
+            " amount_total=excluded.amount_total,"
+            " currency=excluded.currency"
+            " WHERE resolved_at IS NULL"
+        ).bind(
+            new_id(),
+            stripe_session_id,
+            int(amount_total or 0),
+            (currency or "USD").upper(),
+            reason,
+        ).run()
+
+        if (_rows_changed(result) or 0) > 0:
+            return "recorded"
+
+        existing = await env.DB.prepare(
+            "SELECT resolved_at FROM payment_exceptions "
+            "WHERE stripe_session_id=?"
+        ).bind(stripe_session_id).first()
+
+        if existing and existing.resolved_at:
+            return "already_resolved"
+
+        return "error"
+
+    except Exception as exc:
+        await capture_exception(exc, req, env, "record_payment_exception")
+        return "error"
 
 
 async def api_complete_checkout(req, env):
@@ -7322,13 +7517,25 @@ async def api_complete_checkout(req, env):
             ).run()
 
             if _rows_changed(upd) == 0:
-                await capture_exception(
-                    RuntimeError("paid checkout for inactive account"),
-                    req,
+                record_status = await _record_payment_exception(
                     env,
-                    "api_complete_checkout.inactive_account",
+                    session_id,
+                    session.get("amount_total"),
+                    session.get("currency"),
+                    "paid_for_inactive_account",
+                    req,
                 )
-                return err("Account is no longer active", 401)
+                if record_status == "error":
+                    return err(
+                        "Your payment was received, but we could not save the support record. "
+                        "Please contact support and provide your checkout session ID: " + session_id,
+                        500,
+                    )
+                return err(
+                    "Your payment was received, but this account is no longer active. "
+                    "Please contact support and quote reference " + session_id + ".",
+                    401,
+                )
 
             await env.DB.prepare(
                 "UPDATE activity_carts SET status='checked_out', updated_at=datetime('now') WHERE id=? AND user_id=? AND owner_kind='user'"
@@ -10133,6 +10340,15 @@ async def _dispatch(request, env):
             )
         if path == "/api/admin/credentials/health" and method == "GET":
             return await api_admin_credential_health(request, env)
+
+        if path == "/api/admin/payment-exceptions" and method == "GET":
+            return await api_admin_list_payment_exceptions(request, env)
+
+        m_pay = _PAYMENT_RESOLVE_RE.fullmatch(path)
+        if m_pay and method == "POST":
+            return await api_admin_resolve_payment_exception(
+                request, env, m_pay.group(1)
+            )
         
         return err("API endpoint not found", 404)
 
@@ -10681,7 +10897,13 @@ async def run_scheduled_reminders(env):
 async def on_scheduled(event, env, ctx):
     try:
         init_sentry(env)
+        reconciled = await reconcile_deleted_owner_credentials(env)
         result = await run_scheduled_reminders(env)
-        print(json.dumps({"level": "info", "where": "on_scheduled", "result": result}))
+        print(json.dumps({
+            "level": "info",
+            "where": "on_scheduled",
+            "result": result,
+            "credentials_reconciled": reconciled,
+        }))
     except Exception as exc:
         await capture_exception(exc, None, env, "on_scheduled")

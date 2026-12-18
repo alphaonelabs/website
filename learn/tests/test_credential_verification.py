@@ -59,6 +59,12 @@ async def test_html_page_shows_valid_credential_with_name():
     r = await worker.api_get_credential(_req(), env, TOKEN)
     assert r.status == 200
     assert "Signature valid" in r.body and "Jane Doe" in r.body
+    assert "<script" not in r.body.lower()
+    assert "cdn.tailwindcss" not in r.body
+
+    csp = r.headers["Content-Security-Policy"]
+    assert "default-src 'none'" in csp
+    assert "script-src" not in csp
 
 
 async def test_html_page_without_name_says_not_disclosed():
@@ -89,14 +95,21 @@ async def test_jwt_suffix_returns_stored_jws():
     assert r.status == 200 and r.body == jws
     assert r.headers["Content-Type"] == "application/vc+jwt"
 
+async def test_revoked_is_410_for_machines_and_hides_name_in_html():
+    jws = await _jws("Jane Doe")
 
-async def test_revoked_is_410_for_machines_and_flagged_in_html():
-    jws = await _jws()
-    r = await worker.api_get_credential(_req(), _env(_row(jws, "revoked")), TOKEN, ".json")
+    r = await worker.api_get_credential(
+        _req(), _env(_row(jws, "revoked")), TOKEN, ".json"
+    )
     assert r.status == 410
-    page = await worker.api_get_credential(_req(), _env(_row(jws, "revoked")), TOKEN)
+
+    page = await worker.api_get_credential(
+        _req(), _env(_row(jws, "revoked")), TOKEN
+    )
     assert page.status == 200
     assert "revoked" in page.body.lower()
+    assert "Not shown (credential revoked)" in page.body
+    assert "Jane Doe" not in page.body
     assert ".json" not in page.body
     assert ".jwt" not in page.body
 
@@ -131,15 +144,23 @@ async def test_tampered_signature_is_reported_invalid():
     raw = bytearray(credentials.b64url_decode(sig))
     raw[0] ^= 0x01
     bad = ".".join([head, payload, credentials.b64url_encode(bytes(raw))])
+
     page = await worker.api_get_credential(_req(), _env(_row(bad)), TOKEN)
     assert "could not be verified" in page.body
     assert "signature does not match" in page.body
+
+    # Verifier HTML must be self-contained and protected by CSP.
+    assert "<script" not in page.body.lower()
+    assert "cdn.tailwindcss" not in page.body
+    csp = page.headers["Content-Security-Policy"]
+    assert "default-src 'none'" in csp
+    assert "script-src" not in csp
+
     machine = await worker.api_get_credential(
         _req(), _env(_row(bad)), TOKEN, ".json"
     )
     assert machine.status == 500
     _assert_no_store(machine)
-
 
 async def test_key_missing_from_jwks_is_invalid():
     other = json.dumps([{"kty": "OKP", "crv": "Ed25519",

@@ -629,6 +629,149 @@ class TestApiCompleteCheckout:
             assert data["data"]["enrolled"] == 1
             assert data["data"]["guest"] is False
 
+    async def test_paid_checkout_for_deleted_account_records_payment_exception(self):
+        stripe_mock = AsyncMock(side_effect=[
+            {
+                "metadata": {
+                    "owner_kind": "user",
+                    "user_id": "usr-1",
+                    "cart_id": "cart-paid",
+                },
+                "payment_status": "paid",
+                "amount_total": 4500,
+                "currency": "inr",
+            },
+            {
+                "data": [{
+                    "price": {
+                        "product": {
+                            "metadata": {"activity_id": "act-paid-1"}
+                        }
+                    }
+                }]
+            },
+        ])
+
+        item_row = MockRow(
+            activity_id="act-paid-1",
+            unit_price_cents=4500,
+        )
+
+        enroll_stmt = make_stmt()
+        enroll_stmt.bind.return_value.run = AsyncMock(
+            return_value=MockRow(meta={"changes": 0})
+        )
+
+        mark_paid_stmt = make_stmt()
+        mark_paid_stmt.bind.return_value.run = AsyncMock(
+            return_value=MockRow(meta={"changes": 0})
+        )
+
+        exception_stmt = make_stmt()
+        exception_stmt.bind.return_value.run = AsyncMock(
+            return_value=MockRow(meta={"changes": 1})
+        )
+
+        env = make_env(db=MockDB([
+            make_stmt(all_results=[item_row]),
+            enroll_stmt,
+            mark_paid_stmt,
+            exception_stmt,
+        ]))
+        env.SENTRY_DSN = ""
+
+        with patch.object(worker, "_stripe_get_request", new=stripe_mock):
+            r = await worker.api_complete_checkout(
+                self._req(
+                    {"session_id": "cs_test_deleted"},
+                    headers=_user_headers(uid="usr-1"),
+                ),
+                env,
+            )
+
+        assert r.status == 401
+
+        data = _parse(r)
+        assert "payment was received" in data["error"].lower()
+        assert "cs_test_deleted" in data["error"]
+
+        exception_stmt.bind.assert_called_once()
+        args = exception_stmt.bind.call_args.args
+
+        assert args[1:] == (
+            "cs_test_deleted",
+            4500,
+            "INR",
+            "paid_for_inactive_account",
+        )
+
+        exception_stmt.bind.return_value.run.assert_awaited_once()
+
+    async def test_paid_checkout_returns_500_when_exception_cannot_be_recorded(self):
+        stripe_mock = AsyncMock(side_effect=[
+            {
+                "metadata": {
+                    "owner_kind": "user",
+                    "user_id": "usr-1",
+                    "cart_id": "cart-paid",
+                },
+                "payment_status": "paid",
+                "amount_total": 4500,
+                "currency": "inr",
+            },
+            {
+                "data": [{
+                    "price": {
+                        "product": {
+                            "metadata": {"activity_id": "act-paid-1"}
+                        }
+                    }
+                }]
+            },
+        ])
+
+        item_row = MockRow(
+            activity_id="act-paid-1",
+            unit_price_cents=4500,
+        )
+
+        enroll_stmt = make_stmt()
+        enroll_stmt.bind.return_value.run = AsyncMock(
+            return_value=MockRow(meta={"changes": 0})
+        )
+
+        mark_paid_stmt = make_stmt()
+        mark_paid_stmt.bind.return_value.run = AsyncMock(
+            return_value=MockRow(meta={"changes": 0})
+        )
+
+        exception_stmt = make_stmt()
+        exception_stmt.bind.return_value.run = AsyncMock(
+            side_effect=Exception("no such table: payment_exceptions")
+        )
+
+        env = make_env(db=MockDB([
+            make_stmt(all_results=[item_row]),
+            enroll_stmt,
+            mark_paid_stmt,
+            exception_stmt,
+        ]))
+        env.SENTRY_DSN = ""
+
+        with patch.object(worker, "_stripe_get_request", new=stripe_mock):
+            r = await worker.api_complete_checkout(
+                self._req(
+                    {"session_id": "cs_test_deleted"},
+                    headers=_user_headers(uid="usr-1"),
+                ),
+                env,
+            )
+
+        assert r.status == 500
+        assert "could not save the support record" in _parse(r)["error"].lower()
+        exception_stmt.bind.return_value.run.assert_awaited_once()
+
+
     async def test_items_added_after_checkout_started_are_not_enrolled(self):
         stripe_mock = AsyncMock(side_effect=[
             {
