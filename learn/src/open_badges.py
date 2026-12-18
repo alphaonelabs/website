@@ -154,7 +154,11 @@ async def _allocate_status_index(db, token):
     if row is None:
         row = await db.prepare(_SLOT_NEW_SQL).bind(token, STATUS_LIST_SIZE).first()
     if row is None:
+        row = await db.prepare(_SLOT_RECLAIM_SQL).bind(token).first()
+
+    if row is None:
         raise ValueError("status list is full")
+
     return int(row.idx)
 
 

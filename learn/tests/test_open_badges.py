@@ -1,7 +1,9 @@
 import json
+import sqlite3
 import sys
 from pathlib import Path
-
+from types import SimpleNamespace
+import worker
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -10,6 +12,24 @@ import open_badges as ob  # noqa: E402
 
 BASE = "https://learn.alphaonelabs.com"
 
+class _SeqDB:
+    """Returns queued rows for first(), in order, and records the SQL."""
+
+    def __init__(self, rows):
+        self.rows, self.sql = list(rows), []
+
+    def prepare(self, sql):
+        self.sql.append(sql)
+        outer = self
+
+        class _S:
+            def bind(self, *a):
+                return self
+
+            async def first(self):
+                return outer.rows.pop(0)
+
+        return _S()
 
 def _build(**kw):
     args = dict(
@@ -398,3 +418,69 @@ async def test_issue_without_status_list_url_has_no_status_entry_or_index():
 
     assert row is not None
     assert row["status_list_index"] is None
+
+
+def test_status_slot_ddl_is_valid_sql():
+    conn = sqlite3.connect(":memory:")
+
+    credentials_sql = next(
+        sql for sql in worker._DDL
+        if "CREATE TABLE IF NOT EXISTS credentials" in sql
+    )
+    slots_sql = next(
+        sql for sql in worker._DDL
+        if "CREATE TABLE IF NOT EXISTS status_list_slots" in sql
+    )
+    index_sql = next(
+        sql for sql in worker._DDL
+        if "uq_credentials_status_index" in sql
+    )
+
+    conn.execute(credentials_sql)
+    conn.execute(slots_sql)
+    conn.execute(index_sql)
+
+    cols = [
+        row[1]
+        for row in conn.execute("PRAGMA table_info(status_list_slots)")
+    ]
+    assert cols == ["idx", "credential_id", "reserved_at"]
+
+
+@pytest.mark.asyncio
+async def test_allocator_retries_reclaim_before_reporting_full():
+    row = SimpleNamespace(idx=7)
+    db = _SeqDB([None, None, row])
+
+    assert await ob._allocate_status_index(db, "t") == 7
+    assert db.sql == [
+        ob._SLOT_RECLAIM_SQL,
+        ob._SLOT_NEW_SQL,
+        ob._SLOT_RECLAIM_SQL,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_allocator_raises_when_all_three_attempts_miss():
+    with pytest.raises(ValueError):
+        await ob._allocate_status_index(_SeqDB([None, None, None]), "t")
+
+@pytest.mark.asyncio
+async def test_signing_failure_releases_the_slot_and_a_retry_reuses_it():
+    db = SqliteD1()
+
+    async def boom(payload, kid):
+        raise RuntimeError("no key")
+
+    with pytest.raises(RuntimeError):
+        await _issue(db, sign_fn=boom)
+
+    assert db.conn.execute("SELECT COUNT(*) FROM credentials").fetchone()[0] == 0
+    slot = db.conn.execute("SELECT idx, reserved_at FROM status_list_slots").fetchone()
+    assert slot["idx"] == 0 and slot["reserved_at"].startswith("1970")   # released, reusable
+
+    token = await _issue(db)
+    row = db.conn.execute(
+        "SELECT status_list_index FROM credentials WHERE id=?", (token,)).fetchone()
+    assert row["status_list_index"] == 0
+    assert db.conn.execute("SELECT COUNT(*) FROM status_list_slots").fetchone()[0] == 1

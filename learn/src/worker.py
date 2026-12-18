@@ -1109,7 +1109,7 @@ _DDL = [
         WHERE user_id IS NOT NULL AND status = 'active'""",
     """CREATE TABLE IF NOT EXISTS status_list_slots (
         idx           INTEGER PRIMARY KEY AUTOINCREMENT,
-        credential_id TEXT NOT NULL UNIQUE
+        credential_id TEXT NOT NULL UNIQUE,
         reserved_at   TEXT NOT NULL DEFAULT (datetime('now'))
     )""",
     """CREATE UNIQUE INDEX IF NOT EXISTS uq_credentials_status_index
@@ -3247,21 +3247,24 @@ def _decode_signing_key(key_b64: str) -> bytes:
     return base64.b64decode("".join(key_b64.split()), validate=True)
 
 def _credential_issuer_url(env) -> str:
-    """Canonical public origin used inside credential ids. Empty means not configured."""
     url = _env_str(env, "CREDENTIAL_ISSUER_URL").rstrip("/")
     try:
         parsed = urlparse(url)
         hostname = parsed.hostname
+        _ = parsed.port
     except ValueError:
         return ""
-    if parsed.path or parsed.query or parsed.fragment or not parsed.netloc:
+
+    if not hostname or parsed.path or parsed.query or parsed.fragment:
         return ""
+
     if parsed.scheme == "https":
         return url
+
     if parsed.scheme == "http" and hostname in ("localhost", "127.0.0.1"):
         return url
-    return ""
 
+    return ""
 _JOIN_ENROLL_SQL = (
     "INSERT OR IGNORE INTO enrollments (id,activity_id,user_id,role)"
     " SELECT ?,?,?,? WHERE EXISTS"
@@ -3915,7 +3918,9 @@ async def api_admin_credential_health(req, env):
                     "which is not published; they cannot be verified"
                 )
         used_row = await env.DB.prepare(
-            "SELECT COALESCE(MAX(idx) + 1, 0) AS used FROM status_list_slots"
+            "SELECT COUNT(*) AS used FROM status_list_slots s"
+            " WHERE EXISTS (SELECT 1 FROM credentials c WHERE c.status_list_index = s.idx)"
+            " OR s.reserved_at >= datetime('now', '-10 minutes')"
         ).first()
         slots_used = int(getattr(used_row, "used", 0) or 0)
     except Exception as exc:

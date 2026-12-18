@@ -36,11 +36,9 @@ INSERT INTO credentials VALUES
     ('4','old','active',3);
 
 INSERT INTO status_list_slots VALUES
-    (0,'1','x'),
-    (1,'2','x'),
-    (2,'3','x'),
-    (3,'4','x'),
-    (4,'z','x');
+    (0,'1','x'), (1,'2','x'), (2,'3','x'), (3,'4','x'),
+    (4,'z',datetime('now')),
+    (5,'y','1970-01-01 00:00:00');
 """
 class SqlD1:
     def __init__(self, schema):
@@ -232,3 +230,9 @@ async def test_health_aggregates_active_and_revoked_per_kid_from_real_sql():
     }
     assert by["old"]["published"] is False
     assert body["status_list"]["used"] == 5
+    max_idx_row = db.conn.execute(
+        "SELECT COALESCE(MAX(idx), -1) + 1 AS used FROM status_list_slots"
+    ).fetchone()
+
+    assert max_idx_row["used"] == 6
+    assert body["status_list"]["used"] != max_idx_row["used"]

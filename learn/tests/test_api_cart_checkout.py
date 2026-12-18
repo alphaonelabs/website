@@ -606,7 +606,7 @@ class TestApiCompleteCheckout:
         mock_enroll_stmt = make_stmt()
         mock_enroll_stmt.bind.return_value.run = AsyncMock(
             return_value=MockRow(meta={"changes": 1})
-       )
+        )
         guarded_update_stmt = make_stmt()
         guarded_update_stmt.bind.return_value.run = AsyncMock(
             return_value=MockRow(meta={"changes": 1})

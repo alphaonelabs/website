@@ -339,7 +339,10 @@ async def test_generate_issues_credential_for_pre_existing_certificate():
     "https://learn.example.org#frag",
     "https://learn.example.org/sub",
     "https://[",
+    "https://:443",
+    "https://learn.example.org:bad",
 ])
+
 def test_issuer_url_rejects_query_fragment_and_path(url):
     env = make_env()
     env.CREDENTIAL_ISSUER_URL = url
@@ -350,6 +353,11 @@ def test_issuer_url_accepts_plain_origin():
     env = make_env()
     env.CREDENTIAL_ISSUER_URL = "https://learn.example.org/"
     assert worker._credential_issuer_url(env) == "https://learn.example.org"
+
+def test_issuer_url_accepts_valid_port():
+    env = make_env()
+    env.CREDENTIAL_ISSUER_URL = "https://learn.example.org:8443"
+    assert worker._credential_issuer_url(env) == "https://learn.example.org:8443"
 
 
 async def test_generate_issues_credential_when_certificate_insert_races():
