@@ -383,3 +383,37 @@ async def test_generate_issues_credential_when_certificate_insert_races():
 
     assert _data(resp)["uuid"] == "cert-0"
     assert _data(resp)["credential_id"] == insert.bind.call_args.args[0]
+
+async def test_signing_key_probe_retries_after_verification_returns_none(monkeypatch):
+    worker._KEY_CHECK_CACHE.clear()
+    real_verify = credentials.verify_jws
+    calls = 0
+
+    async def flaky_verify(token, public_key, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return None          # what verify_jws returns when Web Crypto raises
+        return await real_verify(token, public_key, *args, **kwargs)
+
+    monkeypatch.setattr(credentials, "verify_jws", flaky_verify)
+    env, _ = _env(MockDB([]))
+    key = base64.b64decode(env.CREDENTIAL_SIGNING_KEY)
+
+    try:
+        assert await worker._signing_key_matches_published(key, KID, env.CREDENTIAL_PUBLIC_JWKS) is False
+        assert worker._KEY_CHECK_CACHE == {}
+        assert await worker._signing_key_matches_published(key, KID, env.CREDENTIAL_PUBLIC_JWKS) is True
+    finally:
+        worker._KEY_CHECK_CACHE.clear()
+
+
+async def test_confirmed_key_mismatch_is_not_cached_and_still_fails_closed():
+    worker._KEY_CHECK_CACHE.clear()
+    env, _ = _env(MockDB([]))
+    other_env, _ = _env(MockDB([]))   # a different generated key and JWKS
+    key = base64.b64decode(env.CREDENTIAL_SIGNING_KEY)
+    for _ in range(2):
+        assert await worker._signing_key_matches_published(
+            key, KID, other_env.CREDENTIAL_PUBLIC_JWKS) is False
+    assert worker._KEY_CHECK_CACHE == {}

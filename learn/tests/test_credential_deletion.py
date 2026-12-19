@@ -50,12 +50,14 @@ class _DB:
         fail_cart_lookup: bool = False,
         carts: bool = False,
         fail_sql: str | None = None,
+        fail_payments: bool = False,
     ) -> None:
         self.batch_error = batch_error
         self.missing_table = missing_table
         self.fail_cart_lookup = fail_cart_lookup
         self.carts = carts
         self.fail_sql = fail_sql
+        self.fail_payments = fail_payments
         self.events: list[tuple[Any, ...]] = []
         self.cart_lookups: list[Args] = []
         self.batch_attempts: list[list[tuple[str, Args]]] = []
@@ -77,7 +79,12 @@ class _DB:
     async def batch(self, stmts: Sequence[_Bound]) -> None:
         payload = [(s.sql, s.args) for s in stmts]
         self.batch_attempts.append(payload)
+        if self.fail_payments and any(
+            sql == RECORD_PAYMENT_EXCEPTIONS_SQL
+            for sql, _ in payload
+        ):
 
+            raise RuntimeError("payment_exceptions write failed")
         # Simulate a specific missing table.
         if self.missing_table and any(
             self.missing_table in sql for sql, _ in payload
@@ -127,7 +134,6 @@ async def test_critical_changes_commit_in_one_batch_before_any_other_write() -> 
     ensure, record, revoke, unlink, enrollments, anonymize = db.batch_attempts[0]
     assert ensure == (worker._PAYMENT_EXCEPTIONS_DDL, ())
     assert record == (RECORD_PAYMENT_EXCEPTIONS_SQL, ("u1",))
-    assert record == (RECORD_PAYMENT_EXCEPTIONS_SQL, ("u1",))
 
     assert revoke[0].startswith("UPDATE credentials SET status='revoked'")
     assert revoke[1] == ("u1",)
@@ -151,7 +157,7 @@ async def test_batch_failure_changes_nothing_and_aborts() -> None:
     db = _DB(batch_error="disk I/O error")
     resp = await _delete(db)
     assert resp.status == 500
-    assert len(db.batch_attempts) == 1          # the injected error was actually hit
+    assert len(db.batch_attempts) == 2          # the injected error was actually hit
     assert db.writes() == []                    # nothing committed, nothing executed
 
 
@@ -202,19 +208,46 @@ async def test_payment_exceptions_table_is_created_inside_the_deletion_batch() -
     assert first[0] == (worker._PAYMENT_EXCEPTIONS_DDL, ())
     assert first[1] == (RECORD_PAYMENT_EXCEPTIONS_SQL, ("u1",))
 
+async def test_payment_exceptions_failure_preserves_sessions_and_deletes_account() -> None:
+    db = _DB(missing_table="payment_exceptions", carts=True)
 
-async def test_payment_exceptions_failure_aborts_without_losing_records() -> None:
-    db = _DB(missing_table="payment_exceptions")
     resp = await _delete(db)
-    assert resp.status == 500
-    assert len(db.batch_attempts) == 1
-    assert db.writes() == []
+
+    assert resp.status == 200
+    assert len(db.batch_attempts) == 2
+
+    # First attempt includes payment preservation and fails.
+    first = db.batch_attempts[0]
+    assert first[0] == (worker._PAYMENT_EXCEPTIONS_DDL, ())
+    assert first[1] == (RECORD_PAYMENT_EXCEPTIONS_SQL, ("u1",))
+
+    # Second attempt retries only the core account-deletion operations.
+    second = db.batch_attempts[1]
+    assert all(
+        sql not in (
+            worker._PAYMENT_EXCEPTIONS_DDL,
+            RECORD_PAYMENT_EXCEPTIONS_SQL,
+        )
+        for sql, _ in second
+    )
+
+    assert any(sql.startswith("UPDATE users SET username_hash") for sql, _ in second)
+
+    # Payment-related cart and checkout data must remain untouched.
+    executed_sql = [
+        event[1]
+        for event in db.events
+        if event[0] == "exec"
+    ]
+    assert CART_ITEMS_SQL not in executed_sql
+    assert "DELETE FROM activity_carts WHERE user_id=?" not in executed_sql
+    assert "DELETE FROM activity_checkout_sessions WHERE user_id=?" not in executed_sql
 
 async def test_other_missing_table_is_not_swallowed() -> None:
     db = _DB(batch_error="no such table: enrollments")
     resp = await _delete(db)
     assert resp.status == 500
-    assert len(db.batch_attempts) == 1
+    assert len(db.batch_attempts) == 2
     assert db.writes() == []
 
 
@@ -328,3 +361,30 @@ def _mark_paid(conn: sqlite3.Connection) -> int:
         (3500, "cs_test", "active", "active"),
     )
     return cur.rowcount
+
+async def test_payment_insert_failure_preserves_sessions_and_deletes_account() -> None:
+    db = _DB(fail_payments=True, carts=True)
+
+    resp = await _delete(db)
+
+    assert resp.status == 200
+    assert len(db.batch_attempts) == 2
+
+    first = db.batch_attempts[0]
+    assert any(sql == RECORD_PAYMENT_EXCEPTIONS_SQL for sql, _ in first)
+
+    second = db.batch_attempts[1]
+    assert all(
+        sql != RECORD_PAYMENT_EXCEPTIONS_SQL
+        and sql != worker._PAYMENT_EXCEPTIONS_DDL
+        for sql, _ in second
+    )
+
+    executed_sql = [
+        event[1]
+        for event in db.events
+        if event[0] == "exec"
+    ]
+    assert CART_ITEMS_SQL not in executed_sql
+    assert "DELETE FROM activity_carts WHERE user_id=?" not in executed_sql
+    assert "DELETE FROM activity_checkout_sessions WHERE user_id=?" not in executed_sql

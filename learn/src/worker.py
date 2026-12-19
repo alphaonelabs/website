@@ -94,17 +94,28 @@ _REVOKED_STATUS_INDEXES_SQL = (
     " WHERE c.status_list_index IS NOT NULL"
     " AND (c.status='revoked' OR " + _OWNER_DELETED_SQL + ")"
 )
-_REVOKED_STATUS_INDEXES_SQL = (
-    "SELECT c.status_list_index FROM credentials c"
-    " WHERE c.status_list_index IS NOT NULL"
-    " AND (c.status='revoked' OR " + _OWNER_DELETED_SQL + ")"
-)
 _RECONCILE_DELETED_OWNERS_SQL = (
     "UPDATE credentials SET status='revoked', revoked_at=datetime('now'),"
     " revoked_reason='account_deleted'"
     " WHERE status='active' AND user_id IS NOT NULL AND user_id IN"
     " (SELECT id FROM users WHERE password_hash LIKE 'deleted:%')"
 )
+_RECONCILE_OPEN_SESSIONS_SQL = (
+    "INSERT OR IGNORE INTO payment_exceptions"
+    " (id, stripe_session_id, amount_total, currency, reason)"
+    " SELECT lower(hex(randomblob(16))), s.stripe_session_id, s.amount_total, s.currency,"
+    " 'open_session_at_deletion' FROM activity_checkout_sessions s"
+    " JOIN users u ON u.id = s.user_id"
+    " WHERE u.password_hash LIKE 'deleted:%' AND s.status<>'paid'"
+    " AND substr(s.stripe_session_id,1,3)='cs_'"
+)
+_PURGE_DELETED_OWNER_SESSIONS_SQL = (
+    "DELETE FROM activity_checkout_sessions WHERE user_id IN"
+    " (SELECT id FROM users WHERE password_hash LIKE 'deleted:%')"
+    " AND (status='paid' OR substr(stripe_session_id,1,3)<>'cs_'"
+    "      OR stripe_session_id IN (SELECT stripe_session_id FROM payment_exceptions))"
+)
+
 
 async def reconcile_deleted_owner_credentials(env) -> int:
     """Revoke credentials whose owner was deleted by a Worker that predates revoke-on-delete."""
@@ -114,6 +125,19 @@ async def reconcile_deleted_owner_credentials(env) -> int:
     except Exception as exc:
         if not _is_no_such_table_error(exc):
             await capture_exception(exc, _env=env, where="reconcile_deleted_owner_credentials")
+        return 0
+
+
+async def reconcile_deleted_owner_payments(env) -> int:
+    """Record open sessions of deleted accounts, then drop the local copies."""
+    try:
+        await env.DB.prepare(_PAYMENT_EXCEPTIONS_DDL).run()
+        res = await env.DB.prepare(_RECONCILE_OPEN_SESSIONS_SQL).run()
+        recorded = int(_rows_changed(res) or 0)
+        await env.DB.prepare(_PURGE_DELETED_OWNER_SESSIONS_SQL).run()
+        return recorded
+    except Exception as exc:
+        await capture_exception(exc, _env=env, where="reconcile_deleted_owner_payments")
         return 0
 
 def init_sentry(env):
@@ -3365,9 +3389,10 @@ async def _signing_key_matches_published(private_pkcs8: bytes, kid: str, public_
             matched = await credentials.verify_jws(
                 probe, credentials.b64url_decode(jwk["x"])) is not None  # confirmed either way
     except Exception:
-        return False                             # transient or bad input: fail closed, do not cache
-    if len(_KEY_CHECK_CACHE) < 16:
-        _KEY_CHECK_CACHE[cache_key] = matched
+        return False
+    if matched and len(_KEY_CHECK_CACHE) < 16:
+        _KEY_CHECK_CACHE[cache_key] = True
+
     return matched
 
 def _rows_changed(result):
@@ -4478,6 +4503,12 @@ async def api_delete_account(req, env):
     deleted_label = f"deleted-{uid[:8]}"
     deleted_email = f"deleted-{uid}@alphaonelabs.invalid"
 
+    async def safe_capture(exc, context):
+        try:
+            await capture_exception(exc, req, env, context)
+        except Exception:
+            pass
+
     try:
         # 1. Read required data and prepare statements before changing anything.
         cart_rows = await env.DB.prepare(
@@ -4497,6 +4528,7 @@ async def api_delete_account(req, env):
             await encrypt_aes("deleted", enc),
             uid,
         )
+
         ensure_exceptions_table = env.DB.prepare(
             _PAYMENT_EXCEPTIONS_DDL
         ).bind()
@@ -4518,61 +4550,92 @@ async def api_delete_account(req, env):
             _DELETE_ACCOUNT_ENROLLMENTS_SQL
         ).bind(uid)
 
-        # 2. Execute deletion transaction, retrying without statements that
-        #    reference tables that have not yet been created.
-        batch_plan = [
-            (ensure_exceptions_table, None),
-            (record_payment_exceptions, None),
+        # 2. Prepare payment and core deletion transactions.
+        payment_stmts = [
+            ensure_exceptions_table,
+            record_payment_exceptions,
+        ]
+
+        core_plan = [
             (revoke, "credentials"),
             (unlink, "credentials"),
             (drop_enrollments, None),
             (anonymize, None),
         ]
 
-        missing = set()
+        async def commit(include_payments: bool) -> None:
+            plan = (
+                [(statement, None) for statement in payment_stmts]
+                if include_payments else []
+            ) + core_plan
 
-        while True:
-            try:
-                await env.DB.batch([
-                    statement
-                    for statement, table in batch_plan
-                    if table not in missing
-                ])
-                break
+            missing = set()
 
-            except Exception as batch_exc:
-                newly = set()
+            while True:
+                try:
+                    await env.DB.batch([
+                        statement
+                        for statement, table in plan
+                        if table not in missing
+                    ])
+                    return
 
-                if _is_no_such_table_error(batch_exc):
-                    error_text = str(batch_exc)
-                    newly = {
-                        table
-                        for _, table in batch_plan
-                        if table
-                        and table not in missing
-                        and table in error_text
-                    }
+                except Exception as batch_exc:
+                    newly = set()
 
-                if not newly:
-                    raise
+                    if _is_no_such_table_error(batch_exc):
+                        error_text = str(batch_exc)
+                        newly = {
+                            table
+                            for _, table in plan
+                            if table
+                            and table not in missing
+                            and table in error_text
+                        }
 
-                missing |= newly
+                    if not newly:
+                        raise
 
-        # 3. Best-effort cleanup after the commit; failures are logged, never fatal.
+                    missing |= newly
+
+        # 3. Attempt payment preservation first.
+        payments_copied = True
+
+        try:
+            await commit(True)
+
+        except Exception as payment_exc:
+            await safe_capture(
+                payment_exc,
+                "api_delete_account.batch_with_payments",
+            )
+
+            payments_copied = False
+
+            # Retry account deletion without payment-copy operations.
+            # A failure here propagates to the outer exception handler.
+            await commit(False)
+
+        # 4. Best-effort cleanup after the transaction commits.
         async def best_effort(sql: str, *args) -> None:
             try:
                 await env.DB.prepare(sql).bind(*args).run()
             except Exception as cleanup_exc:
-                await capture_exception(
-                    cleanup_exc, req, env, "api_delete_account.cleanup"
+                await safe_capture(
+                    cleanup_exc,
+                    "api_delete_account.cleanup",
                 )
 
-        for cart in cart_rows.results or []:
-            await best_effort(
-                "DELETE FROM activity_cart_items WHERE cart_id=?", cart.id
-            )
+        # Only delete carts and cart items after payment records
+        # have been successfully preserved.
+        if payments_copied:
+            for cart in cart_rows.results or []:
+                await best_effort(
+                    "DELETE FROM activity_cart_items WHERE cart_id=?",
+                    cart.id,
+                )
 
-        for sql in (
+        cleanup_sql = [
             "DELETE FROM notification_preferences WHERE user_id=?",
             "DELETE FROM notifications WHERE user_id=?",
             "DELETE FROM email_verification_tokens WHERE user_id=?",
@@ -4582,19 +4645,28 @@ async def api_delete_account(req, env):
             "DELETE FROM activity_completions WHERE user_id=?",
             "DELETE FROM activity_interest WHERE user_id=?",
             "DELETE FROM learning_intents WHERE user_id=?",
-            "DELETE FROM activity_carts WHERE user_id=?",
-            "DELETE FROM activity_checkout_sessions WHERE user_id=?",
             "DELETE FROM feedback_messages WHERE user_id=?",
             "DELETE FROM user_profiles WHERE user_id=?",
             "UPDATE activities SET status='archived' WHERE host_id=? AND status <> 'archived'",
-        ):
+        ]
+
+        if payments_copied:
+            cleanup_sql.extend([
+                "DELETE FROM activity_carts WHERE user_id=?",
+                "DELETE FROM activity_checkout_sessions WHERE user_id=?",
+            ])
+
+        for sql in cleanup_sql:
             await best_effort(sql, uid)
 
     except Exception as exc:
-        await capture_exception(exc, req, env, "api_delete_account")
+        await safe_capture(exc, "api_delete_account")
         return err("Could not delete account", 500)
 
-    return ok(None, "Account deleted. All issued credentials have been revoked.")
+    return ok(
+        None,
+        "Account deleted. All issued credentials have been revoked.",
+    )
 
 
 async def api_feedback(req, env):
@@ -10919,12 +10991,14 @@ async def on_scheduled(event, env, ctx):
     try:
         init_sentry(env)
         reconciled = await reconcile_deleted_owner_credentials(env)
+        payments = await reconcile_deleted_owner_payments(env)
         result = await run_scheduled_reminders(env)
         print(json.dumps({
             "level": "info",
             "where": "on_scheduled",
             "result": result,
             "credentials_reconciled": reconciled,
+            "payments_reconciled": payments,
         }))
     except Exception as exc:
         await capture_exception(exc, None, env, "on_scheduled")
