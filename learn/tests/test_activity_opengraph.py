@@ -1,0 +1,366 @@
+"""
+Tests for activity OpenGraph previews, Twitter card metadata, and dynamic SVG banner.
+"""
+
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+from tests.helpers import (
+    MockDB,
+    MockRequest,
+    MockRow,
+    load_worker,
+    make_env,
+    make_stmt,
+)
+
+worker = load_worker()
+_PUBLIC_DIR = Path(__file__).parent.parent / "public"
+_ENC_KEY = "test-encryption-key"
+
+
+def _wire_real_static_templates(env):
+    async def _get_asset(key, _mode="text"):
+        target = _PUBLIC_DIR / key.lstrip("/")
+        if target.is_file():
+            return target.read_text(encoding="utf-8")
+        return None
+
+    getattr(env, "__STATIC_CONTENT").get = AsyncMock(side_effect=_get_asset)
+
+
+async def _activity_db(
+    *,
+    act_id="act-py-1",
+    slug="python-for-beginners",
+    title="Python for Beginners",
+    description="Learn Python from scratch with hands-on labs.",
+    host_name="Alice Chen",
+    image_url="",
+    atype="course",
+    fmt="live",
+    price_cents=4900,
+    found_by_slug=True,
+):
+    enc_desc = await worker.encrypt_aes(description, _ENC_KEY) if description else ""
+    enc_host = await worker.encrypt_aes(host_name, _ENC_KEY) if host_name else ""
+
+    act_row = MockRow(
+        id=act_id,
+        title=title,
+        description=enc_desc,
+        learning_objectives="",
+        prerequisites="",
+        type=atype,
+        format=fmt,
+        schedule_type="ongoing",
+        status="published",
+        slug=slug,
+        image_url=image_url,
+        price_cents=price_cents,
+        price_currency="USD",
+        max_students=30,
+        invite_only=0,
+        allow_individual_sessions=0,
+        subject_id="",
+        level="Beginner",
+        is_featured=1,
+        legacy_metadata="",
+        host_name_enc=enc_host,
+        host_uid="usr-alice",
+        created_at="2026-01-01T00:00:00Z",
+    )
+
+    stmts = []
+    if found_by_slug:
+        stmts.append(make_stmt(first=act_row))
+    else:
+        stmts.append(make_stmt(first=None))
+        stmts.append(make_stmt(first=act_row))
+    stmts.extend([
+        make_stmt(all_results=[]),  # sessions
+        make_stmt(all_results=[MockRow(name="Python")]),  # tags
+        make_stmt(first=MockRow(cnt=12)),  # enrollments
+        make_stmt(first=MockRow(cnt=3)),  # interest
+    ])
+    return MockDB(stmts)
+
+
+class TestActivityOpenGraphSSR:
+    async def test_slug_route_injects_og_and_twitter_meta_with_banner_fallback(self):
+        worker._STATIC_TEXT_CACHE.clear()
+        db = await _activity_db(image_url="")
+        env = make_env(db=db, enc_key=_ENC_KEY)
+        _wire_real_static_templates(env)
+
+        req = MockRequest(
+            method="GET",
+            url="https://learn.alphaonelabs.com/activity/python-for-beginners",
+        )
+        resp = await worker._dispatch(req, env)
+
+        assert resp.status == 200
+        body = resp.body
+        assert "<title>Python for Beginners - Alpha One Labs</title>" in body
+        assert '<meta name="description" content="Hosted by Alice Chen · Learn Python from scratch with hands-on labs." />' in body
+        assert '<link rel="canonical" href="https://learn.alphaonelabs.com/activity/python-for-beginners" />' in body
+        assert '<meta property="og:title" content="Python for Beginners - Alpha One Labs" />' in body
+        assert '<meta property="og:description" content="Hosted by Alice Chen · Learn Python from scratch with hands-on labs." />' in body
+        assert '<meta property="og:image" content="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.png" />' in body
+        assert '<meta property="og:image:type" content="image/png" />' in body
+        assert '<meta name="twitter:card" content="summary_large_image" />' in body
+        assert '<meta name="twitter:title" content="Python for Beginners - Alpha One Labs" />' in body
+        assert '<meta name="twitter:description" content="Hosted by Alice Chen · Learn Python from scratch with hands-on labs." />' in body
+        assert '<meta name="twitter:image" content="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.png" />' in body
+        assert '<meta name="author" content="Alice Chen" />' in body
+        assert 'id="server-activity-detail-data"' in body
+        # Context cache prevents duplicate D1 queries across activity_meta, activity_social_meta, activity_detail_json
+        assert db._idx == 5
+
+    async def test_slug_route_uses_r2_course_image_for_og_image(self):
+        worker._STATIC_TEXT_CACHE.clear()
+        db = await _activity_db(image_url="/media/courses/python-cover.png")
+        env = make_env(db=db, enc_key=_ENC_KEY)
+        _wire_real_static_templates(env)
+
+        req = MockRequest(
+            method="GET",
+            url="https://learn.alphaonelabs.com/activity/python-for-beginners",
+        )
+        resp = await worker._dispatch(req, env)
+
+        assert resp.status == 200
+        body = resp.body
+        assert '<meta property="og:image" content="https://learn.alphaonelabs.com/media/courses/python-cover.png" />' in body
+        assert '<meta name="twitter:image" content="https://learn.alphaonelabs.com/media/courses/python-cover.png" />' in body
+        assert 'content="image/png"' not in body
+
+    async def test_query_slug_route_injects_dynamic_meta(self):
+        worker._STATIC_TEXT_CACHE.clear()
+        db = await _activity_db(
+            act_id="act-js-2",
+            slug="js-meetup",
+            title="JS Meetup",
+            description="Monthly JavaScript talk",
+            host_name="Bob Martinez",
+            image_url="courses/js.jpg",
+        )
+        env = make_env(db=db, enc_key=_ENC_KEY)
+        _wire_real_static_templates(env)
+
+        req = MockRequest(
+            method="GET",
+            url="http://127.0.0.1:8787/activity?slug=js-meetup",
+        )
+        resp = await worker._dispatch(req, env)
+
+        assert resp.status == 200
+        body = resp.body
+        assert '<meta property="og:title" content="JS Meetup - Alpha One Labs" />' in body
+        assert '<meta property="og:url" content="http://127.0.0.1:8787/activity/js-meetup" />' in body
+        assert '<meta property="og:image" content="http://127.0.0.1:8787/media/courses/js.jpg" />' in body
+
+    async def test_not_found_activity_renders_safe_fallback_meta(self):
+        worker._STATIC_TEXT_CACHE.clear()
+        db = MockDB([make_stmt(first=None), make_stmt(first=None)])
+        env = make_env(db=db, enc_key=_ENC_KEY)
+        _wire_real_static_templates(env)
+
+        req = MockRequest(
+            method="GET",
+            url="https://learn.alphaonelabs.com/activity/missing-course",
+        )
+        resp = await worker._dispatch(req, env)
+
+        assert resp.status == 200
+        body = resp.body
+        assert "<title>Activity Details - Alpha One Labs</title>" in body
+        assert '<meta property="og:title" content="Activity Details - Alpha One Labs" />' in body
+        assert '<meta property="og:image" content="https://learn.alphaonelabs.com/images/logo.png" />' in body
+
+    async def test_escapes_html_and_rejects_unsafe_image_urls(self):
+        worker._STATIC_TEXT_CACHE.clear()
+        db = await _activity_db(
+            title='Learn "Python" <Fast> {% evil %}',
+            description='Intro & {{ secrets }}',
+            host_name='Alice "A1"',
+            image_url="javascript:alert(1)",
+        )
+        env = make_env(db=db, enc_key=_ENC_KEY)
+        _wire_real_static_templates(env)
+
+        req = MockRequest(
+            method="GET",
+            url="https://learn.alphaonelabs.com/activity/python-for-beginners",
+        )
+        resp = await worker._dispatch(req, env)
+
+        assert resp.status == 200
+        body = resp.body
+        head_html = body.split("</head>", 1)[0]
+        assert "&quot;Python&quot; &lt;Fast&gt;" in head_html
+        assert "<Fast>" not in head_html
+        assert "javascript:alert(1)" not in head_html
+        assert '<meta property="og:image" content="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.svg" />' in head_html
+
+
+class TestActivityOgBannerSvg:
+    async def test_svg_banner_links_to_r2_course_image(self):
+        db = await _activity_db(image_url="/media/courses/python-cover.png")
+        env = make_env(db=db, enc_key=_ENC_KEY)
+
+        req = MockRequest(
+            method="GET",
+            url="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.svg",
+        )
+        resp = await worker._dispatch(req, env)
+
+        assert resp.status == 200
+        assert resp.headers.get("Content-Type") == "image/svg+xml; charset=utf-8"
+        assert 'viewBox="0 0 1200 630"' in resp.body
+        assert "PYTHON FOR BEGINNERS" in resp.body
+        assert "Barlow Condensed" in resp.body
+        assert "JetBrains Mono" in resp.body
+        assert "Inter" in resp.body
+        assert "Hosted by Alice Chen" in resp.body
+        assert "USD 49.00" in resp.body
+        defs_part, body_part = resp.body.split("</defs>", 1)
+        assert '<clipPath id="cover-clip">' in defs_part
+        assert "<image " not in defs_part
+        assert '<image href="https://learn.alphaonelabs.com/media/courses/python-cover.png"' in body_part
+
+    async def test_svg_banner_without_cover_image_uses_brand_art(self):
+        db = await _activity_db(image_url="", price_cents=0)
+        env = make_env(db=db, enc_key=_ENC_KEY)
+
+        req = MockRequest(
+            method="GET",
+            url="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.svg",
+        )
+        resp = await worker._dispatch(req, env)
+
+        assert resp.status == 200
+        assert "<image " not in resp.body
+        assert "FREE" in resp.body
+        assert "ALPHA ONE LABS" in resp.body
+
+    async def test_svg_banner_head_returns_200_headers_only(self):
+        db = await _activity_db(image_url="")
+        env = make_env(db=db, enc_key=_ENC_KEY)
+
+        req = MockRequest(
+            method="HEAD",
+            url="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.svg",
+        )
+        resp = await worker._dispatch(req, env)
+        assert resp.status == 200
+        assert resp.headers.get("Content-Type") == "image/svg+xml; charset=utf-8"
+        assert resp.body == ""
+
+    async def test_svg_banner_unknown_activity_returns_404(self):
+        db = MockDB([make_stmt(first=None), make_stmt(first=None)])
+        env = make_env(db=db, enc_key=_ENC_KEY)
+
+        req = MockRequest(
+            method="GET",
+            url="https://learn.alphaonelabs.com/activity/unknown/og-image.svg",
+        )
+        resp = await worker._dispatch(req, env)
+        assert resp.status == 404
+
+    async def test_png_banner_returns_valid_png(self):
+        db = await _activity_db(image_url="")
+        env = make_env(db=db, enc_key=_ENC_KEY)
+
+        req = MockRequest(
+            method="GET",
+            url="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.png",
+        )
+        resp = await worker._dispatch(req, env)
+
+        assert resp.status == 200
+        assert resp.headers.get("Content-Type") == "image/png"
+        assert resp.body.startswith(b"\x89PNG\r\n\x1a\n")
+
+    async def test_png_banner_head_returns_200_headers_only(self):
+        db = await _activity_db(image_url="")
+        env = make_env(db=db, enc_key=_ENC_KEY)
+
+        req = MockRequest(
+            method="HEAD",
+            url="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.png",
+        )
+        resp = await worker._dispatch(req, env)
+        assert resp.status == 200
+        assert resp.headers.get("Content-Type") == "image/png"
+        assert resp.body == ""
+
+    async def test_accented_title_uses_png_and_normalizes_glyphs(self):
+        worker._STATIC_TEXT_CACHE.clear()
+        db_accented = await _activity_db(title="José’s Café", host_name="María")
+        db_plain = await _activity_db(title="Jose's Cafe", host_name="Maria")
+        env_a = make_env(db=db_accented, enc_key=_ENC_KEY)
+        env_p = make_env(db=db_plain, enc_key=_ENC_KEY)
+        _wire_real_static_templates(env_a)
+
+        html_resp = await worker._dispatch(
+            MockRequest(method="GET", url="https://learn.alphaonelabs.com/activity/python-for-beginners"),
+            env_a,
+        )
+        assert html_resp.status == 200
+        assert '<meta property="og:image" content="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.png" />' in html_resp.body
+
+        # Re-seed mock DB for PNG render
+        db_accented_png = await _activity_db(title="José’s Café", host_name="María")
+        resp_a = await worker._dispatch(
+            MockRequest(method="GET", url="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.png"),
+            make_env(db=db_accented_png, enc_key=_ENC_KEY),
+        )
+        resp_p = await worker._dispatch(
+            MockRequest(method="GET", url="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.png"),
+            env_p,
+        )
+        assert resp_a.status == 200
+        assert resp_a.body == resp_p.body
+
+    async def test_non_latin_title_uses_svg_og_image_and_png_fallback_is_consistent(self):
+        worker._STATIC_TEXT_CACHE.clear()
+        db_cjk = await _activity_db(title="学习编程", host_name="Alice Chen")
+        env_cjk = make_env(db=db_cjk, enc_key=_ENC_KEY)
+        _wire_real_static_templates(env_cjk)
+
+        html_resp = await worker._dispatch(
+            MockRequest(method="GET", url="https://learn.alphaonelabs.com/activity/python-for-beginners"),
+            env_cjk,
+        )
+        assert html_resp.status == 200
+        assert '<meta property="og:image" content="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.svg" />' in html_resp.body
+        assert '<meta property="og:image:type" content="image/svg+xml" />' in html_resp.body
+
+        svg_resp = await worker._dispatch(
+            MockRequest(method="GET", url="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.svg"),
+            make_env(db=await _activity_db(title="学习编程", host_name="Alice Chen"), enc_key=_ENC_KEY),
+        )
+        assert svg_resp.status == 200
+        assert "学习编程" in svg_resp.body
+
+        png_cjk = await worker._dispatch(
+            MockRequest(method="GET", url="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.png"),
+            make_env(db=await _activity_db(title="学习编程", host_name="Alice Chen"), enc_key=_ENC_KEY),
+        )
+        png_q = await worker._dispatch(
+            MockRequest(method="GET", url="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.png"),
+            make_env(db=await _activity_db(title="????", host_name="Alice Chen"), enc_key=_ENC_KEY),
+        )
+        assert png_cjk.status == 200
+        assert png_cjk.body == png_q.body
+
+    def test_page_view_skips_og_image_svg_and_png(self):
+        env = make_env()
+        for ext in ("svg", "png"):
+            req = MockRequest(
+                method="GET",
+                url=f"https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.{ext}",
+                headers={"User-Agent": "Mozilla/5.0"},
+            )
+            assert worker._page_view_path(req, env) is None
