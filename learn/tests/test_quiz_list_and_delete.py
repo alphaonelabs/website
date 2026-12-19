@@ -249,8 +249,14 @@ class TestDeleteQuiz:
         assert db.executed("DELETE FROM quizzes WHERE id = ?")
 
     async def test_the_questions_are_deleted_before_the_quiz(self):
-        db = RecordingDB([make_stmt(first=MockRow(id="q-1", host_id="host-1")), make_stmt(), make_stmt()])
+        order = []
+        delete_questions = make_stmt()
+        delete_questions.bind.return_value.run.side_effect = lambda: order.append("questions")
+        delete_quiz = make_stmt()
+        delete_quiz.bind.return_value.run.side_effect = lambda: order.append("quiz")
+        db = RecordingDB([make_stmt(first=MockRow(id="q-1", host_id="host-1")), delete_questions, delete_quiz])
         await worker.api_delete_quiz(_delete("/api/quizzes/q-1", _headers("host-1")), make_env(db=db), "q-1")
+        assert order == ["questions", "quiz"]
         assert db.executed("DELETE FROM quiz_questions WHERE quiz_id = ?")
         assert db.args_of("DELETE FROM quiz_questions WHERE quiz_id = ?") == ("q-1",)
         deletes = [sql for sql in db.sqls() if sql.startswith("DELETE")]
@@ -265,10 +271,17 @@ class TestDeleteQuiz:
         monkeypatch.setattr(worker, "init_db", fake_init)
         failing = make_stmt()
         failing.bind.return_value.run.side_effect = Exception("D1_ERROR: no such table: quiz_questions")
-        db = RecordingDB([make_stmt(first=MockRow(id="q-1", host_id="host-1")), failing, make_stmt(), make_stmt()])
+        retried_questions = make_stmt()
+        retried_quiz = make_stmt()
+        db = RecordingDB(
+            [make_stmt(first=MockRow(id="q-1", host_id="host-1")), failing, retried_questions, retried_quiz]
+        )
         r = await worker.api_delete_quiz(_delete("/api/quizzes/q-1", _headers("host-1")), make_env(db=db), "q-1")
         assert r.status == 200
         assert calls == ["init"]
+        assert db.sqls().count("DELETE FROM quiz_questions WHERE quiz_id = ?") == 2
+        retried_questions.bind.return_value.run.assert_awaited_once()
+        retried_quiz.bind.return_value.run.assert_awaited_once()
 
 
 class TestRoutes:
