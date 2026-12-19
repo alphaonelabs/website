@@ -45,6 +45,7 @@ import re
 import struct
 import time
 import traceback
+import unicodedata
 import zlib
 from types import SimpleNamespace
 from typing import Any, Dict, Optional
@@ -7200,6 +7201,7 @@ def _activity_social_details(req, payload: Optional[Dict[str, Any]]) -> Dict[str
             "og_image_url": f"{origin}/images/logo.png",
             "og_image_alt": "Alpha One Labs",
             "is_png_banner": False,
+            "is_svg_banner": False,
         }
 
     act = payload["activity"]
@@ -7225,9 +7227,16 @@ def _activity_social_details(req, payload: Optional[Dict[str, Any]]) -> Dict[str
     banner_png_url = f"{origin}/activity/{encoded_ref}/og-image.png" if encoded_ref else f"{origin}/images/logo.png"
     course_image_url = _resolve_activity_image_url(act.get("image_url"), origin)
     is_raster_course_img = bool(course_image_url) and not course_image_url.lower().split("?", 1)[0].endswith(".svg")
-    og_image_url = course_image_url if is_raster_course_img else banner_png_url
+    use_png_banner = not is_raster_course_img and _png_atlas_supports_text("d64", raw_title.upper())
+    if is_raster_course_img:
+        og_image_url = course_image_url
+    elif use_png_banner:
+        og_image_url = banner_png_url
+    else:
+        og_image_url = banner_svg_url
     og_image_alt = f"{raw_title} hosted by {host_name}" if host_name else raw_title
     is_png_banner = bool(encoded_ref) and og_image_url == banner_png_url
+    is_svg_banner = bool(encoded_ref) and og_image_url == banner_svg_url
 
     return {
         "title": title,
@@ -7241,6 +7250,7 @@ def _activity_social_details(req, payload: Optional[Dict[str, Any]]) -> Dict[str
         "og_image_url": og_image_url,
         "og_image_alt": og_image_alt,
         "is_png_banner": is_png_banner,
+        "is_svg_banner": is_svg_banner,
     }
 
 
@@ -7263,6 +7273,12 @@ def _render_activity_social_meta_html(req, payload: Optional[Dict[str, Any]]) ->
     if meta["is_png_banner"]:
         tags.extend([
             '<meta property="og:image:type" content="image/png" />',
+            '<meta property="og:image:width" content="1200" />',
+            '<meta property="og:image:height" content="630" />',
+        ])
+    elif meta.get("is_svg_banner"):
+        tags.extend([
+            '<meta property="og:image:type" content="image/svg+xml" />',
             '<meta property="og:image:width" content="1200" />',
             '<meta property="og:image:height" content="630" />',
         ])
@@ -7352,11 +7368,14 @@ def _build_activity_og_svg(req, payload: Dict[str, Any]) -> str:
     price_x = 64 + badge_width + 14
     price_width = max(90, len(price_label) * 12 + 32)
 
+    defs_extra = ""
     if has_cover:
-        right_panel = (
+        defs_extra = (
             '<clipPath id="cover-clip">'
             '<rect x="760" y="72" width="376" height="486" rx="4" />'
             '</clipPath>'
+        )
+        right_panel = (
             '<rect x="756" y="68" width="384" height="494" rx="4" '
             'fill="#141414" stroke="#d4af37" stroke-width="2" />'
             f'<image href="{svg_esc(meta["course_image_url"])}" x="760" y="72" '
@@ -7385,7 +7404,7 @@ def _build_activity_og_svg(req, payload: Dict[str, Any]) -> str:
     return (
         '<?xml version="1.0" encoding="UTF-8"?>'
         '<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">'
-        f'<defs><style>{brand_fonts_css}</style>{right_panel if has_cover else ""}</defs>'
+        f'<defs><style>{brand_fonts_css}</style>{defs_extra}</defs>'
         '<rect width="1200" height="630" fill="#080808" />'
         '<rect x="0" y="0" width="1200" height="8" fill="#d4af37" />'
         '<rect x="24" y="24" width="1152" height="582" rx="4" fill="none" stroke="#242424" stroke-width="2" />'
@@ -7406,7 +7425,7 @@ def _build_activity_og_svg(req, payload: Dict[str, Any]) -> str:
         f'font-size="22" font-weight="700">Hosted by {svg_esc(host_name)}</text>'
         f'<text x="128" y="558" fill="#a3a3a3" font-family="{font_mono}" '
         'font-size="13" font-weight="700" letter-spacing="0.14em">ALPHA ONE LABS · LEARN</text>'
-        f'{"" if has_cover else right_panel}'
+        f'{right_panel}'
         '</svg>'
     )
 
@@ -7853,6 +7872,33 @@ _OG_PNG_PALETTE = (
 )
 
 
+_PNG_CHAR_REPLACEMENTS = str.maketrans({
+    "’": "'",
+    "‘": "'",
+    "“": '"',
+    "”": '"',
+    "—": "-",
+    "–": "-",
+    "\u00a0": " ",
+    "•": "·",
+})
+
+
+def _normalize_png_text(text: str) -> str:
+    folded = (text or "").translate(_PNG_CHAR_REPLACEMENTS)
+    decomposed = unicodedata.normalize("NFKD", folded)
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+
+
+def _png_atlas_supports_text(font_key: str, text: str) -> bool:
+    font_meta, _ = _get_og_font_atlas()
+    gmap = font_meta[font_key]["g"]
+    for ch in _normalize_png_text(text):
+        if not ch.isspace() and ch not in gmap:
+            return False
+    return True
+
+
 def _build_activity_og_png(req, payload: Dict[str, Any]) -> bytes:
     act = payload["activity"]
     meta = _activity_social_details(req, payload)
@@ -7875,11 +7921,18 @@ def _build_activity_og_png(req, payload: Dict[str, Any]) -> bytes:
         fill_rect(x, y, thick, rh, idx)
         fill_rect(x + rw - thick, y, thick, rh, idx)
 
-    def measure_text(font_key: str, text: str, tracking: int = 0) -> int:
+    def resolve_glyph(font_key: str, ch: str):
         gmap = font_meta[font_key]["g"]
+        if ch in gmap:
+            return gmap[ch]
+        if ch.isspace():
+            return gmap.get(" ")
+        return gmap.get("?") or gmap.get(" ")
+
+    def measure_text(font_key: str, text: str, tracking: int = 0) -> int:
         total = 0
         for ch in text:
-            g = gmap.get(ch) or gmap.get(" ")
+            g = resolve_glyph(font_key, ch)
             if g:
                 total += g[0] + tracking
         return max(0, total - tracking)
@@ -7908,10 +7961,9 @@ def _build_activity_og_png(req, payload: Dict[str, Any]) -> bytes:
         return lines[:max_lines]
 
     def draw_text(x: int, y: int, font_key: str, text: str, ramp_base: int, tracking: int = 0) -> None:
-        gmap = font_meta[font_key]["g"]
         cx = x
         for ch in text:
-            g = gmap.get(ch) or gmap.get(" ")
+            g = resolve_glyph(font_key, ch)
             if not g:
                 continue
             adv, ox, oy, mw, mh, off = g
@@ -7927,13 +7979,15 @@ def _build_activity_og_png(req, payload: Dict[str, Any]) -> bytes:
                             buf[py * w + px] = ramp_base + q
             cx += adv + tracking
 
-    type_label = _activity_type_label(act.get("type") or "").upper()
+    type_label = _normalize_png_text(_activity_type_label(act.get("type") or "").upper())
     fmt_raw = str(act.get("format") or "").strip()
     fmt_label = {"live": "LIVE", "self_paced": "SELF-PACED", "hybrid": "HYBRID"}.get(
-        fmt_raw, fmt_raw.replace("_", " ").upper()
+        fmt_raw, _normalize_png_text(fmt_raw.replace("_", " ").upper())
     )
     badge = f"{type_label} · {fmt_label}" if fmt_label else type_label
-    price_label = _money_label(act.get("price_cents"), act.get("price_currency") or "USD").upper()
+    price_label = _normalize_png_text(
+        _money_label(act.get("price_cents"), act.get("price_currency") or "USD").upper()
+    )
 
     fill_rect(0, 0, w, 8, 48)
     outline_rect(24, 24, 1152, 582, 2, 79)
@@ -7948,7 +8002,7 @@ def _build_activity_og_png(req, payload: Dict[str, Any]) -> bytes:
     fill_rect(price_x, 72, price_w, 38, 48)
     draw_text(price_x + 18, 82, "m14", price_label, 48, tracking=2)
 
-    title_upper = meta["raw_title"].upper()
+    title_upper = _normalize_png_text(meta["raw_title"]).upper()
     title_lines = wrap_px("d64", title_upper, 980, 2, tracking=0)
     title_key = "d64"
     title_lh = 64
@@ -7960,16 +8014,16 @@ def _build_activity_og_png(req, payload: Dict[str, Any]) -> bytes:
     for idx, line in enumerate(title_lines):
         draw_text(64, title_y + idx * title_lh, title_key, line, 0, tracking=0)
 
-    raw_desc = _clean_social_text(act.get("description"), max_len=140)
+    raw_desc = _normalize_png_text(_clean_social_text(act.get("description"), max_len=140))
     desc_lines = wrap_px("b23", raw_desc, 960, 2, tracking=0)
     desc_y = title_y + max(len(title_lines), 1) * title_lh + 28
     for idx, line in enumerate(desc_lines):
         draw_text(64, desc_y + idx * 34, "b23", line, 16, tracking=0)
 
-    host_name = meta["host_name"] or "Alpha One Labs"
+    host_name = _normalize_png_text(meta["host_name"]) or "Alpha One Labs"
     host_initial = host_name[0].upper() if host_name else "A"
     fill_rect(64, 512, 48, 48, 48)
-    ig = font_meta["d32"]["g"].get(host_initial) or font_meta["d32"]["g"]["A"]
+    ig = resolve_glyph("d32", host_initial) or font_meta["d32"]["g"]["A"]
     ix = 64 + (48 - ig[0]) // 2
     iy = 512 + (48 - ig[4]) // 2 - ig[2]
     draw_text(ix, iy, "d32", host_initial, 48, tracking=0)

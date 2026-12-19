@@ -201,7 +201,7 @@ class TestActivityOpenGraphSSR:
         assert "&quot;Python&quot; &lt;Fast&gt;" in head_html
         assert "<Fast>" not in head_html
         assert "javascript:alert(1)" not in head_html
-        assert '<meta property="og:image" content="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.png" />' in head_html
+        assert '<meta property="og:image" content="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.svg" />' in head_html
 
 
 class TestActivityOgBannerSvg:
@@ -224,7 +224,10 @@ class TestActivityOgBannerSvg:
         assert "Inter" in resp.body
         assert "Hosted by Alice Chen" in resp.body
         assert "USD 49.00" in resp.body
-        assert '<image href="https://learn.alphaonelabs.com/media/courses/python-cover.png"' in resp.body
+        defs_part, body_part = resp.body.split("</defs>", 1)
+        assert '<clipPath id="cover-clip">' in defs_part
+        assert "<image " not in defs_part
+        assert '<image href="https://learn.alphaonelabs.com/media/courses/python-cover.png"' in body_part
 
     async def test_svg_banner_without_cover_image_uses_brand_art(self):
         db = await _activity_db(image_url="", price_cents=0)
@@ -291,6 +294,66 @@ class TestActivityOgBannerSvg:
         assert resp.status == 200
         assert resp.headers.get("Content-Type") == "image/png"
         assert resp.body == ""
+
+    async def test_accented_title_uses_png_and_normalizes_glyphs(self):
+        worker._STATIC_TEXT_CACHE.clear()
+        db_accented = await _activity_db(title="José’s Café", host_name="María")
+        db_plain = await _activity_db(title="Jose's Cafe", host_name="Maria")
+        env_a = make_env(db=db_accented, enc_key=_ENC_KEY)
+        env_p = make_env(db=db_plain, enc_key=_ENC_KEY)
+        _wire_real_static_templates(env_a)
+
+        html_resp = await worker._dispatch(
+            MockRequest(method="GET", url="https://learn.alphaonelabs.com/activity/python-for-beginners"),
+            env_a,
+        )
+        assert html_resp.status == 200
+        assert '<meta property="og:image" content="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.png" />' in html_resp.body
+
+        # Re-seed mock DB for PNG render
+        db_accented_png = await _activity_db(title="José’s Café", host_name="María")
+        resp_a = await worker._dispatch(
+            MockRequest(method="GET", url="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.png"),
+            make_env(db=db_accented_png, enc_key=_ENC_KEY),
+        )
+        resp_p = await worker._dispatch(
+            MockRequest(method="GET", url="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.png"),
+            env_p,
+        )
+        assert resp_a.status == 200
+        assert resp_a.body == resp_p.body
+
+    async def test_non_latin_title_uses_svg_og_image_and_png_fallback_is_consistent(self):
+        worker._STATIC_TEXT_CACHE.clear()
+        db_cjk = await _activity_db(title="学习编程", host_name="Alice Chen")
+        env_cjk = make_env(db=db_cjk, enc_key=_ENC_KEY)
+        _wire_real_static_templates(env_cjk)
+
+        html_resp = await worker._dispatch(
+            MockRequest(method="GET", url="https://learn.alphaonelabs.com/activity/python-for-beginners"),
+            env_cjk,
+        )
+        assert html_resp.status == 200
+        assert '<meta property="og:image" content="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.svg" />' in html_resp.body
+        assert '<meta property="og:image:type" content="image/svg+xml" />' in html_resp.body
+
+        svg_resp = await worker._dispatch(
+            MockRequest(method="GET", url="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.svg"),
+            make_env(db=await _activity_db(title="学习编程", host_name="Alice Chen"), enc_key=_ENC_KEY),
+        )
+        assert svg_resp.status == 200
+        assert "学习编程" in svg_resp.body
+
+        png_cjk = await worker._dispatch(
+            MockRequest(method="GET", url="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.png"),
+            make_env(db=await _activity_db(title="学习编程", host_name="Alice Chen"), enc_key=_ENC_KEY),
+        )
+        png_q = await worker._dispatch(
+            MockRequest(method="GET", url="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.png"),
+            make_env(db=await _activity_db(title="????", host_name="Alice Chen"), enc_key=_ENC_KEY),
+        )
+        assert png_cjk.status == 200
+        assert png_cjk.body == png_q.body
 
     def test_page_view_skips_og_image_svg_and_png(self):
         env = make_env()
