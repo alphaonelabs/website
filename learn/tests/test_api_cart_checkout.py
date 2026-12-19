@@ -151,7 +151,9 @@ class TestApiAddCartItem:
         return json_request("/api/cart/items", payload, headers=headers or {})
 
     async def test_missing_activity_id_returns_400(self):
-        env = make_env()
+        env = make_env(db=MockDB([
+            make_stmt(first=MockRow(id="usr-1")),
+        ]))
         r = await worker.api_add_cart_item(self._req({}, headers=_user_headers()), env)
         assert r.status == 400
         data = _parse(r)
@@ -159,6 +161,7 @@ class TestApiAddCartItem:
 
     async def test_activity_not_found_returns_404(self):
         env = make_env(db=MockDB([
+            make_stmt(first=MockRow(id="usr-1")), 
             make_stmt(first=None),  # SELECT id,title,price_cents,status FROM activities
         ]))
         r = await worker.api_add_cart_item(
@@ -171,6 +174,7 @@ class TestApiAddCartItem:
     async def test_waitlist_activity_rejected_with_400(self):
         act_row = MockRow(id="act-wl", title="Waitlist Activity", price_cents=1000, status="waitlist")
         env = make_env(db=MockDB([
+            make_stmt(first=MockRow(id="usr-1")),
             make_stmt(first=act_row),  # SELECT id,title,price_cents,status FROM activities
         ]))
         r = await worker.api_add_cart_item(
@@ -220,13 +224,14 @@ class TestApiAddCartItem:
         )
 
         env = make_env(db=MockDB([
-            make_stmt(first=act_row),   # 1. SELECT activity
-            make_stmt(first=None),      # 2. SELECT active cart (not found -> create)
-            make_stmt(),                # 3. INSERT INTO activity_carts
-            make_stmt(),                # 4. INSERT OR IGNORE INTO activity_cart_items
-            make_stmt(),                # 5. UPDATE activity_carts set updated_at
-            make_stmt(first=MockRow(id="cart-new")),  # 6. _cart_payload -> _active_cart_id
-            make_stmt(all_results=[item_row]),        # 7. _cart_payload -> SELECT items
+            make_stmt(first=MockRow(id="usr-1")),  # 1. Active account check
+            make_stmt(first=act_row),              # 2. SELECT activity
+            make_stmt(first=None),                 # 3. SELECT active cart
+            make_stmt(),                           # 4. INSERT INTO activity_carts
+            make_stmt(),                           # 5. INSERT OR IGNORE INTO activity_cart_items
+            make_stmt(),                           # 6. UPDATE activity_carts
+            make_stmt(first=MockRow(id="cart-new")),  # 7. _cart_payload -> active cart
+            make_stmt(all_results=[item_row]),       # 8. _cart_payload -> items
         ]))
 
         r = await worker.api_add_cart_item(
@@ -378,6 +383,7 @@ class TestApiCreateCheckout:
 
     async def test_empty_cart_returns_400(self):
         env = make_env(db=MockDB([
+            make_stmt(first=MockRow(id="usr-1")),
             make_stmt(first=None),  # no active cart
         ]))
         r = await worker.api_create_checkout(self._req(headers=_user_headers()), env)
@@ -399,21 +405,30 @@ class TestApiCreateCheckout:
             slug="free-meetup",
             image_url="",
         )
-
         mock_enroll_stmt = make_stmt()
         mock_enroll_stmt.bind.return_value.run = AsyncMock(
             return_value=MockRow(meta={"changes": 1})
         )
 
+
         env = make_env(db=MockDB([
-            make_stmt(first=cart_row),            # 1. _active_cart_id
-            make_stmt(all_results=[free_item]),   # 2. _cart_payload items
-            mock_enroll_stmt,                     # 3. INSERT INTO enrollments
-            make_stmt(),                          # 4. INSERT INTO activity_checkout_sessions
-            make_stmt(),                          # 5. UPDATE activity_carts SET status='checked_out'
+            make_stmt(first=MockRow(id="usr-1")),  # Active account check
+            make_stmt(first=cart_row),             # 1. _active_cart_id
+            make_stmt(all_results=[free_item]),    # 2. _cart_payload items
+            mock_enroll_stmt,                      # 3. guarded enrollment INSERT
+            make_stmt(first=MockRow(id="usr-1")),
+            make_stmt(),                           # 4. INSERT checkout session
+            make_stmt(),                           # 5. UPDATE activity cart
         ]))
 
         r = await worker.api_create_checkout(self._req(headers=_user_headers()), env)
+        assert mock_enroll_stmt.bind.called
+        bind_args = mock_enroll_stmt.bind.call_args.args
+        assert len(bind_args) == 6
+        assert bind_args[1] == "act-free-1"
+        assert bind_args[2] == "usr-1"
+        assert bind_args[3:5] == ("participant", "active")
+        assert bind_args[5] == "usr-1"
         assert r.status == 200
         data = _parse(r)
         assert data["success"] is True
@@ -467,9 +482,10 @@ class TestApiCreateCheckout:
         )
 
         env = make_env(db=MockDB([
-            make_stmt(first=cart_row),            # 1. _active_cart_id
-            make_stmt(all_results=[paid_item]),   # 2. _cart_payload items
-            make_stmt(),                          # 3. INSERT INTO activity_checkout_sessions
+            make_stmt(first=MockRow(id="usr-1")),  # Active account check
+            make_stmt(first=cart_row),             # 1. _active_cart_id
+            make_stmt(all_results=[paid_item]),    # 2. _cart_payload items
+            make_stmt(),                            # 3. INSERT INTO activity_checkout_sessions
         ]))
 
         stripe_mock = AsyncMock(return_value={
@@ -504,6 +520,7 @@ class TestApiCreateCheckout:
         )
 
         env = make_env(db=MockDB([
+            make_stmt(first=MockRow(id="usr-1")), 
             make_stmt(first=cart_row),
             make_stmt(all_results=[paid_item]),
         ]))
@@ -590,11 +607,15 @@ class TestApiCompleteCheckout:
         mock_enroll_stmt.bind.return_value.run = AsyncMock(
             return_value=MockRow(meta={"changes": 1})
         )
+        guarded_update_stmt = make_stmt()
+        guarded_update_stmt.bind.return_value.run = AsyncMock(
+            return_value=MockRow(meta={"changes": 1})
+        )
 
         env = make_env(db=MockDB([
             make_stmt(all_results=[item_row]),  # 1. SELECT activity_id FROM activity_cart_items
             mock_enroll_stmt,                   # 2. INSERT OR IGNORE INTO enrollments
-            make_stmt(),                        # 3. UPDATE activity_carts SET status='checked_out'
+            guarded_update_stmt,                # Guarded checkout-session update
             make_stmt(),                        # 4. UPDATE activity_checkout_sessions SET status='paid'
         ]))
 
@@ -607,6 +628,149 @@ class TestApiCompleteCheckout:
             assert data["success"] is True
             assert data["data"]["enrolled"] == 1
             assert data["data"]["guest"] is False
+
+    async def test_paid_checkout_for_deleted_account_records_payment_exception(self):
+        stripe_mock = AsyncMock(side_effect=[
+            {
+                "metadata": {
+                    "owner_kind": "user",
+                    "user_id": "usr-1",
+                    "cart_id": "cart-paid",
+                },
+                "payment_status": "paid",
+                "amount_total": 4500,
+                "currency": "inr",
+            },
+            {
+                "data": [{
+                    "price": {
+                        "product": {
+                            "metadata": {"activity_id": "act-paid-1"}
+                        }
+                    }
+                }]
+            },
+        ])
+
+        item_row = MockRow(
+            activity_id="act-paid-1",
+            unit_price_cents=4500,
+        )
+
+        enroll_stmt = make_stmt()
+        enroll_stmt.bind.return_value.run = AsyncMock(
+            return_value=MockRow(meta={"changes": 0})
+        )
+
+        mark_paid_stmt = make_stmt()
+        mark_paid_stmt.bind.return_value.run = AsyncMock(
+            return_value=MockRow(meta={"changes": 0})
+        )
+
+        exception_stmt = make_stmt()
+        exception_stmt.bind.return_value.run = AsyncMock(
+            return_value=MockRow(meta={"changes": 1})
+        )
+
+        env = make_env(db=MockDB([
+            make_stmt(all_results=[item_row]),
+            enroll_stmt,
+            mark_paid_stmt,
+            exception_stmt,
+        ]))
+        env.SENTRY_DSN = ""
+
+        with patch.object(worker, "_stripe_get_request", new=stripe_mock):
+            r = await worker.api_complete_checkout(
+                self._req(
+                    {"session_id": "cs_test_deleted"},
+                    headers=_user_headers(uid="usr-1"),
+                ),
+                env,
+            )
+
+        assert r.status == 401
+
+        data = _parse(r)
+        assert "payment was received" in data["error"].lower()
+        assert "cs_test_deleted" in data["error"]
+
+        exception_stmt.bind.assert_called_once()
+        args = exception_stmt.bind.call_args.args
+
+        assert args[1:] == (
+            "cs_test_deleted",
+            4500,
+            "INR",
+            "paid_for_inactive_account",
+        )
+
+        exception_stmt.bind.return_value.run.assert_awaited_once()
+
+    async def test_paid_checkout_returns_500_when_exception_cannot_be_recorded(self):
+        stripe_mock = AsyncMock(side_effect=[
+            {
+                "metadata": {
+                    "owner_kind": "user",
+                    "user_id": "usr-1",
+                    "cart_id": "cart-paid",
+                },
+                "payment_status": "paid",
+                "amount_total": 4500,
+                "currency": "inr",
+            },
+            {
+                "data": [{
+                    "price": {
+                        "product": {
+                            "metadata": {"activity_id": "act-paid-1"}
+                        }
+                    }
+                }]
+            },
+        ])
+
+        item_row = MockRow(
+            activity_id="act-paid-1",
+            unit_price_cents=4500,
+        )
+
+        enroll_stmt = make_stmt()
+        enroll_stmt.bind.return_value.run = AsyncMock(
+            return_value=MockRow(meta={"changes": 0})
+        )
+
+        mark_paid_stmt = make_stmt()
+        mark_paid_stmt.bind.return_value.run = AsyncMock(
+            return_value=MockRow(meta={"changes": 0})
+        )
+
+        exception_stmt = make_stmt()
+        exception_stmt.bind.return_value.run = AsyncMock(
+            side_effect=Exception("no such table: payment_exceptions")
+        )
+
+        env = make_env(db=MockDB([
+            make_stmt(all_results=[item_row]),
+            enroll_stmt,
+            mark_paid_stmt,
+            exception_stmt,
+        ]))
+        env.SENTRY_DSN = ""
+
+        with patch.object(worker, "_stripe_get_request", new=stripe_mock):
+            r = await worker.api_complete_checkout(
+                self._req(
+                    {"session_id": "cs_test_deleted"},
+                    headers=_user_headers(uid="usr-1"),
+                ),
+                env,
+            )
+
+        assert r.status == 500
+        assert "could not save the support record" in _parse(r)["error"].lower()
+        exception_stmt.bind.return_value.run.assert_awaited_once()
+
 
     async def test_items_added_after_checkout_started_are_not_enrolled(self):
         stripe_mock = AsyncMock(side_effect=[
@@ -624,13 +788,19 @@ class TestApiCompleteCheckout:
             MockRow(activity_id="act-free", unit_price_cents=0),
         ]
         enroll_stmt = make_stmt()
-        enroll_stmt.bind.return_value.run = AsyncMock(return_value=MockRow(meta={"changes": 1}))
+        enroll_stmt.bind.return_value.run = AsyncMock(
+            return_value=MockRow(meta={"changes": 1})
+        )
+        guarded_update_stmt = make_stmt()
+        guarded_update_stmt.bind.return_value.run = AsyncMock(
+            return_value=MockRow(meta={"changes": 1})
+        )
 
         env = make_env(db=MockDB([
             make_stmt(all_results=rows),  # 1. SELECT activity_id,unit_price_cents FROM activity_cart_items
             enroll_stmt,                  # 2. INSERT OR IGNORE INTO enrollments (act-cheap)
             enroll_stmt,                  # 3. INSERT OR IGNORE INTO enrollments (act-free)
-            make_stmt(),                  # 4. UPDATE activity_carts SET status='checked_out'
+            guarded_update_stmt,
             make_stmt(),                  # 5. UPDATE activity_checkout_sessions SET status='paid'
         ]))
 
@@ -643,32 +813,60 @@ class TestApiCompleteCheckout:
         enrolled_ids = [c.args[1] for c in enroll_stmt.bind.call_args_list]
         assert "act-expensive" not in enrolled_ids
         assert set(enrolled_ids) == {"act-cheap", "act-free"}
-
     async def test_successful_paid_completion_for_guest(self):
-        guest_id = worker._guest_cart_id(MockRequest(method="POST", headers=_guest_headers()), make_env())
+        guest_id = worker._guest_cart_id(
+            MockRequest(method="POST", headers=_guest_headers()),
+            make_env(),
+        )
+
         stripe_mock = AsyncMock(return_value={
-            "metadata": {"owner_kind": "guest", "guest_id": guest_id, "cart_id": "cart-guest-paid"},
+            "metadata": {
+                "owner_kind": "guest",
+                "guest_id": guest_id,
+                "cart_id": "cart-guest-paid",
+            },
             "payment_status": "paid",
             "amount_total": 3500,
-            "customer_details": {"email": "guest@example.com"},
+            "customer_details": {"email": "a@b.com"},
         })
 
+        execution_order = []
+
+        session_update_stmt = make_stmt()
+        session_update_stmt.bind.return_value.run = AsyncMock(
+            side_effect=lambda: execution_order.append("session")
+        )
+
+        cart_update_stmt = make_stmt()
+        cart_update_stmt.bind.return_value.run = AsyncMock(
+            side_effect=lambda: execution_order.append("cart")
+        )
+
         env = make_env(db=MockDB([
-            make_stmt(all_results=[]),  # 1. SELECT activity_id FROM activity_cart_items
-            make_stmt(),                # 2. UPDATE activity_carts SET status='checked_out'
-            make_stmt(),                # 3. UPDATE activity_checkout_sessions SET status='paid'
+            make_stmt(all_results=[]),  # 1. SELECT cart items
+            session_update_stmt,        # 2. UPDATE checkout session
+            cart_update_stmt,           # 3. UPDATE guest cart
         ]))
 
         with patch.object(worker, "_stripe_get_request", new=stripe_mock):
             r = await worker.api_complete_checkout(
-                self._req({"session_id": "cs_test_12345"}, headers=_guest_headers()), env
+                self._req({"session_id": "cs_test_1"}, headers=_guest_headers()),
+                env,
             )
-            assert r.status == 200
-            data = _parse(r)
-            assert data["success"] is True
-            assert data["data"]["guest"] is True
 
+        assert r.status == 200
+        data = _parse(r)
+        assert data["success"] is True
+        assert data["data"]["guest"] is True
 
+        session_update_stmt.bind.assert_called_once_with(
+            3500,
+            "a@b.com",
+            "cs_test_1",
+            guest_id,
+        )
+
+        assert execution_order == ["session", "cart"]
 # ===========================================================================
 # 7. api_create_donation_checkout()
 # ===========================================================================
