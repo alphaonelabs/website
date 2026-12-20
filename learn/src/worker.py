@@ -39,6 +39,7 @@ import html as _html
 import datetime
 import hashlib
 import hmac as _hmac
+import inspect
 import json
 import os
 import re
@@ -5894,14 +5895,21 @@ async def serve_r2_media(path: str, env):
     if not bucket:
         return err("Media bucket is not configured", 500)
     key = path.lstrip("/")
+    if not key or ".." in key or "\\" in key or "\x00" in key:
+        return err("Invalid media path", 400)
     try:
         obj = await bucket.get(key)
+        if not obj and key.startswith("media/"):
+            obj = await bucket.get(key[len("media/"):])
     except Exception as exc:
         await capture_exception(exc, where="serve_r2_media.get")
         return err("Media unavailable", 500)
     if not obj:
         return err("Media not found", 404)
-    headers = {"Cache-Control": "public, max-age=31536000, immutable"}
+    headers = {
+        "Cache-Control": "public, max-age=31536000, immutable",
+        "X-Content-Type-Options": "nosniff",
+    }
     http_meta = getattr(obj, "http_metadata", None) or getattr(obj, "httpMetadata", None)
     content_type = getattr(http_meta, "contentType", None) if http_meta else None
     if content_type:
@@ -8848,6 +8856,482 @@ async def api_remove_avatar(req, env):
     return ok(None, "Avatar removed")
 
 
+_PRESIGNED_UPLOAD_MIN_EXPIRES = 60
+_PRESIGNED_UPLOAD_DEFAULT_EXPIRES = 300
+_PRESIGNED_UPLOAD_MAX_EXPIRES = 900
+
+_UPLOAD_POLICY = {
+    "avatar": {
+        "max_bytes": 10 * 1024 * 1024,
+        "mime_to_ext": {
+            "image/jpeg": "jpg",
+            "image/png": "png",
+            "image/webp": "webp",
+        },
+        "ext_to_mime": {
+            "jpg": "image/jpeg",
+            "jpeg": "image/jpeg",
+            "png": "image/png",
+            "webp": "image/webp",
+        },
+    },
+    "material": {
+        "max_bytes": 50 * 1024 * 1024,
+        "mime_to_ext": {
+            "application/pdf": "pdf",
+            "image/jpeg": "jpg",
+            "image/png": "png",
+            "image/webp": "webp",
+            "text/plain": "txt",
+            "text/csv": "csv",
+            "application/zip": "zip",
+        },
+        "ext_to_mime": {
+            "pdf": "application/pdf",
+            "jpg": "image/jpeg",
+            "jpeg": "image/jpeg",
+            "png": "image/png",
+            "webp": "image/webp",
+            "txt": "text/plain",
+            "csv": "text/csv",
+            "zip": "application/zip",
+        },
+    },
+}
+
+_SAFE_UPLOAD_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _env_str(env, *names: str, default: str = "") -> str:
+    for name in names:
+        val = getattr(env, name, None)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return default
+
+
+def _normalize_upload_content_type(raw: Any) -> str:
+    ct = str(raw or "").split(";", 1)[0].strip().lower()
+    if ct == "image/jpg":
+        return "image/jpeg"
+    return ct
+
+
+def _parse_optional_positive_int(raw: Any, field: str, max_val: int):
+    if raw is None or raw == "":
+        return None, None
+    if isinstance(raw, bool):
+        return None, err(f"{field} must be a positive integer", 400)
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return None, err(f"{field} must be a positive integer", 400)
+    if val <= 0:
+        return None, err(f"{field} must be greater than 0", 400)
+    if val > max_val:
+        return None, err(f"{field} must be {max_val} bytes or smaller", 400)
+    return val, None
+
+
+def _validate_upload_key(
+    raw_key: str,
+    purpose: str,
+    user_id: str,
+    activity_id: str = "",
+    content_type: str = "",
+):
+    """Validate that an R2 object key sits strictly inside an authorized prefix."""
+    key = str(raw_key or "").strip()
+    if (
+        not key
+        or key.startswith("/")
+        or "\\" in key
+        or ".." in key
+        or "//" in key
+        or "?" in key
+        or "#" in key
+        or any(ch.isspace() or ord(ch) < 32 for ch in key)
+    ):
+        return None, err("Invalid bucket path", 400)
+
+    parts = key.split("/")
+    if len(parts) != 3:
+        return None, err("Forbidden: unauthorized bucket path", 403)
+
+    prefix, owner_seg, fname = parts
+    expected_prefix = "avatars" if purpose == "avatar" else "materials"
+    expected_owner = user_id if purpose == "avatar" else activity_id
+    if prefix != expected_prefix or not expected_owner or owner_seg != expected_owner:
+        return None, err("Forbidden: unauthorized bucket path", 403)
+
+    if not _SAFE_UPLOAD_FILENAME_RE.fullmatch(fname) or "." not in fname:
+        return None, err("Invalid bucket filename", 400)
+
+    ext = fname.rsplit(".", 1)[-1].lower()
+    policy = _UPLOAD_POLICY[purpose]
+    if ext not in policy["ext_to_mime"]:
+        return None, err("Unsupported file extension for bucket path", 400)
+
+    if content_type and policy["ext_to_mime"][ext] != content_type:
+        return None, err("Bucket path extension does not match content_type", 400)
+
+    return key, None
+
+
+def _aws_sigv4_sign(key: bytes, msg: str) -> bytes:
+    return _hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
+
+
+def _get_r2_presign_config(env):
+    access_key = _env_str(env, "R2_ACCESS_KEY_ID")
+    secret_key = _env_str(env, "R2_SECRET_ACCESS_KEY")
+    account_id = _env_str(env, "R2_ACCOUNT_ID", "CLOUDFLARE_ACCOUNT_ID")
+    endpoint = _env_str(env, "R2_S3_ENDPOINT").rstrip("/")
+    bucket_name = _env_str(env, "R2_BUCKET_NAME", default="alphaonelabs-production")
+    if not endpoint and account_id:
+        endpoint = f"https://{account_id}.r2.cloudflarestorage.com"
+    if not access_key or not secret_key or not endpoint or not bucket_name:
+        return None
+    parsed = urlparse(endpoint)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    return {
+        "access_key": access_key,
+        "secret_key": secret_key,
+        "endpoint": endpoint,
+        "host": parsed.netloc,
+        "base_path": parsed.path.rstrip("/"),
+        "bucket_name": bucket_name,
+        "region": _env_str(env, "R2_REGION", default="auto"),
+    }
+
+
+def _generate_r2_presigned_put_url(
+    cfg: Dict[str, str],
+    r2_key: str,
+    content_type: str,
+    expires_in: int = _PRESIGNED_UPLOAD_DEFAULT_EXPIRES,
+    now: Optional[datetime.datetime] = None,
+):
+    """Build an AWS SigV4 pre-signed PUT URL for direct browser-to-R2 uploads."""
+    now_dt = now or datetime.datetime.now(datetime.timezone.utc)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=datetime.timezone.utc)
+    amz_date = now_dt.strftime("%Y%m%dT%H%M%SZ")
+    date_stamp = now_dt.strftime("%Y%m%d")
+    expires_at = (now_dt + datetime.timedelta(seconds=expires_in)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    region = cfg["region"]
+    service = "s3"
+    credential_scope = f"{date_stamp}/{region}/{service}/aws4_request"
+
+    raw_path = f"{cfg['base_path']}/{cfg['bucket_name']}/{r2_key}".lstrip("/")
+    canonical_uri = "/" + "/".join(quote(seg, safe="-_.~") for seg in raw_path.split("/"))
+
+    query_params = [
+        ("X-Amz-Algorithm", "AWS4-HMAC-SHA256"),
+        ("X-Amz-Credential", f"{cfg['access_key']}/{credential_scope}"),
+        ("X-Amz-Date", amz_date),
+        ("X-Amz-Expires", str(expires_in)),
+        ("X-Amz-SignedHeaders", "content-type;host"),
+    ]
+    canonical_querystring = "&".join(
+        f"{quote(k, safe='-_.~')}={quote(v, safe='-_.~')}"
+        for k, v in sorted(query_params, key=lambda kv: kv[0])
+    )
+    canonical_headers = f"content-type:{content_type}\nhost:{cfg['host']}\n"
+    signed_headers = "content-type;host"
+    canonical_request = "\n".join([
+        "PUT",
+        canonical_uri,
+        canonical_querystring,
+        canonical_headers,
+        signed_headers,
+        "UNSIGNED-PAYLOAD",
+    ])
+    hashed_request = hashlib.sha256(canonical_request.encode("utf-8")).hexdigest()
+    string_to_sign = "\n".join([
+        "AWS4-HMAC-SHA256",
+        amz_date,
+        credential_scope,
+        hashed_request,
+    ])
+    k_date = _aws_sigv4_sign(("AWS4" + cfg["secret_key"]).encode("utf-8"), date_stamp)
+    k_region = _aws_sigv4_sign(k_date, region)
+    k_service = _aws_sigv4_sign(k_region, service)
+    k_signing = _aws_sigv4_sign(k_service, "aws4_request")
+    signature = _hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    upload_url = (
+        f"{cfg['endpoint'].rstrip('/')}{canonical_uri}"
+        f"?{canonical_querystring}&X-Amz-Signature={signature}"
+    )
+    return upload_url, expires_at
+
+
+async def api_create_presigned_upload_url(req, env):
+    """POST /api/uploads/presigned-url — issue a time-limited R2 PUT URL for avatars or materials."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+
+    purpose = str(body.get("purpose") or "").strip().lower()
+    if purpose not in _UPLOAD_POLICY:
+        return err("Invalid upload purpose; expected 'avatar' or 'material'", 400)
+
+    policy = _UPLOAD_POLICY[purpose]
+    content_type = _normalize_upload_content_type(body.get("content_type") or "")
+    if content_type not in policy["mime_to_ext"]:
+        return err(f"Unsupported content_type for {purpose}", 400)
+
+    _, size_err = _parse_optional_positive_int(
+        body.get("size_bytes"), "size_bytes", policy["max_bytes"]
+    )
+    if size_err:
+        return size_err
+
+    raw_exp = body.get("expires_in")
+    if raw_exp is None or raw_exp == "":
+        expires_in = _PRESIGNED_UPLOAD_DEFAULT_EXPIRES
+    elif isinstance(raw_exp, bool):
+        return err("expires_in must be an integer between 60 and 900", 400)
+    else:
+        try:
+            expires_in = int(raw_exp)
+        except (TypeError, ValueError):
+            return err("expires_in must be an integer between 60 and 900", 400)
+        if expires_in < _PRESIGNED_UPLOAD_MIN_EXPIRES or expires_in > _PRESIGNED_UPLOAD_MAX_EXPIRES:
+            return err("expires_in must be between 60 and 900 seconds", 400)
+
+    act_id = ""
+    if purpose == "material":
+        activity_id = str(body.get("activity_id") or "").strip()
+        if not activity_id:
+            return err("activity_id is required for material uploads", 400)
+        act, error_resp = await _require_activity_host(env, user, activity_id)
+        if error_resp:
+            return error_resp
+        act_id = act.id
+        session_id = str(body.get("session_id") or "").strip()
+        if session_id:
+            ses = await env.DB.prepare(
+                "SELECT id FROM sessions WHERE id=? AND activity_id=? LIMIT 1"
+            ).bind(session_id, act_id).first()
+            if not ses:
+                return err("Session not found for this activity", 404)
+
+    raw_key = body.get("r2_key") if "r2_key" in body else body.get("key")
+    if raw_key is not None:
+        r2_key, key_err = _validate_upload_key(
+            str(raw_key), purpose, user["id"], activity_id=act_id, content_type=content_type
+        )
+        if key_err:
+            return key_err
+    else:
+        ext = policy["mime_to_ext"][content_type]
+        owner_id = user["id"] if purpose == "avatar" else act_id
+        prefix = "avatars" if purpose == "avatar" else "materials"
+        r2_key = f"{prefix}/{owner_id}/{new_id()}.{ext}"
+
+    cfg = _get_r2_presign_config(env)
+    if not cfg:
+        return err("Direct R2 upload is not configured", 503)
+
+    upload_url, expires_at = _generate_r2_presigned_put_url(cfg, r2_key, content_type, expires_in)
+    r2_public_url = _env_str(env, "R2_PUBLIC_URL").rstrip("/")
+    public_url = f"{r2_public_url}/{r2_key}" if r2_public_url else f"/media/{r2_key}"
+
+    return ok({
+        "upload_url": upload_url,
+        "method": "PUT",
+        "headers": {"Content-Type": content_type},
+        "r2_key": r2_key,
+        "public_url": public_url,
+        "purpose": purpose,
+        "expires_in": expires_in,
+        "expires_at": expires_at,
+        "max_size_bytes": policy["max_bytes"],
+    }, "Pre-signed upload URL generated")
+
+
+async def api_complete_upload(req, env):
+    """POST /api/uploads/complete — verify authorized R2 upload and record D1 metadata."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+
+    purpose = str(body.get("purpose") or "").strip().lower()
+    if purpose not in _UPLOAD_POLICY:
+        return err("Invalid upload purpose; expected 'avatar' or 'material'", 400)
+
+    policy = _UPLOAD_POLICY[purpose]
+    content_type = _normalize_upload_content_type(body.get("content_type") or "")
+    if content_type and content_type not in policy["mime_to_ext"]:
+        return err(f"Unsupported content_type for {purpose}", 400)
+
+    size_bytes, size_err = _parse_optional_positive_int(
+        body.get("size_bytes"), "size_bytes", policy["max_bytes"]
+    )
+    if size_err:
+        return size_err
+
+    act_id = ""
+    session_id = ""
+    title = ""
+    if purpose == "material":
+        activity_id = str(body.get("activity_id") or "").strip()
+        if not activity_id:
+            return err("activity_id is required for material uploads", 400)
+        act, error_resp = await _require_activity_host(env, user, activity_id)
+        if error_resp:
+            return error_resp
+        act_id = act.id
+        title = str(body.get("title") or body.get("filename") or "").strip()[:200]
+        if not title:
+            return err("title is required for material uploads", 400)
+        session_id = str(body.get("session_id") or "").strip()
+        if session_id:
+            ses = await env.DB.prepare(
+                "SELECT id FROM sessions WHERE id=? AND activity_id=? LIMIT 1"
+            ).bind(session_id, act_id).first()
+            if not ses:
+                return err("Session not found for this activity", 404)
+
+    raw_key = str(body.get("r2_key") or "").strip()
+    if not raw_key:
+        return err("r2_key is required", 400)
+
+    r2_key, key_err = _validate_upload_key(
+        raw_key, purpose, user["id"], activity_id=act_id, content_type=content_type
+    )
+    if key_err:
+        return key_err
+
+    if not content_type:
+        ext = r2_key.rsplit(".", 1)[-1].lower()
+        content_type = policy["ext_to_mime"][ext]
+
+    bucket = getattr(env, "MY_BUCKET", None) or getattr(env, "R2", None)
+    if bucket is not None and callable(getattr(bucket, "head", None)):
+        head_res = bucket.head(r2_key)
+        if inspect.isawaitable(head_res):
+            obj = await head_res
+            if not obj:
+                return err("Uploaded object not found in storage", 404)
+            obj_size = getattr(obj, "size", None)
+            if isinstance(obj_size, (int, float)) and not isinstance(obj_size, bool):
+                if obj_size <= 0 or obj_size > policy["max_bytes"]:
+                    return err(
+                        f"Uploaded file exceeds maximum allowed size of {policy['max_bytes']} bytes",
+                        400,
+                    )
+                size_bytes = int(obj_size)
+
+    r2_public_url = _env_str(env, "R2_PUBLIC_URL").rstrip("/")
+    public_url = f"{r2_public_url}/{r2_key}" if r2_public_url else f"/media/{r2_key}"
+
+    if purpose == "avatar":
+        enc = env.ENCRYPTION_KEY
+        await _ensure_user_profile(env, user["id"], enc)
+        try:
+            await env.DB.prepare(
+                "UPDATE user_profiles SET avatar_url=?,avatar_r2_key=?,updated_at=datetime('now') WHERE user_id=?"
+            ).bind(public_url, r2_key, user["id"]).run()
+        except Exception as e:
+            await capture_exception(e, req, env, "api_complete_upload.avatar_db")
+            return err("Failed to record avatar metadata", 500)
+        return ok({"avatar_url": public_url, "r2_key": r2_key}, "Avatar uploaded successfully")
+
+    material_id = new_id()
+    description = str(body.get("description") or "").strip()[:2000]
+    material_type = str(body.get("material_type") or "").strip()[:40]
+    if not material_type:
+        if content_type == "application/pdf":
+            material_type = "pdf"
+        elif content_type.startswith("image/"):
+            material_type = "image"
+        else:
+            material_type = "document"
+
+    raw_order = body.get("display_order")
+    if isinstance(raw_order, bool):
+        return err("display_order must be an integer", 400)
+    try:
+        display_order = int(raw_order or 0)
+    except (TypeError, ValueError):
+        return err("display_order must be an integer", 400)
+
+    is_downloadable = 1 if body.get("is_downloadable", True) else 0
+    requires_enrollment = 1 if body.get("requires_enrollment", True) else 0
+    due_date = str(body.get("due_date") or "").strip()[:40] or None
+    metadata_json = json.dumps({
+        "content_type": content_type,
+        "size_bytes": size_bytes,
+        "uploaded_by": user["id"],
+    })
+    async def _insert_material():
+        await env.DB.prepare(
+            "INSERT INTO activity_materials "
+            "(id,activity_id,session_id,title,description,material_type,file_url,file_r2_key,"
+            "display_order,is_downloadable,requires_enrollment,due_date,legacy_metadata,updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'))"
+        ).bind(
+            material_id,
+            act_id,
+            session_id or None,
+            title,
+            description,
+            material_type,
+            public_url,
+            r2_key,
+            display_order,
+            is_downloadable,
+            requires_enrollment,
+            due_date,
+            metadata_json,
+        ).run()
+
+    try:
+        try:
+            await _insert_material()
+        except Exception as exc:
+            if _is_no_such_table_error(exc):
+                await init_db(env)
+                await _insert_material()
+            else:
+                raise
+    except Exception as e:
+        await capture_exception(e, req, env, "api_complete_upload.material_db")
+        return err("Failed to record material metadata", 500)
+
+    return ok({
+        "material": {
+            "id": material_id,
+            "activity_id": act_id,
+            "session_id": session_id or None,
+            "title": title,
+            "description": description,
+            "material_type": material_type,
+            "file_url": public_url,
+            "file_r2_key": r2_key,
+            "display_order": display_order,
+            "is_downloadable": bool(is_downloadable),
+            "requires_enrollment": bool(requires_enrollment),
+            "due_date": due_date,
+            "content_type": content_type,
+            "size_bytes": size_bytes,
+        }
+    }, "Material recorded successfully")
+
+
 async def api_get_public_profile(username: str, _req, env):
     """GET /api/users/:username — return a user's public profile (only if is_profile_public=1)."""
     enc    = env.ENCRYPTION_KEY
@@ -9110,6 +9594,12 @@ async def _dispatch(request, env):
 
         if path == "/api/profile/avatar" and method in ("POST", "DELETE"):
             return await (api_upload_avatar(request, env) if method == "POST" else api_remove_avatar(request, env))
+
+        if path == "/api/uploads/presigned-url" and method == "POST":
+            return await api_create_presigned_upload_url(request, env)
+
+        if path == "/api/uploads/complete" and method == "POST":
+            return await api_complete_upload(request, env)
 
         if path == "/api/profile/password" and method == "POST":
             return await api_change_password(request, env)

@@ -411,3 +411,361 @@ class TestGetPublicProfile:
         r    = await worker.api_get_public_profile("alice", self._req(), env)
         d    = _parse(r)["data"]
         assert d["is_teacher"] == 1
+
+
+# ---------------------------------------------------------------------------
+# POST /api/uploads/presigned-url & POST /api/uploads/complete
+# ---------------------------------------------------------------------------
+
+def _r2_presign_env(db=None, public_url=""):
+    env = make_env(db=db)
+    env.R2_ACCOUNT_ID = "acct-12345"
+    env.R2_ACCESS_KEY_ID = "AKIA_TEST_KEY"
+    env.R2_SECRET_ACCESS_KEY = "test-secret-access-key"
+    env.R2_BUCKET_NAME = "alphaonelabs-production"
+    if public_url:
+        env.R2_PUBLIC_URL = public_url
+    return env
+
+
+class TestPresignedUploadUrls:
+    def _req(self, payload, headers=None, path="/api/uploads/presigned-url"):
+        h = {**_auth(), **(headers or {})}
+        return json_request(path, payload, headers=h)
+
+    async def test_no_token_returns_401(self):
+        env = _r2_presign_env()
+        r = await worker.api_create_presigned_upload_url(
+            json_request("/api/uploads/presigned-url", {"purpose": "avatar", "content_type": "image/png"}),
+            env,
+        )
+        assert r.status == 401
+
+    async def test_unconfigured_r2_returns_503(self):
+        env = make_env()
+        r = await worker.api_create_presigned_upload_url(
+            self._req({"purpose": "avatar", "content_type": "image/png", "size_bytes": 1024}),
+            env,
+        )
+        assert r.status == 503
+
+    async def test_invalid_purpose_and_content_type_rejected(self):
+        env = _r2_presign_env()
+        r_bad_purpose = await worker.api_create_presigned_upload_url(
+            self._req({"purpose": "secrets", "content_type": "image/png"}),
+            env,
+        )
+        assert r_bad_purpose.status == 400
+
+        r_bad_mime = await worker.api_create_presigned_upload_url(
+            self._req({"purpose": "avatar", "content_type": "text/html"}),
+            env,
+        )
+        assert r_bad_mime.status == 400
+
+        r_pdf_avatar = await worker.api_create_presigned_upload_url(
+            self._req({"purpose": "avatar", "content_type": "application/pdf"}),
+            env,
+        )
+        assert r_pdf_avatar.status == 400
+
+    async def test_size_and_expiry_validation(self):
+        env = _r2_presign_env()
+        r_big = await worker.api_create_presigned_upload_url(
+            self._req({"purpose": "avatar", "content_type": "image/png", "size_bytes": 11 * 1024 * 1024}),
+            env,
+        )
+        assert r_big.status == 400
+
+        r_zero = await worker.api_create_presigned_upload_url(
+            self._req({"purpose": "avatar", "content_type": "image/png", "size_bytes": 0}),
+            env,
+        )
+        assert r_zero.status == 400
+
+        r_exp = await worker.api_create_presigned_upload_url(
+            self._req({"purpose": "avatar", "content_type": "image/png", "expires_in": 3600}),
+            env,
+        )
+        assert r_exp.status == 400
+
+    async def test_generates_avatar_presigned_url_via_dispatch(self):
+        from urllib.parse import urlparse, parse_qs
+        env = _r2_presign_env(public_url="https://pub-cdn.r2.dev")
+        req = self._req({"purpose": "avatar", "content_type": "image/webp", "size_bytes": 4 * 1024 * 1024})
+        r = await worker._dispatch(req, env)
+        assert r.status == 200
+        d = _parse(r)["data"]
+        assert d["method"] == "PUT"
+        assert d["headers"] == {"Content-Type": "image/webp"}
+        assert d["r2_key"].startswith("avatars/uid-alice/")
+        assert d["r2_key"].endswith(".webp")
+        assert d["public_url"] == f"https://pub-cdn.r2.dev/{d['r2_key']}"
+
+        parsed = urlparse(d["upload_url"])
+        qs = parse_qs(parsed.query)
+        assert parsed.scheme == "https"
+        assert parsed.netloc == "acct-12345.r2.cloudflarestorage.com"
+        assert parsed.path == f"/alphaonelabs-production/{d['r2_key']}"
+        assert qs["X-Amz-Algorithm"] == ["AWS4-HMAC-SHA256"]
+        assert qs["X-Amz-Expires"] == ["300"]
+        assert qs["X-Amz-SignedHeaders"] == ["content-type;host"]
+        assert len(qs["X-Amz-Signature"][0]) == 64
+
+    def test_sigv4_signature_matches_reference(self):
+        import datetime
+        import hashlib
+        import hmac
+        from urllib.parse import quote
+
+        cfg = {
+            "access_key": "AKIA_KEY",
+            "secret_key": "SECRET_KEY",
+            "endpoint": "https://acct1.r2.cloudflarestorage.com",
+            "host": "acct1.r2.cloudflarestorage.com",
+            "base_path": "",
+            "bucket_name": "my-bucket",
+            "region": "auto",
+        }
+        fixed_now = datetime.datetime(2026, 12, 20, 1, 0, 0, tzinfo=datetime.timezone.utc)
+        url, expires_at = worker._generate_r2_presigned_put_url(
+            cfg, "avatars/u1/pic.png", "image/png", 300, now=fixed_now
+        )
+        assert expires_at == "2026-12-20T01:05:00Z"
+
+        scope = "20261220/auto/s3/aws4_request"
+        qs = (
+            "X-Amz-Algorithm=AWS4-HMAC-SHA256"
+            f"&X-Amz-Credential={quote('AKIA_KEY/' + scope, safe='-_.~')}"
+            "&X-Amz-Date=20261220T010000Z"
+            "&X-Amz-Expires=300"
+            f"&X-Amz-SignedHeaders={quote('content-type;host', safe='-_.~')}"
+        )
+        canon = (
+            "PUT\n/my-bucket/avatars/u1/pic.png\n"
+            f"{qs}\n"
+            "content-type:image/png\nhost:acct1.r2.cloudflarestorage.com\n\n"
+            "content-type;host\nUNSIGNED-PAYLOAD"
+        )
+        sts = (
+            "AWS4-HMAC-SHA256\n20261220T010000Z\n"
+            f"{scope}\n"
+            f"{hashlib.sha256(canon.encode()).hexdigest()}"
+        )
+        k1 = hmac.new(b"AWS4SECRET_KEY", b"20261220", hashlib.sha256).digest()
+        k2 = hmac.new(k1, b"auto", hashlib.sha256).digest()
+        k3 = hmac.new(k2, b"s3", hashlib.sha256).digest()
+        k4 = hmac.new(k3, b"aws4_request", hashlib.sha256).digest()
+        expected_sig = hmac.new(k4, sts.encode(), hashlib.sha256).hexdigest()
+        assert url.endswith(f"&X-Amz-Signature={expected_sig}")
+
+    async def test_validates_authorized_bucket_paths_for_avatar(self):
+        env = _r2_presign_env()
+        # Cross-user bucket path
+        r_cross = await worker.api_create_presigned_upload_url(
+            self._req({
+                "purpose": "avatar",
+                "content_type": "image/png",
+                "r2_key": "avatars/uid-bob/avatar.png",
+            }),
+            env,
+        )
+        assert r_cross.status == 403
+
+        # Wrong prefix
+        r_wrong_prefix = await worker.api_create_presigned_upload_url(
+            self._req({
+                "purpose": "avatar",
+                "content_type": "image/png",
+                "r2_key": "materials/uid-alice/avatar.png",
+            }),
+            env,
+        )
+        assert r_wrong_prefix.status == 403
+
+        # Path traversal
+        r_trav = await worker.api_create_presigned_upload_url(
+            self._req({
+                "purpose": "avatar",
+                "content_type": "image/png",
+                "r2_key": "avatars/uid-alice/../uid-bob/avatar.png",
+            }),
+            env,
+        )
+        assert r_trav.status == 400
+
+        # Leading slash
+        r_slash = await worker.api_create_presigned_upload_url(
+            self._req({
+                "purpose": "avatar",
+                "content_type": "image/png",
+                "r2_key": "/avatars/uid-alice/avatar.png",
+            }),
+            env,
+        )
+        assert r_slash.status == 400
+
+        # Extension mismatch with content_type
+        r_mismatch = await worker.api_create_presigned_upload_url(
+            self._req({
+                "purpose": "avatar",
+                "content_type": "image/png",
+                "r2_key": "avatars/uid-alice/avatar.jpg",
+            }),
+            env,
+        )
+        assert r_mismatch.status == 400
+
+        # Valid authorized path succeeds
+        r_ok = await worker.api_create_presigned_upload_url(
+            self._req({
+                "purpose": "avatar",
+                "content_type": "image/webp",
+                "r2_key": "avatars/uid-alice/custom-1.webp",
+            }),
+            env,
+        )
+        assert r_ok.status == 200
+        assert _parse(r_ok)["data"]["r2_key"] == "avatars/uid-alice/custom-1.webp"
+
+    async def test_material_presigned_url_requires_host_and_authorized_path(self):
+        act_row = MockRow(id="act-1", title="Python 101", host_id="uid-alice")
+        # Non-host forbidden
+        env_other = _r2_presign_env(db=MockDB([make_stmt(first=act_row)]))
+        r_forbidden = await worker.api_create_presigned_upload_url(
+            self._req(
+                {"purpose": "material", "activity_id": "act-1", "content_type": "application/pdf"},
+                headers=_auth(uid="uid-bob", username="bob"),
+            ),
+            env_other,
+        )
+        assert r_forbidden.status == 403
+
+        # Cross-activity bucket path forbidden
+        env_cross = _r2_presign_env(db=MockDB([make_stmt(first=act_row)]))
+        r_cross = await worker.api_create_presigned_upload_url(
+            self._req({
+                "purpose": "material",
+                "activity_id": "act-1",
+                "content_type": "application/pdf",
+                "r2_key": "materials/act-other/syllabus.pdf",
+            }),
+            env_cross,
+        )
+        assert r_cross.status == 403
+
+        # Host succeeds for large PDF up to 50 MB
+        env_ok = _r2_presign_env(db=MockDB([make_stmt(first=act_row)]))
+        r_ok = await worker.api_create_presigned_upload_url(
+            self._req({
+                "purpose": "material",
+                "activity_id": "act-1",
+                "content_type": "application/pdf",
+                "size_bytes": 25 * 1024 * 1024,
+            }),
+            env_ok,
+        )
+        assert r_ok.status == 200
+        d = _parse(r_ok)["data"]
+        assert d["r2_key"].startswith("materials/act-1/")
+        assert d["r2_key"].endswith(".pdf")
+        assert d["public_url"] == f"/media/{d['r2_key']}"
+
+
+class TestCompleteUpload:
+    def _req(self, payload, headers=None):
+        h = {**_auth(), **(headers or {})}
+        return json_request("/api/uploads/complete", payload, headers=h)
+
+    async def test_no_token_returns_401(self):
+        env = make_env()
+        r = await worker.api_complete_upload(
+            json_request("/api/uploads/complete", {"purpose": "avatar", "r2_key": "avatars/uid-alice/a.png"}),
+            env,
+        )
+        assert r.status == 401
+
+    async def test_rejects_unauthorized_or_missing_bucket_object(self):
+        from unittest.mock import AsyncMock, MagicMock
+        env = make_env()
+        r_cross = await worker.api_complete_upload(
+            self._req({"purpose": "avatar", "r2_key": "avatars/uid-bob/a.png"}),
+            env,
+        )
+        assert r_cross.status == 403
+
+        mock_bucket = MagicMock()
+        mock_bucket.head = AsyncMock(return_value=None)
+        env.MY_BUCKET = mock_bucket
+        r_missing = await worker.api_complete_upload(
+            self._req({"purpose": "avatar", "r2_key": "avatars/uid-alice/a.png"}),
+            env,
+        )
+        assert r_missing.status == 404
+
+    async def test_completes_avatar_upload_and_records_profile(self):
+        from unittest.mock import AsyncMock, MagicMock
+        env = make_env(db=MockDB([*_ensure_profile_stmts(), make_stmt()]))
+        mock_bucket = MagicMock()
+        mock_bucket.head = AsyncMock(return_value=MockRow(size=204800))
+        env.MY_BUCKET = mock_bucket
+        env.R2_PUBLIC_URL = "https://pub-cdn.r2.dev"
+
+        r = await worker._dispatch(
+            self._req({
+                "purpose": "avatar",
+                "r2_key": "avatars/uid-alice/highres.png",
+                "content_type": "image/png",
+                "size_bytes": 204800,
+            }),
+            env,
+        )
+        assert r.status == 200
+        d = _parse(r)["data"]
+        assert d["r2_key"] == "avatars/uid-alice/highres.png"
+        assert d["avatar_url"] == "https://pub-cdn.r2.dev/avatars/uid-alice/highres.png"
+
+    async def test_completes_material_upload_and_records_db_row(self):
+        from unittest.mock import AsyncMock, MagicMock
+        act_row = MockRow(id="act-1", title="Python 101", host_id="uid-alice")
+        env = make_env(db=MockDB([make_stmt(first=act_row), make_stmt()]))
+        mock_bucket = MagicMock()
+        mock_bucket.head = AsyncMock(return_value=MockRow(size=12 * 1024 * 1024))
+        env.MY_BUCKET = mock_bucket
+
+        r = await worker._dispatch(
+            self._req({
+                "purpose": "material",
+                "activity_id": "act-1",
+                "title": "Week 1 Slides",
+                "r2_key": "materials/act-1/slides.pdf",
+                "content_type": "application/pdf",
+                "size_bytes": 12 * 1024 * 1024,
+            }),
+            env,
+        )
+        assert r.status == 200
+        mat = _parse(r)["data"]["material"]
+        assert mat["activity_id"] == "act-1"
+        assert mat["title"] == "Week 1 Slides"
+        assert mat["material_type"] == "pdf"
+        assert mat["file_r2_key"] == "materials/act-1/slides.pdf"
+        assert mat["file_url"] == "/media/materials/act-1/slides.pdf"
+        assert mat["size_bytes"] == 12 * 1024 * 1024
+
+    async def test_serve_r2_media_resolves_presigned_key(self):
+        from unittest.mock import AsyncMock, MagicMock
+        env = make_env()
+        mock_bucket = MagicMock()
+        obj = MockRow(body=b"PNGDATA", http_metadata=MockRow(contentType="image/png"))
+        mock_bucket.get = AsyncMock(side_effect=[None, obj])
+        env.MY_BUCKET = mock_bucket
+
+        r_bad = await worker.serve_r2_media("/media/../secret", env)
+        assert r_bad.status == 400
+
+        r_ok = await worker.serve_r2_media("/media/avatars/uid-alice/highres.png", env)
+        assert r_ok.status == 200
+        assert r_ok.headers["Content-Type"] == "image/png"
+        assert r_ok.headers["X-Content-Type-Options"] == "nosniff"
+        assert r_ok.body == b"PNGDATA"
