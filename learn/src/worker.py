@@ -7226,10 +7226,9 @@ def _activity_social_details(req, payload: Optional[Dict[str, Any]]) -> Dict[str
     banner_svg_url = f"{origin}/activity/{encoded_ref}/og-image.svg" if encoded_ref else f"{origin}/images/logo.png"
     banner_png_url = f"{origin}/activity/{encoded_ref}/og-image.png" if encoded_ref else f"{origin}/images/logo.png"
     course_image_url = _resolve_activity_image_url(act.get("image_url"), origin)
-    is_raster_course_img = bool(course_image_url) and not course_image_url.lower().split("?", 1)[0].endswith(".svg")
-    use_png_banner = not is_raster_course_img and _png_atlas_supports_text("d64", raw_title.upper())
-    if is_raster_course_img:
-        og_image_url = course_image_url
+    use_png_banner = bool(encoded_ref) and _png_atlas_supports_text("d64", raw_title.upper())
+    if not encoded_ref:
+        og_image_url = course_image_url or f"{origin}/images/logo.png"
     elif use_png_banner:
         og_image_url = banner_png_url
     else:
@@ -7341,49 +7340,43 @@ def _build_activity_og_svg(req, payload: Dict[str, Any]) -> str:
     price_label = _money_label(act.get("price_cents"), act.get("price_currency") or "USD").upper()
     has_cover = bool(meta["course_image_url"])
 
-    title_lines = _wrap_svg_lines(meta["raw_title"].upper(), 24 if has_cover else 32, 3)
-    title_size = 64 if len(title_lines) <= 2 else 54
-    title_line_height = 60 if title_size == 64 else 50
-    title_start_y = 194
+    title_lines = _wrap_svg_lines(meta["raw_title"].upper(), 23, 3)
+    title_size = 72 if len(title_lines) <= 2 else 58
+    title_line_height = 66 if title_size == 72 else 54
+    title_start_y = 266 if len(title_lines) <= 2 else 234
     title_svg = "".join(
-        f'<text x="64" y="{title_start_y + i * title_line_height}" fill="#fafafa" '
+        f'<text x="64" y="{title_start_y + i * title_line_height}" fill="#ffffff" '
         f'font-family="{font_display}" letter-spacing="-0.015em" '
         f'font-size="{title_size}" font-weight="900">{svg_esc(line)}</text>'
         for i, line in enumerate(title_lines)
     )
 
     raw_desc = _clean_social_text(act.get("description"), max_len=140)
-    desc_lines = _wrap_svg_lines(raw_desc, 48 if has_cover else 72, 2)
-    desc_start_y = title_start_y + max(len(title_lines), 1) * title_line_height + 26
+    desc_lines = _wrap_svg_lines(raw_desc, 56, 2)
+    desc_start_y = title_start_y + max(len(title_lines), 1) * title_line_height + 20
     desc_svg = "".join(
-        f'<text x="64" y="{desc_start_y + i * 34}" fill="#b3b3b3" '
+        f'<text x="64" y="{desc_start_y + i * 32}" fill="#e0e0e0" '
         f'font-family="{font_body}" '
-        f'font-size="23" font-weight="500">{svg_esc(line)}</text>'
+        f'font-size="22" font-weight="400">{svg_esc(line)}</text>'
         for i, line in enumerate(desc_lines)
     )
 
     host_name = meta["host_name"] or "Alpha One Labs"
     host_initial = host_name[0].upper() if host_name else "A"
-    badge_width = max(140, min(440, len(badge) * 11 + 36))
-    price_x = 64 + badge_width + 14
-    price_width = max(90, len(price_label) * 12 + 32)
+    brand_w = 180
+    badge_x = 64 + brand_w + 10
+    badge_width = max(140, min(420, len(badge) * 10 + 30))
+    price_x = badge_x + badge_width + 10
+    price_width = max(84, len(price_label) * 11 + 28)
 
-    defs_extra = ""
     if has_cover:
-        defs_extra = (
-            '<clipPath id="cover-clip">'
-            '<rect x="760" y="72" width="376" height="486" rx="4" />'
-            '</clipPath>'
-        )
-        right_panel = (
-            '<rect x="756" y="68" width="384" height="494" rx="4" '
-            'fill="#141414" stroke="#d4af37" stroke-width="2" />'
-            f'<image href="{svg_esc(meta["course_image_url"])}" x="760" y="72" '
-            'width="376" height="486" preserveAspectRatio="xMidYMid slice" '
-            'clip-path="url(#cover-clip)" />'
+        backdrop_svg = (
+            f'<image href="{svg_esc(meta["course_image_url"])}" x="0" y="0" '
+            'width="1200" height="630" preserveAspectRatio="xMidYMid slice" />'
+            '<rect width="1200" height="630" fill="url(#og-scrim)" />'
         )
     else:
-        right_panel = (
+        backdrop_svg = (
             '<g stroke="#d4af37" stroke-opacity="0.22" stroke-width="2" fill="none">'
             '<path d="M880 560 L960 480 L1140 480" />'
             '<path d="M930 560 L1000 490 L1140 490" />'
@@ -7400,32 +7393,43 @@ def _build_activity_og_svg(req, payload: Dict[str, Any]) -> str:
         'family=Inter:wght@400;500;600;700;800&amp;'
         'family=JetBrains+Mono:wght@500;700&amp;display=swap");'
     )
+    scrim_def = (
+        '<linearGradient id="og-scrim" x1="0%" y1="0%" x2="100%" y2="0%">'
+        '<stop offset="0%" stop-color="#080808" stop-opacity="0.97" />'
+        '<stop offset="44%" stop-color="#080808" stop-opacity="0.92" />'
+        '<stop offset="64%" stop-color="#080808" stop-opacity="0.68" />'
+        '<stop offset="100%" stop-color="#080808" stop-opacity="0.22" />'
+        '</linearGradient>'
+    )
 
     return (
         '<?xml version="1.0" encoding="UTF-8"?>'
         '<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">'
-        f'<defs><style>{brand_fonts_css}</style>{defs_extra}</defs>'
+        f'<defs><style>{brand_fonts_css}</style>{scrim_def}</defs>'
         '<rect width="1200" height="630" fill="#080808" />'
+        f'{backdrop_svg}'
         '<rect x="0" y="0" width="1200" height="8" fill="#d4af37" />'
-        '<rect x="24" y="24" width="1152" height="582" rx="4" fill="none" stroke="#242424" stroke-width="2" />'
-        f'<rect x="64" y="72" width="{badge_width}" height="38" rx="2" '
-        'fill="#181818" stroke="#d4af37" stroke-width="1.5" />'
-        f'<text x="82" y="96" fill="#d4af37" font-family="{font_mono}" '
-        f'font-size="13" font-weight="700" letter-spacing="0.14em">{svg_esc(badge)}</text>'
-        f'<rect x="{price_x}" y="72" width="{price_width}" height="38" rx="2" fill="#d4af37" />'
-        f'<text x="{price_x + 16}" y="96" fill="#080808" font-family="{font_mono}" '
-        f'font-size="13" font-weight="700" letter-spacing="0.14em">{svg_esc(price_label)}</text>'
+        f'<rect x="64" y="52" width="{brand_w}" height="34" rx="2" '
+        'fill="#0e0e0e" fill-opacity="0.72" stroke="#ffffff" stroke-opacity="0.25" stroke-width="1" />'
+        f'<text x="82" y="74" fill="#fafafa" font-family="{font_mono}" '
+        'font-size="12" font-weight="700" letter-spacing="0.14em">ALPHA ONE LABS</text>'
+        f'<rect x="{badge_x}" y="52" width="{badge_width}" height="34" rx="2" '
+        'fill="#141414" fill-opacity="0.88" stroke="#d4af37" stroke-width="1.2" />'
+        f'<text x="{badge_x + 15}" y="74" fill="#d4af37" font-family="{font_mono}" '
+        f'font-size="12" font-weight="700" letter-spacing="0.14em">{svg_esc(badge)}</text>'
+        f'<rect x="{price_x}" y="52" width="{price_width}" height="34" rx="2" fill="#d4af37" />'
+        f'<text x="{price_x + 14}" y="74" fill="#080808" font-family="{font_mono}" '
+        f'font-size="12" font-weight="700" letter-spacing="0.14em">{svg_esc(price_label)}</text>'
         f'{title_svg}'
         f'{desc_svg}'
-        '<rect x="64" y="512" width="48" height="48" rx="4" fill="#d4af37" />'
-        f'<text x="88" y="546" text-anchor="middle" fill="#080808" '
+        '<rect x="64" y="530" width="44" height="44" rx="4" fill="#d4af37" />'
+        f'<text x="86" y="561" text-anchor="middle" fill="#080808" '
         f'font-family="{font_display}" '
-        f'font-size="30" font-weight="900">{svg_esc(host_initial)}</text>'
-        f'<text x="128" y="532" fill="#fafafa" font-family="{font_body}" '
-        f'font-size="22" font-weight="700">Hosted by {svg_esc(host_name)}</text>'
-        f'<text x="128" y="558" fill="#a3a3a3" font-family="{font_mono}" '
-        'font-size="13" font-weight="700" letter-spacing="0.14em">ALPHA ONE LABS · LEARN</text>'
-        f'{right_panel}'
+        f'font-size="28" font-weight="900">{svg_esc(host_initial)}</text>'
+        f'<text x="122" y="548" fill="#ffffff" font-family="{font_body}" '
+        f'font-size="20" font-weight="700">Hosted by {svg_esc(host_name)}</text>'
+        f'<text x="122" y="570" fill="#d4af37" font-family="{font_mono}" '
+        'font-size="12" font-weight="700" letter-spacing="0.12em">LEARN.ALPHAONELABS.COM</text>'
         '</svg>'
     )
 
@@ -7899,27 +7903,418 @@ def _png_atlas_supports_text(font_key: str, text: str) -> bool:
     return True
 
 
-def _build_activity_og_png(req, payload: Dict[str, Any]) -> bytes:
+def _build_huff_lut(counts, vals):
+    lut = [None] * 256
+    slow = {}
+    code = 0
+    vi = 0
+    for bits in range(1, 17):
+        for _ in range(counts[bits - 1]):
+            sym = vals[vi]
+            vi += 1
+            if bits <= 8:
+                shift = 8 - bits
+                base = code << shift
+                entry = (sym, bits)
+                for suffix in range(1 << shift):
+                    lut[base | suffix] = entry
+            else:
+                slow[(bits, code)] = sym
+            code += 1
+        code <<= 1
+    return lut, slow
+
+
+def _decode_jpeg_dc_rgb(data: bytes):
+    if not data or not data.startswith(b"\xff\xd8"):
+        return None
+    pos = 2
+    qt, ht_dc, ht_ac, comps = {}, {}, {}, []
+    w = h = 0
+    scan_data = None
+    while pos + 4 <= len(data):
+        if data[pos] != 0xFF:
+            pos += 1
+            continue
+        while pos < len(data) and data[pos] == 0xFF:
+            pos += 1
+        if pos >= len(data):
+            break
+        marker = data[pos]
+        pos += 1
+        if marker in (0xD8, 0xD9) or (0xD0 <= marker <= 0xD7):
+            continue
+        if pos + 2 > len(data):
+            break
+        seg_len = struct.unpack(">H", data[pos : pos + 2])[0]
+        if seg_len < 2 or pos + seg_len > len(data):
+            break
+        seg = data[pos + 2 : pos + seg_len]
+        pos += seg_len
+        if marker == 0xDB:
+            i = 0
+            while i < len(seg):
+                tq, pq = seg[i] & 0x0F, seg[i] >> 4
+                i += 1
+                if pq == 0:
+                    qt[tq] = list(seg[i : i + 64])
+                    i += 64
+                else:
+                    qt[tq] = list(struct.unpack(">64H", seg[i : i + 128]))
+                    i += 128
+        elif marker == 0xC0:
+            if len(seg) < 6:
+                return None
+            _, h, w, nf = struct.unpack(">BHHB", seg[:6])
+            comps = [
+                (seg[6 + k * 3], seg[7 + k * 3] >> 4, seg[7 + k * 3] & 0x0F, seg[8 + k * 3])
+                for k in range(nf)
+            ]
+        elif marker == 0xC2:
+            return None
+        elif marker == 0xC4:
+            i = 0
+            while i + 17 <= len(seg):
+                tc, th = seg[i] >> 4, seg[i] & 0x0F
+                counts = seg[i + 1 : i + 17]
+                i += 17
+                total = sum(counts)
+                vals = seg[i : i + total]
+                i += total
+                (ht_dc if tc == 0 else ht_ac)[th] = _build_huff_lut(counts, vals)
+        elif marker == 0xDA:
+            ns = seg[0]
+            sc = [(seg[1 + k * 2], seg[2 + k * 2] >> 4, seg[2 + k * 2] & 0x0F) for k in range(ns)]
+            raw_scan = bytearray()
+            j = pos
+            n = len(data)
+            while j < n:
+                b = data[j]
+                if b == 0xFF and j + 1 < n:
+                    nxt = data[j + 1]
+                    if nxt == 0x00:
+                        raw_scan.append(0xFF)
+                        j += 2
+                        continue
+                    if 0xD0 <= nxt <= 0xD7:
+                        j += 2
+                        continue
+                    break
+                raw_scan.append(b)
+                j += 1
+            scan_data = (sc, bytes(raw_scan))
+            break
+    if not w or not h or not comps or not scan_data or w > 6000 or h > 6000:
+        return None
+    sc, bb = scan_data
+    mh = max(c[1] for c in comps)
+    mv = max(c[2] for c in comps)
+    if mh <= 0 or mv <= 0:
+        return None
+    mw_n = (w + mh * 8 - 1) // (mh * 8)
+    mh_n = (h + mv * 8 - 1) // (mv * 8)
+    cmap = {c[0]: c for c in comps}
+    bit_buf = 0
+    bit_len = 0
+    bi = 0
+    nb = len(bb)
+
+    def fill_bits():
+        nonlocal bit_buf, bit_len, bi
+        while bit_len <= 24 and bi < nb:
+            bit_buf = (bit_buf << 8) | bb[bi]
+            bi += 1
+            bit_len += 8
+
+    def rbits(n_bits: int) -> int:
+        nonlocal bit_buf, bit_len
+        if n_bits == 0:
+            return 0
+        if bit_len < n_bits:
+            fill_bits()
+        if bit_len < n_bits:
+            v = bit_buf << (n_bits - bit_len)
+            bit_buf = bit_len = 0
+            return v & ((1 << n_bits) - 1)
+        bit_len -= n_bits
+        v = (bit_buf >> bit_len) & ((1 << n_bits) - 1)
+        bit_buf &= (1 << bit_len) - 1
+        return v
+
+    def rhuff(tbl) -> int:
+        nonlocal bit_buf, bit_len
+        lut, slow = tbl
+        if bit_len < 8:
+            fill_bits()
+        if bit_len >= 8:
+            top8 = (bit_buf >> (bit_len - 8)) & 0xFF
+            hit = lut[top8]
+            if hit is not None:
+                sym, used = hit
+                bit_len -= used
+                bit_buf &= (1 << bit_len) - 1
+                return sym
+        code = 0
+        for bits in range(1, 17):
+            if bit_len == 0:
+                fill_bits()
+            if bit_len == 0:
+                return 0
+            bit_len -= 1
+            code = (code << 1) | ((bit_buf >> bit_len) & 1)
+            bit_buf &= (1 << bit_len) - 1
+            v = slow.get((bits, code))
+            if v is not None:
+                return v
+        return 0
+
+    dc = [0] * len(sc)
+    ow, oh = mw_n * mh, mh_n * mv
+    yp = [128] * (ow * oh)
+    cbp = [128] * (ow * oh)
+    crp = [128] * (ow * oh)
+    for my in range(mh_n):
+        for mx in range(mw_n):
+            for ci, (cs, td, ta) in enumerate(sc):
+                if cs not in cmap or td not in ht_dc or ta not in ht_ac:
+                    return None
+                _, hs, vs, tq = cmap[cs]
+                if tq not in qt:
+                    return None
+                dt, at, q0 = ht_dc[td], ht_ac[ta], qt[tq][0]
+                for v in range(vs):
+                    for u in range(hs):
+                        s = rhuff(dt)
+                        d = rbits(s)
+                        if s and d < (1 << (s - 1)):
+                            d -= (1 << s) - 1
+                        dc[ci] += d
+                        k = 1
+                        while k < 64:
+                            rs = rhuff(at)
+                            if rs == 0:
+                                break
+                            r, sa = rs >> 4, rs & 0x0F
+                            if sa == 0 and r == 15:
+                                k += 16
+                            else:
+                                k += r + 1
+                                if sa:
+                                    rbits(sa)
+                        val = max(0, min(255, ((dc[ci] * q0) >> 3) + 128))
+                        if ci == 0:
+                            yp[(my * mv + v) * ow + mx * mh + u] = val
+                        else:
+                            tgt = cbp if ci == 1 else crp
+                            sx, sy = max(1, mh // max(1, hs)), max(1, mv // max(1, vs))
+                            for dy in range(sy):
+                                for dx in range(sx):
+                                    tgt[(my * mv + v * sy + dy) * ow + mx * mh + u * sx + dx] = val
+    rgb = bytearray(ow * oh * 3)
+    for i in range(ow * oh):
+        yv, cb, cr = yp[i], cbp[i] - 128, crp[i] - 128
+        rgb[i * 3] = max(0, min(255, int(yv + 1.402 * cr)))
+        rgb[i * 3 + 1] = max(0, min(255, int(yv - 0.344136 * cb - 0.714136 * cr)))
+        rgb[i * 3 + 2] = max(0, min(255, int(yv + 1.772 * cb)))
+    return ow, oh, rgb
+
+
+def _decode_png_rgb(data: bytes):
+    if not data or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return None
+    pos = 8
+    w = h = bit_depth = color_type = 0
+    palette = None
+    idat = bytearray()
+    while pos + 8 <= len(data):
+        length = struct.unpack(">I", data[pos : pos + 4])[0]
+        ctype = data[pos + 4 : pos + 8]
+        if pos + 12 + length > len(data):
+            break
+        chunk = data[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IHDR" and len(chunk) >= 13:
+            w, h, bit_depth, color_type, _, _, interlace = struct.unpack(">IIBBBBB", chunk[:13])
+            if bit_depth != 8 or interlace != 0:
+                return None
+        elif ctype == b"PLTE":
+            palette = chunk
+        elif ctype == b"IDAT":
+            idat.extend(chunk)
+        elif ctype == b"IEND":
+            break
+    bpp = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(color_type)
+    if not w or not h or not idat or bpp is None or w > 4096 or h > 4096:
+        return None
+    try:
+        raw = zlib.decompress(bytes(idat))
+    except Exception:
+        return None
+    stride = w * bpp
+    if len(raw) < h * (stride + 1):
+        return None
+    recon = bytearray(h * stride)
+    for y in range(h):
+        f = raw[y * (stride + 1)]
+        row_in = y * (stride + 1) + 1
+        row_out = y * stride
+        if f == 0:
+            recon[row_out : row_out + stride] = raw[row_in : row_in + stride]
+        elif f == 1:
+            for i in range(stride):
+                a = recon[row_out + i - bpp] if i >= bpp else 0
+                recon[row_out + i] = (raw[row_in + i] + a) & 0xFF
+        elif f == 2:
+            for i in range(stride):
+                b = recon[row_out - stride + i] if y > 0 else 0
+                recon[row_out + i] = (raw[row_in + i] + b) & 0xFF
+        elif f == 3:
+            for i in range(stride):
+                a = recon[row_out + i - bpp] if i >= bpp else 0
+                b = recon[row_out - stride + i] if y > 0 else 0
+                recon[row_out + i] = (raw[row_in + i] + ((a + b) >> 1)) & 0xFF
+        elif f == 4:
+            for i in range(stride):
+                a = recon[row_out + i - bpp] if i >= bpp else 0
+                b = recon[row_out - stride + i] if y > 0 else 0
+                c = recon[row_out - stride + i - bpp] if (y > 0 and i >= bpp) else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                recon[row_out + i] = (raw[row_in + i] + pr) & 0xFF
+        else:
+            return None
+    step = max(1, w // 240)
+    dw = (w + step - 1) // step
+    dh = (h + step - 1) // step
+    rgb = bytearray(dw * dh * 3)
+    out_i = 0
+    for sy in range(0, h, step):
+        row_base = sy * stride
+        for sx in range(0, w, step):
+            p = row_base + sx * bpp
+            if color_type == 2:
+                rgb[out_i] = recon[p]
+                rgb[out_i + 1] = recon[p + 1]
+                rgb[out_i + 2] = recon[p + 2]
+            elif color_type == 6:
+                a = recon[p + 3]
+                rgb[out_i] = (recon[p] * a + 8 * (255 - a)) // 255
+                rgb[out_i + 1] = (recon[p + 1] * a + 8 * (255 - a)) // 255
+                rgb[out_i + 2] = (recon[p + 2] * a + 8 * (255 - a)) // 255
+            elif color_type in (0, 4):
+                v = recon[p]
+                rgb[out_i] = rgb[out_i + 1] = rgb[out_i + 2] = v
+            elif color_type == 3 and palette:
+                idx = recon[p] * 3
+                if idx + 2 < len(palette):
+                    rgb[out_i] = palette[idx]
+                    rgb[out_i + 1] = palette[idx + 1]
+                    rgb[out_i + 2] = palette[idx + 2]
+            out_i += 3
+    return dw, dh, rgb
+
+
+def _decode_activity_image_rgb(data: Optional[bytes]):
+    if not data or len(data) > 5 * 1024 * 1024:
+        return None
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return _decode_png_rgb(data)
+    if data.startswith(b"\xff\xd8"):
+        return _decode_jpeg_dc_rgb(data)
+    return None
+
+
+async def _js_obj_to_bytes(obj) -> Optional[bytes]:
+    if obj is None:
+        return None
+    if isinstance(obj, (bytes, bytearray)):
+        return bytes(obj)
+    if hasattr(obj, "arrayBuffer"):
+        ab = await obj.arrayBuffer()
+        return bytes(js.Uint8Array.new(ab))
+    body = getattr(obj, "body", None)
+    if isinstance(body, (bytes, bytearray)):
+        return bytes(body)
+    return None
+
+
+async def _load_activity_image_bytes(env, req, raw_url: Any) -> Optional[bytes]:
+    raw = str(raw_url or "").strip()
+    if not raw or raw.startswith("//"):
+        return None
+    origin = _request_origin(req)
+    origin_host = (urlparse(origin).hostname or "").lower()
+    rel_path = ""
+    if raw.startswith(("http://", "https://")):
+        parsed = urlparse(raw)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return None
+        if parsed.hostname.lower() == origin_host and parsed.path.startswith(("/media/", "/images/")):
+            rel_path = parsed.path
+    elif re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", raw):
+        return None
+    elif raw.startswith("/"):
+        rel_path = raw
+    else:
+        rel_path = "/media/" + raw.lstrip("/")
+
+    if rel_path.startswith("/media/"):
+        bucket = getattr(env, "MY_BUCKET", None)
+        if bucket:
+            for key in (rel_path.lstrip("/"), rel_path[len("/media/"):].lstrip("/")):
+                try:
+                    obj = await bucket.get(key)
+                    data = await _js_obj_to_bytes(obj)
+                    if data:
+                        return data
+                except Exception:
+                    pass
+    elif rel_path.startswith("/images/"):
+        key = rel_path.lstrip("/")
+        try:
+            sc = getattr(env, "__STATIC_CONTENT", None)
+            if sc is not None:
+                val = await sc.get(key, "arrayBuffer")
+                if isinstance(val, (bytes, bytearray)):
+                    return bytes(val)
+                if val is not None:
+                    return bytes(js.Uint8Array.new(val))
+        except Exception:
+            pass
+        try:
+            assets = getattr(env, "ASSETS", None)
+            if assets is not None:
+                asset_url = "https://assets.local/" + key
+                try:
+                    resp = await assets.fetch(js.Request.new(asset_url))
+                except Exception:
+                    resp = await assets.fetch(asset_url)
+                if 200 <= int(getattr(resp, "status", 0) or 0) < 300:
+                    data = await _js_obj_to_bytes(resp)
+                    if data:
+                        return data
+        except Exception:
+            pass
+    elif raw.startswith(("http://", "https://")) and hasattr(js, "fetch"):
+        host = (urlparse(raw).hostname or "").lower()
+        if host in ("localhost", "127.0.0.1", "0.0.0.0", "::1") or host.startswith(("10.", "192.168.", "169.254.")):
+            return None
+        try:
+            resp = await js.fetch(raw)
+            if 200 <= int(getattr(resp, "status", 0) or 0) < 300:
+                return await _js_obj_to_bytes(resp)
+        except Exception:
+            return None
+    return None
+
+
+def _build_activity_og_png(req, payload: Dict[str, Any], bg_rgb=None) -> bytes:
     act = payload["activity"]
     meta = _activity_social_details(req, payload)
     font_meta, px_bytes = _get_og_font_atlas()
     w, h = 1200, 630
-    buf = bytearray(w * h)
-
-    def fill_rect(x: int, y: int, rw: int, rh: int, idx: int) -> None:
-        x0, y0 = max(0, x), max(0, y)
-        x1, y1 = min(w, x + rw), min(h, y + rh)
-        if x1 <= x0 or y1 <= y0:
-            return
-        span = bytes([idx]) * (x1 - x0)
-        for py in range(y0, y1):
-            buf[py * w + x0 : py * w + x1] = span
-
-    def outline_rect(x: int, y: int, rw: int, rh: int, thick: int, idx: int) -> None:
-        fill_rect(x, y, rw, thick, idx)
-        fill_rect(x, y + rh - thick, rw, thick, idx)
-        fill_rect(x, y, thick, rh, idx)
-        fill_rect(x + rw - thick, y, thick, rh, idx)
+    use_rgb = bg_rgb is not None and bg_rgb[0] > 0 and bg_rgb[1] > 0 and len(bg_rgb[2]) >= bg_rgb[0] * bg_rgb[1] * 3
 
     def resolve_glyph(font_key: str, ch: str):
         gmap = font_meta[font_key]["g"]
@@ -7960,24 +8355,136 @@ def _build_activity_og_png(req, payload: Dict[str, Any]) -> bytes:
                 lines.append(current)
         return lines[:max_lines]
 
-    def draw_text(x: int, y: int, font_key: str, text: str, ramp_base: int, tracking: int = 0) -> None:
-        cx = x
-        for ch in text:
-            g = resolve_glyph(font_key, ch)
-            if not g:
-                continue
-            adv, ox, oy, mw, mh, off = g
-            if mw > 0 and mh > 0:
-                n = mw * mh
-                for idx in range(n):
+    if use_rgb:
+        sw, sh, srgb = bg_rgb
+        gw, gh = 300, 158
+        scale = max(gw / sw, gh / sh)
+        crop_w, crop_h = gw / scale, gh / scale
+        x_off = (sw - crop_w) * 0.75
+        y_off = (sh - crop_h) * 0.5
+        x_map = []
+        scrim = []
+        for gx in range(gw):
+            u = gx / gw
+            if u < 0.44:
+                alpha = 0.97 - 0.05 * (u / 0.44)
+            elif u < 0.64:
+                alpha = 0.92 - 0.24 * ((u - 0.44) / 0.20)
+            else:
+                alpha = 0.68 - 0.46 * ((u - 0.64) / 0.36)
+            scrim.append((int((1.0 - alpha) * 256), int(8 * alpha * 256)))
+            fx = max(0.0, min(sw - 1.001, x_off + gx / scale))
+            ix = int(fx)
+            x_map.append((ix, int((fx - ix) * 256)))
+
+        buf = bytearray(w * h * 3)
+        row_buf = bytearray(w * 3)
+        for gy in range(gh):
+            fy = max(0.0, min(sh - 1.001, y_off + gy / scale))
+            iy = int(fy)
+            wy = int((fy - iy) * 256)
+            wy0 = 256 - wy
+            row0 = iy * sw * 3
+            row1 = min(sh - 1, iy + 1) * sw * 3
+            for gx in range(gw):
+                ix, wx = x_map[gx]
+                wx0 = 256 - wx
+                p00 = row0 + ix * 3
+                p10 = row0 + min(sw - 1, ix + 1) * 3
+                p01 = row1 + ix * 3
+                p11 = row1 + min(sw - 1, ix + 1) * 3
+                keep, base = scrim[gx]
+                w00, w10, w01, w11 = wx0 * wy0, wx * wy0, wx0 * wy, wx * wy
+                r = (((srgb[p00] * w00 + srgb[p10] * w10 + srgb[p01] * w01 + srgb[p11] * w11) >> 16) * keep + base) >> 8
+                g = (((srgb[p00 + 1] * w00 + srgb[p10 + 1] * w10 + srgb[p01 + 1] * w01 + srgb[p11 + 1] * w11) >> 16) * keep + base) >> 8
+                b = (((srgb[p00 + 2] * w00 + srgb[p10 + 2] * w10 + srgb[p01 + 2] * w01 + srgb[p11 + 2] * w11) >> 16) * keep + base) >> 8
+                row_buf[gx * 12 : gx * 12 + 12] = bytes((r, g, b)) * 4
+            y0 = gy * 4
+            for dy in range(4):
+                if y0 + dy < h:
+                    buf[(y0 + dy) * w * 3 : (y0 + dy + 1) * w * 3] = row_buf
+
+        _PAL_RGB = {
+            0: (8, 8, 8),
+            16: (224, 224, 224),
+            32: (20, 20, 20),
+            47: (212, 175, 55),
+            48: (212, 175, 55),
+            79: (70, 70, 70),
+        }
+        _RAMP_FG = {
+            0: (255, 255, 255),
+            16: (224, 224, 224),
+            32: (212, 175, 55),
+            48: (8, 8, 8),
+        }
+
+        def fill_rect(x: int, y: int, rw: int, rh: int, idx: int) -> None:
+            x0, y0, x1, y1 = max(0, x), max(0, y), min(w, x + rw), min(h, y + rh)
+            if x1 <= x0 or y1 <= y0:
+                return
+            span = bytes(_PAL_RGB.get(idx, (14, 14, 14))) * (x1 - x0)
+            for py in range(y0, y1):
+                buf[py * w * 3 + x0 * 3 : py * w * 3 + x1 * 3] = span
+
+        def draw_text(x: int, y: int, font_key: str, text: str, ramp_base: int, tracking: int = 0) -> None:
+            fr, fg_c, fb = _RAMP_FG[ramp_base]
+            cx = x
+            for ch in text:
+                g = resolve_glyph(font_key, ch)
+                if not g:
+                    continue
+                adv, ox, oy, mw, mh, off = g
+                for idx in range(mw * mh):
                     b = px_bytes[off + (idx >> 1)]
                     q = (b >> 4) if (idx & 1 == 0) else (b & 0x0F)
                     if q > 0:
                         px = cx + ox + (idx % mw)
                         py = y + oy + (idx // mw)
                         if 0 <= px < w and 0 <= py < h:
-                            buf[py * w + px] = ramp_base + q
-            cx += adv + tracking
+                            p = (py * w + px) * 3
+                            if q == 15:
+                                buf[p], buf[p + 1], buf[p + 2] = fr, fg_c, fb
+                            else:
+                                iq = 15 - q
+                                buf[p] = (buf[p] * iq + fr * q) // 15
+                                buf[p + 1] = (buf[p + 1] * iq + fg_c * q) // 15
+                                buf[p + 2] = (buf[p + 2] * iq + fb * q) // 15
+                cx += adv + tracking
+    else:
+        buf = bytearray(w * h)
+
+        def fill_rect(x: int, y: int, rw: int, rh: int, idx: int) -> None:
+            x0, y0, x1, y1 = max(0, x), max(0, y), min(w, x + rw), min(h, y + rh)
+            if x1 <= x0 or y1 <= y0:
+                return
+            span = bytes([idx]) * (x1 - x0)
+            for py in range(y0, y1):
+                buf[py * w + x0 : py * w + x1] = span
+
+        def draw_text(x: int, y: int, font_key: str, text: str, ramp_base: int, tracking: int = 0) -> None:
+            cx = x
+            for ch in text:
+                g = resolve_glyph(font_key, ch)
+                if not g:
+                    continue
+                adv, ox, oy, mw, mh, off = g
+                if mw > 0 and mh > 0:
+                    for idx in range(mw * mh):
+                        b = px_bytes[off + (idx >> 1)]
+                        q = (b >> 4) if (idx & 1 == 0) else (b & 0x0F)
+                        if q > 0:
+                            px = cx + ox + (idx % mw)
+                            py = y + oy + (idx // mw)
+                            if 0 <= px < w and 0 <= py < h:
+                                buf[py * w + px] = ramp_base + q
+                cx += adv + tracking
+
+    def outline_rect(x: int, y: int, rw: int, rh: int, thick: int, idx: int) -> None:
+        fill_rect(x, y, rw, thick, idx)
+        fill_rect(x, y + rh - thick, rw, thick, idx)
+        fill_rect(x, y, thick, rh, idx)
+        fill_rect(x + rw - thick, y, thick, rh, idx)
 
     type_label = _normalize_png_text(_activity_type_label(act.get("type") or "").upper())
     fmt_raw = str(act.get("format") or "").strip()
@@ -7990,52 +8497,67 @@ def _build_activity_og_png(req, payload: Dict[str, Any]) -> bytes:
     )
 
     fill_rect(0, 0, w, 8, 48)
-    outline_rect(24, 24, 1152, 582, 2, 79)
 
-    badge_w = measure_text("m14", badge, tracking=2) + 36
-    fill_rect(64, 72, badge_w, 38, 32)
-    outline_rect(64, 72, badge_w, 38, 2, 47)
-    draw_text(82, 82, "m14", badge, 32, tracking=2)
+    brand_text = "ALPHA ONE LABS"
+    brand_w = measure_text("m14", brand_text, tracking=2) + 34
+    fill_rect(64, 52, brand_w, 34, 32)
+    outline_rect(64, 52, brand_w, 34, 1, 79)
+    draw_text(81, 62, "m14", brand_text, 0, tracking=2)
 
-    price_x = 64 + badge_w + 14
-    price_w = measure_text("m14", price_label, tracking=2) + 36
-    fill_rect(price_x, 72, price_w, 38, 48)
-    draw_text(price_x + 18, 82, "m14", price_label, 48, tracking=2)
+    badge_x = 64 + brand_w + 10
+    badge_w = measure_text("m14", badge, tracking=2) + 32
+    fill_rect(badge_x, 52, badge_w, 34, 32)
+    outline_rect(badge_x, 52, badge_w, 34, 1, 47)
+    draw_text(badge_x + 16, 62, "m14", badge, 32, tracking=2)
+
+    price_x = badge_x + badge_w + 10
+    price_w = measure_text("m14", price_label, tracking=2) + 30
+    fill_rect(price_x, 52, price_w, 34, 48)
+    draw_text(price_x + 15, 62, "m14", price_label, 48, tracking=2)
 
     title_upper = _normalize_png_text(meta["raw_title"]).upper()
-    title_lines = wrap_px("d64", title_upper, 980, 2, tracking=0)
+    title_lines = wrap_px("d64", title_upper, 680, 2, tracking=0)
     title_key = "d64"
     title_lh = 64
-    if len(wrap_px("d64", title_upper, 980, 10, tracking=0)) > 2:
+    if len(wrap_px("d64", title_upper, 680, 10, tracking=0)) > 2:
         title_key = "d52"
-        title_lines = wrap_px("d52", title_upper, 980, 3, tracking=0)
+        title_lines = wrap_px("d52", title_upper, 680, 3, tracking=0)
         title_lh = 52
-    title_y = 146
+    title_y = 200 if len(title_lines) <= 2 else 172
     for idx, line in enumerate(title_lines):
         draw_text(64, title_y + idx * title_lh, title_key, line, 0, tracking=0)
 
     raw_desc = _normalize_png_text(_clean_social_text(act.get("description"), max_len=140))
-    desc_lines = wrap_px("b23", raw_desc, 960, 2, tracking=0)
-    desc_y = title_y + max(len(title_lines), 1) * title_lh + 28
+    desc_lines = wrap_px("b23", raw_desc, 640, 2, tracking=0)
+    desc_y = title_y + max(len(title_lines), 1) * title_lh + 22
     for idx, line in enumerate(desc_lines):
-        draw_text(64, desc_y + idx * 34, "b23", line, 16, tracking=0)
+        draw_text(64, desc_y + idx * 32, "b23", line, 16, tracking=0)
 
     host_name = _normalize_png_text(meta["host_name"]) or "Alpha One Labs"
     host_initial = host_name[0].upper() if host_name else "A"
-    fill_rect(64, 512, 48, 48, 48)
+    fill_rect(64, 530, 44, 44, 48)
     ig = resolve_glyph("d32", host_initial) or font_meta["d32"]["g"]["A"]
-    ix = 64 + (48 - ig[0]) // 2
-    iy = 512 + (48 - ig[4]) // 2 - ig[2]
+    ix = 64 + (44 - ig[0]) // 2
+    iy = 530 + (44 - ig[4]) // 2 - ig[2]
     draw_text(ix, iy, "d32", host_initial, 48, tracking=0)
-    draw_text(128, 514, "b23b", f"Hosted by {host_name}", 0, tracking=0)
-    draw_text(128, 546, "m14", "ALPHA ONE LABS · LEARN", 16, tracking=2)
+    draw_text(122, 530, "b23b", f"Hosted by {host_name}", 0, tracking=0)
+    draw_text(122, 560, "m14", "LEARN.ALPHAONELABS.COM", 32, tracking=2)
 
-    outline_rect(1036, 72, 100, 100, 2, 79)
-    outline_rect(1062, 98, 48, 48, 2, 47)
+    if not use_rgb:
+        outline_rect(1036, 72, 100, 100, 2, 79)
+        outline_rect(1062, 98, 48, 48, 2, 47)
 
     def png_chunk(tag: bytes, data: bytes) -> bytes:
         return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
 
+    if use_rgb:
+        scanlines = b"".join(b"\x00" + bytes(buf[y * w * 3 : (y + 1) * w * 3]) for y in range(h))
+        return (
+            b"\x89PNG\r\n\x1a\n"
+            + png_chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + png_chunk(b"IDAT", zlib.compress(scanlines, 3))
+            + png_chunk(b"IEND", b"")
+        )
     scanlines = b"".join(b"\x00" + bytes(buf[y * w : (y + 1) * w]) for y in range(h))
     return (
         b"\x89PNG\r\n\x1a\n"
@@ -8047,6 +8569,19 @@ def _build_activity_og_png(req, payload: Dict[str, Any]) -> bytes:
 
 
 async def render_activity_og_image(req, env, activity_ref: str, fmt: str = "svg"):
+    is_head = getattr(req, "method", "GET").upper() == "HEAD"
+    cache_key = None
+    try:
+        cache = js.caches.default
+        if not is_head and getattr(req, "url", None):
+            parsed = urlparse(str(req.url))
+            cache_key = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+            cached = await cache.match(cache_key)
+            if cached:
+                return cached
+    except Exception:
+        cache = None
+
     payload = await _server_activity_detail_payload(env, activity_ref)
     if not payload or not payload.get("activity"):
         return Response(
@@ -8054,9 +8589,13 @@ async def render_activity_og_image(req, env, activity_ref: str, fmt: str = "svg"
             status=404,
             headers={"Content-Type": "text/plain; charset=utf-8", **_CORS},
         )
-    is_head = getattr(req, "method", "GET").upper() == "HEAD"
     if fmt == "png":
-        png_bytes = _build_activity_og_png(req, payload)
+        bg_rgb = None
+        img_url = payload["activity"].get("image_url") or ""
+        if img_url:
+            raw_img = await _load_activity_image_bytes(env, req, img_url)
+            bg_rgb = _decode_activity_image_rgb(raw_img)
+        png_bytes = _build_activity_og_png(req, payload, bg_rgb=bg_rgb)
         headers = {
             "Content-Type": "image/png",
             "Cache-Control": "public, max-age=300",
@@ -8066,14 +8605,21 @@ async def render_activity_og_image(req, env, activity_ref: str, fmt: str = "svg"
         if is_head:
             return Response("", status=200, headers=headers)
         if hasattr(js, "Response"):
-            return js.Response.new(
+            resp = js.Response.new(
                 js.Uint8Array.new(to_js(png_bytes)),
                 to_js({"status": 200, "headers": headers}, dict_converter=js.Object.fromEntries),
             )
-        return Response(png_bytes, status=200, headers=headers)
+        else:
+            resp = Response(png_bytes, status=200, headers=headers)
+        if cache is not None and cache_key and hasattr(resp, "clone"):
+            try:
+                await cache.put(cache_key, resp.clone())
+            except Exception:
+                pass
+        return resp
     svg = _build_activity_og_svg(req, payload)
     body = "" if is_head else svg
-    return Response(
+    resp = Response(
         body,
         status=200,
         headers={
@@ -8083,6 +8629,12 @@ async def render_activity_og_image(req, env, activity_ref: str, fmt: str = "svg"
             **_CORS,
         },
     )
+    if not is_head and cache is not None and cache_key and hasattr(resp, "clone"):
+        try:
+            await cache.put(cache_key, resp.clone())
+        except Exception:
+            pass
+    return resp
 
 
 async def _server_waiting_rooms_html(env, kind: str = "learn") -> str:

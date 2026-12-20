@@ -131,9 +131,9 @@ class TestActivityOpenGraphSSR:
 
         assert resp.status == 200
         body = resp.body
-        assert '<meta property="og:image" content="https://learn.alphaonelabs.com/media/courses/python-cover.png" />' in body
-        assert '<meta name="twitter:image" content="https://learn.alphaonelabs.com/media/courses/python-cover.png" />' in body
-        assert 'content="image/png"' not in body
+        assert '<meta property="og:image" content="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.png" />' in body
+        assert '<meta name="twitter:image" content="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.png" />' in body
+        assert '<meta property="og:image:type" content="image/png" />' in body
 
     async def test_query_slug_route_injects_dynamic_meta(self):
         worker._STATIC_TEXT_CACHE.clear()
@@ -158,7 +158,7 @@ class TestActivityOpenGraphSSR:
         body = resp.body
         assert '<meta property="og:title" content="JS Meetup - Alpha One Labs" />' in body
         assert '<meta property="og:url" content="http://127.0.0.1:8787/activity/js-meetup" />' in body
-        assert '<meta property="og:image" content="http://127.0.0.1:8787/media/courses/js.jpg" />' in body
+        assert '<meta property="og:image" content="http://127.0.0.1:8787/activity/js-meetup/og-image.png" />' in body
 
     async def test_not_found_activity_renders_safe_fallback_meta(self):
         worker._STATIC_TEXT_CACHE.clear()
@@ -225,9 +225,10 @@ class TestActivityOgBannerSvg:
         assert "Hosted by Alice Chen" in resp.body
         assert "USD 49.00" in resp.body
         defs_part, body_part = resp.body.split("</defs>", 1)
-        assert '<clipPath id="cover-clip">' in defs_part
+        assert '<linearGradient id="og-scrim"' in defs_part
         assert "<image " not in defs_part
-        assert '<image href="https://learn.alphaonelabs.com/media/courses/python-cover.png"' in body_part
+        assert '<image href="https://learn.alphaonelabs.com/media/courses/python-cover.png" x="0" y="0" width="1200" height="630"' in body_part
+        assert 'fill="url(#og-scrim)"' in body_part
 
     async def test_svg_banner_without_cover_image_uses_brand_art(self):
         db = await _activity_db(image_url="", price_cents=0)
@@ -281,6 +282,51 @@ class TestActivityOgBannerSvg:
         assert resp.status == 200
         assert resp.headers.get("Content-Type") == "image/png"
         assert resp.body.startswith(b"\x89PNG\r\n\x1a\n")
+
+    async def test_png_banner_embeds_r2_jpeg_and_png_backdrops(self):
+        from unittest.mock import MagicMock
+
+        jpg_path = _PUBLIC_DIR / "images" / "features" / "study_groups.jpg"
+        jpg_bytes = jpg_path.read_bytes()
+
+        bucket = MagicMock()
+        bucket.get = AsyncMock(return_value=MockRow(body=jpg_bytes))
+
+        db = await _activity_db(image_url="/media/courses/study.jpg")
+        env = make_env(db=db, enc_key=_ENC_KEY)
+        env.MY_BUCKET = bucket
+
+        resp_jpg = await worker._dispatch(
+            MockRequest(method="GET", url="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.png"),
+            env,
+        )
+        assert resp_jpg.status == 200
+        assert resp_jpg.headers.get("Content-Type") == "image/png"
+        assert resp_jpg.body.startswith(b"\x89PNG\r\n\x1a\n")
+        # IHDR color_type at offset 25 is 2 (RGB) when backdrop is composited
+        assert resp_jpg.body[25] == 2
+
+        # Also test PNG cover image in R2
+        import struct
+        import zlib
+        ihdr = struct.pack(">IIBBBBB", 4, 4, 8, 2, 0, 0, 0)
+        raw = b"".join(b"\x00" + b"\x40\x80\xc0" * 4 for _ in range(4))
+        def _c(t, d):
+            return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+        tiny_png = b"\x89PNG\r\n\x1a\n" + _c(b"IHDR", ihdr) + _c(b"IDAT", zlib.compress(raw)) + _c(b"IEND", b"")
+
+        bucket_png = MagicMock()
+        bucket_png.get = AsyncMock(return_value=MockRow(body=tiny_png))
+        env_png = make_env(db=await _activity_db(image_url="/media/courses/tiny.png"), enc_key=_ENC_KEY)
+        env_png.MY_BUCKET = bucket_png
+
+        resp_png = await worker._dispatch(
+            MockRequest(method="GET", url="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.png"),
+            env_png,
+        )
+        assert resp_png.status == 200
+        assert resp_png.body.startswith(b"\x89PNG\r\n\x1a\n")
+        assert resp_png.body[25] == 2
 
     async def test_png_banner_head_returns_200_headers_only(self):
         db = await _activity_db(image_url="")
