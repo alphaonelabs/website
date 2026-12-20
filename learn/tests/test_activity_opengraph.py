@@ -282,6 +282,27 @@ class TestActivityOgBannerSvg:
         assert resp.status == 200
         assert resp.headers.get("Content-Type") == "image/png"
         assert resp.body.startswith(b"\x89PNG\r\n\x1a\n")
+        assert resp.body[25] == 2
+
+    async def test_png_banner_unsupported_cover_falls_back_to_prebaked_backdrop(self):
+        from unittest.mock import MagicMock
+
+        webp_bytes = b"RIFF\x18\x00\x00\x00WEBPVP8 \x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+        bucket = MagicMock()
+        bucket.get = AsyncMock(return_value=MockRow(body=webp_bytes))
+
+        db = await _activity_db(image_url="/media/courses/cover.webp")
+        env = make_env(db=db, enc_key=_ENC_KEY)
+        env.MY_BUCKET = bucket
+
+        resp = await worker._dispatch(
+            MockRequest(method="GET", url="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.png"),
+            env,
+        )
+        assert resp.status == 200
+        assert resp.headers.get("Content-Type") == "image/png"
+        assert resp.body.startswith(b"\x89PNG\r\n\x1a\n")
+        assert resp.body[25] == 2
 
     async def test_png_banner_embeds_r2_jpeg_and_png_backdrops(self):
         from unittest.mock import MagicMock
