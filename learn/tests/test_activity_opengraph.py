@@ -202,6 +202,12 @@ class TestActivityOpenGraphSSR:
         assert "<Fast>" not in head_html
         assert "javascript:alert(1)" not in head_html
         assert '<meta property="og:image" content="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.svg" />' in head_html
+        json_block = body.split('id="server-activity-detail-data" type="application/json">', 1)[1].split("</script>", 1)[0]
+        assert "{\\u0025 evil %}" in json_block
+        assert "{\\u007b secrets }}" in json_block
+        import json as _json
+        parsed_json = _json.loads(json_block)
+        assert parsed_json["activity"]["description"] == "Intro & {{ secrets }}"
 
 
 class TestActivityOgBannerSvg:
@@ -421,6 +427,94 @@ class TestActivityOgBannerSvg:
         )
         assert png_cjk.status == 200
         assert png_cjk.body == png_q.body
+
+        # Non-Latin title with raster R2 cover advertises raster cover for X/OG cards, while SVG cover falls back to SVG banner
+        db_cjk_jpg = await _activity_db(title="学习编程", image_url="/media/courses/cover.jpg")
+        env_cjk_jpg = make_env(db=db_cjk_jpg, enc_key=_ENC_KEY)
+        _wire_real_static_templates(env_cjk_jpg)
+        resp_jpg_meta = await worker._dispatch(
+            MockRequest(method="GET", url="https://learn.alphaonelabs.com/activity/python-for-beginners"),
+            env_cjk_jpg,
+        )
+        assert '<meta property="og:image" content="https://learn.alphaonelabs.com/media/courses/cover.jpg" />' in resp_jpg_meta.body
+        assert '<meta name="twitter:image" content="https://learn.alphaonelabs.com/media/courses/cover.jpg" />' in resp_jpg_meta.body
+        assert 'og:image:type' not in resp_jpg_meta.body
+
+        db_cjk_svg = await _activity_db(title="学习编程", image_url="/media/courses/cover.svg")
+        env_cjk_svg = make_env(db=db_cjk_svg, enc_key=_ENC_KEY)
+        _wire_real_static_templates(env_cjk_svg)
+        resp_svg_meta = await worker._dispatch(
+            MockRequest(method="GET", url="https://learn.alphaonelabs.com/activity/python-for-beginners"),
+            env_cjk_svg,
+        )
+        assert '<meta property="og:image" content="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.svg" />' in resp_svg_meta.body
+
+    async def test_png_decoder_bounds_decompression_and_handles_transparency_and_bad_jpeg(self):
+        import struct
+        import zlib
+        from unittest.mock import MagicMock
+
+        def _chunk(t: bytes, d: bytes) -> bytes:
+            return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+
+        # 1. Bound PNG inflation: 1x1 declared PNG expanding beyond expected scanline length must be rejected
+        bomb_idat = zlib.compress(b"\x00" * (256 * 1024))
+        bomb_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+            + _chunk(b"IDAT", bomb_idat)
+            + _chunk(b"IEND", b"")
+        )
+        assert worker._decode_png_rgb(bomb_png) is None
+
+        # 2. Color type 4 (gray+alpha) transparent pixel matches background value 8
+        ga_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 4, 0, 0, 0))
+            + _chunk(b"IDAT", zlib.compress(b"\x00\xff\x00"))
+            + _chunk(b"IEND", b"")
+        )
+        assert worker._decode_png_rgb(ga_png) == (1, 1, bytearray([8, 8, 8]))
+
+        # 3. Color type 3 (indexed + tRNS) transparent palette entry composited to 8
+        pal_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 1, 8, 3, 0, 0, 0))
+            + _chunk(b"PLTE", b"\xff\xff\xff\x64\xc8\x32")
+            + _chunk(b"tRNS", b"\x00\xff")
+            + _chunk(b"IDAT", zlib.compress(b"\x00\x00\x01"))
+            + _chunk(b"IEND", b"")
+        )
+        assert worker._decode_png_rgb(pal_png) == (2, 1, bytearray([8, 8, 8, 100, 200, 50]))
+
+        # 4. Color type 2 (RGB + tRNS) transparent color key composited to 8
+        rgb_trns_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 1, 8, 2, 0, 0, 0))
+            + _chunk(b"tRNS", struct.pack(">HHH", 255, 0, 255))
+            + _chunk(b"IDAT", zlib.compress(b"\x00\xff\x00\xff\x10\x20\x30"))
+            + _chunk(b"IEND", b"")
+        )
+        assert worker._decode_png_rgb(rgb_trns_png) == (2, 1, bytearray([8, 8, 8, 16, 32, 48]))
+
+        # 5. Malformed JPEG segment returns None cleanly and GET/HEAD keep 200 banner responses
+        bad_jpg = b"\xff\xd8\xff\xdb\x00\x03\x10"
+        assert worker._decode_activity_image_rgb(bad_jpg) is None
+        bucket = MagicMock()
+        bucket.get = AsyncMock(return_value=MockRow(body=bad_jpg))
+        env = make_env(db=await _activity_db(image_url="/media/courses/bad.jpg"), enc_key=_ENC_KEY)
+        env.MY_BUCKET = bucket
+        get_resp = await worker._dispatch(
+            MockRequest(method="GET", url="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.png"),
+            env,
+        )
+        assert get_resp.status == 200
+        assert get_resp.body.startswith(b"\x89PNG\r\n\x1a\n")
+        head_resp = await worker._dispatch(
+            MockRequest(method="HEAD", url="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.png"),
+            make_env(db=await _activity_db(image_url="/media/courses/bad.jpg"), enc_key=_ENC_KEY),
+        )
+        assert head_resp.status == 200
 
     def test_page_view_skips_og_image_svg_and_png(self):
         env = make_env()

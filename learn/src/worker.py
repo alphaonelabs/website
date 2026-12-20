@@ -6829,7 +6829,8 @@ def _parse_template_attrs(raw: str) -> Dict[str, str]:
 
 
 def _json_for_html(data: Any) -> str:
-    return json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
+    text = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
+    return text.replace("{{", "{\\u007b").replace("{%", "{\\u0025")
 
 
 def _money_label(cents: Any, currency: str = "USD") -> str:
@@ -7186,6 +7187,16 @@ def _escape_template_braces(value: str) -> str:
     return value.replace("{%", "&#123;%").replace("{{", "&#123;&#123;")
 
 
+_RASTER_IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif")
+
+
+def _is_raster_image_url(url: str) -> bool:
+    if not url:
+        return False
+    path = urlparse(url).path.lower().rstrip("/")
+    return path.endswith(_RASTER_IMAGE_EXTENSIONS)
+
+
 def _activity_social_details(req, payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     origin = _request_origin(req)
     default_desc = "Alpha One Labs activity details, sessions, creator, classroom, and checkout."
@@ -7231,6 +7242,8 @@ def _activity_social_details(req, payload: Optional[Dict[str, Any]]) -> Dict[str
         og_image_url = course_image_url or f"{origin}/images/logo.png"
     elif use_png_banner:
         og_image_url = banner_png_url
+    elif course_image_url and _is_raster_image_url(course_image_url):
+        og_image_url = course_image_url
     else:
         og_image_url = banner_svg_url
     og_image_alt = f"{raw_title} hosted by {host_name}" if host_name else raw_title
@@ -8142,15 +8155,23 @@ def _decode_jpeg_dc_rgb(data: bytes):
                 tq, pq = seg[i] & 0x0F, seg[i] >> 4
                 i += 1
                 if pq == 0:
+                    if i + 64 > len(seg):
+                        return None
                     qt[tq] = list(seg[i : i + 64])
                     i += 64
-                else:
+                elif pq == 1:
+                    if i + 128 > len(seg):
+                        return None
                     qt[tq] = list(struct.unpack(">64H", seg[i : i + 128]))
                     i += 128
+                else:
+                    return None
         elif marker == 0xC0:
             if len(seg) < 6:
                 return None
             _, h, w, nf = struct.unpack(">BHHB", seg[:6])
+            if nf <= 0 or len(seg) < 6 + nf * 3:
+                return None
             comps = [
                 (seg[6 + k * 3], seg[7 + k * 3] >> 4, seg[7 + k * 3] & 0x0F, seg[8 + k * 3])
                 for k in range(nf)
@@ -8159,16 +8180,24 @@ def _decode_jpeg_dc_rgb(data: bytes):
             return None
         elif marker == 0xC4:
             i = 0
-            while i + 17 <= len(seg):
+            while i < len(seg):
+                if i + 17 > len(seg):
+                    return None
                 tc, th = seg[i] >> 4, seg[i] & 0x0F
                 counts = seg[i + 1 : i + 17]
                 i += 17
                 total = sum(counts)
+                if tc not in (0, 1) or i + total > len(seg):
+                    return None
                 vals = seg[i : i + total]
                 i += total
                 (ht_dc if tc == 0 else ht_ac)[th] = _build_huff_lut(counts, vals)
         elif marker == 0xDA:
+            if len(seg) < 1:
+                return None
             ns = seg[0]
+            if ns <= 0 or len(seg) < 1 + ns * 2:
+                return None
             sc = [(seg[1 + k * 2], seg[2 + k * 2] >> 4, seg[2 + k * 2] & 0x0F) for k in range(ns)]
             raw_scan = bytearray()
             j = pos
@@ -8310,6 +8339,7 @@ def _decode_png_rgb(data: bytes):
     pos = 8
     w = h = bit_depth = color_type = 0
     palette = None
+    trns = None
     idat = bytearray()
     while pos + 8 <= len(data):
         length = struct.unpack(">I", data[pos : pos + 4])[0]
@@ -8324,6 +8354,8 @@ def _decode_png_rgb(data: bytes):
                 return None
         elif ctype == b"PLTE":
             palette = chunk
+        elif ctype == b"tRNS":
+            trns = chunk
         elif ctype == b"IDAT":
             idat.extend(chunk)
         elif ctype == b"IEND":
@@ -8331,12 +8363,18 @@ def _decode_png_rgb(data: bytes):
     bpp = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(color_type)
     if not w or not h or not idat or bpp is None or w > 4096 or h > 4096:
         return None
-    try:
-        raw = zlib.decompress(bytes(idat))
-    except Exception:
+    if color_type == 3 and not palette:
         return None
     stride = w * bpp
-    if len(raw) < h * (stride + 1):
+    expected_raw_len = h * (stride + 1)
+    try:
+        decomp = zlib.decompressobj()
+        raw = decomp.decompress(bytes(idat), expected_raw_len + 1)
+        if not decomp.eof and len(raw) <= expected_raw_len:
+            raw += decomp.flush(expected_raw_len + 1 - len(raw))
+    except Exception:
+        return None
+    if len(raw) != expected_raw_len or not decomp.eof:
         return None
     recon = bytearray(h * stride)
     for y in range(h):
@@ -8373,29 +8411,50 @@ def _decode_png_rgb(data: bytes):
     dw = (w + step - 1) // step
     dh = (h + step - 1) // step
     rgb = bytearray(dw * dh * 3)
+    trns_gray = ((trns[0] << 8) | trns[1]) if (color_type == 0 and trns and len(trns) >= 2) else None
+    trns_rgb = (
+        ((trns[0] << 8) | trns[1], (trns[2] << 8) | trns[3], (trns[4] << 8) | trns[5])
+        if (color_type == 2 and trns and len(trns) >= 6)
+        else None
+    )
     out_i = 0
     for sy in range(0, h, step):
         row_base = sy * stride
         for sx in range(0, w, step):
             p = row_base + sx * bpp
             if color_type == 2:
-                rgb[out_i] = recon[p]
-                rgb[out_i + 1] = recon[p + 1]
-                rgb[out_i + 2] = recon[p + 2]
+                r, g, b = recon[p], recon[p + 1], recon[p + 2]
+                if trns_rgb is not None and (r, g, b) == trns_rgb:
+                    rgb[out_i] = rgb[out_i + 1] = rgb[out_i + 2] = 8
+                else:
+                    rgb[out_i], rgb[out_i + 1], rgb[out_i + 2] = r, g, b
             elif color_type == 6:
                 a = recon[p + 3]
                 rgb[out_i] = (recon[p] * a + 8 * (255 - a)) // 255
                 rgb[out_i + 1] = (recon[p + 1] * a + 8 * (255 - a)) // 255
                 rgb[out_i + 2] = (recon[p + 2] * a + 8 * (255 - a)) // 255
-            elif color_type in (0, 4):
+            elif color_type == 0:
                 v = recon[p]
+                if trns_gray is not None and v == trns_gray:
+                    v = 8
+                rgb[out_i] = rgb[out_i + 1] = rgb[out_i + 2] = v
+            elif color_type == 4:
+                a = recon[p + 1]
+                v = (recon[p] * a + 8 * (255 - a)) // 255
                 rgb[out_i] = rgb[out_i + 1] = rgb[out_i + 2] = v
             elif color_type == 3 and palette:
-                idx = recon[p] * 3
+                pi = recon[p]
+                idx = pi * 3
                 if idx + 2 < len(palette):
-                    rgb[out_i] = palette[idx]
-                    rgb[out_i + 1] = palette[idx + 1]
-                    rgb[out_i + 2] = palette[idx + 2]
+                    a = trns[pi] if (trns and pi < len(trns)) else 255
+                    if a == 255:
+                        rgb[out_i] = palette[idx]
+                        rgb[out_i + 1] = palette[idx + 1]
+                        rgb[out_i + 2] = palette[idx + 2]
+                    else:
+                        rgb[out_i] = (palette[idx] * a + 8 * (255 - a)) // 255
+                        rgb[out_i + 1] = (palette[idx + 1] * a + 8 * (255 - a)) // 255
+                        rgb[out_i + 2] = (palette[idx + 2] * a + 8 * (255 - a)) // 255
             out_i += 3
     return dw, dh, rgb
 
@@ -8403,10 +8462,14 @@ def _decode_png_rgb(data: bytes):
 def _decode_activity_image_rgb(data: Optional[bytes]):
     if not data or len(data) > 5 * 1024 * 1024:
         return None
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return _decode_png_rgb(data)
-    if data.startswith(b"\xff\xd8"):
-        return _decode_jpeg_dc_rgb(data)
+    try:
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return _decode_png_rgb(data)
+        if data.startswith(b"\xff\xd8"):
+            return _decode_jpeg_dc_rgb(data)
+    except Exception as exc:
+        print(f"[og] Cover image decode failed: {exc}")
+        return None
     return None
 
 
@@ -8800,14 +8863,14 @@ async def render_activity_og_image(req, env, activity_ref: str, fmt: str = "svg"
         )
     if fmt == "png":
         bg_rgb = None
-        img_url = payload["activity"].get("image_url") or ""
+        img_url = (payload["activity"].get("image_url") or "") if not is_head else ""
         if img_url:
-            raw_img = await _load_activity_image_bytes(env, req, img_url)
-            bg_rgb = _decode_activity_image_rgb(raw_img)
-            if bg_rgb is None and hasattr(js, "fetch"):
-                abs_img = _resolve_activity_image_url(img_url, _request_origin(req))
-                if abs_img and _is_safe_public_http_url(abs_img):
-                    try:
+            try:
+                raw_img = await _load_activity_image_bytes(env, req, img_url)
+                bg_rgb = _decode_activity_image_rgb(raw_img)
+                if bg_rgb is None and hasattr(js, "fetch"):
+                    abs_img = _resolve_activity_image_url(img_url, _request_origin(req))
+                    if abs_img and _is_safe_public_http_url(abs_img):
                         cf_resp = await js.fetch(
                             abs_img,
                             to_js(
@@ -8817,8 +8880,9 @@ async def render_activity_og_image(req, env, activity_ref: str, fmt: str = "svg"
                         )
                         if 200 <= int(getattr(cf_resp, "status", 0) or 0) < 300:
                             bg_rgb = _decode_activity_image_rgb(await _js_obj_to_bytes(cf_resp))
-                    except Exception:
-                        bg_rgb = None
+            except Exception as exc:
+                print(f"[og] Cover image load/decode failed for {activity_ref}: {exc}")
+                bg_rgb = None
         png_bytes = _build_activity_og_png(req, payload, bg_rgb=bg_rgb, prebaked_bg=(bg_rgb is None))
         headers = {
             "Content-Type": "image/png",
