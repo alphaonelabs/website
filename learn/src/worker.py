@@ -5890,13 +5890,99 @@ async def api_create_donation_checkout(req, env):
         return err("Could not create donation checkout", 500)
 
 
-async def serve_r2_media(path: str, env):
+async def _authorize_material_access(env, req, media_rel: str):
+    """Enforce material enrollment/download policy before serving R2 material objects."""
+    if not getattr(env, "DB", None):
+        return False, err("Material access verification unavailable", 503), "private, no-store"
+
+    auth_token = ""
+    if req is not None:
+        headers = getattr(req, "headers", None)
+        if headers:
+            auth_token = headers.get("Authorization") or ""
+        if not auth_token and getattr(req, "url", None):
+            params = parse_qs(urlparse(str(req.url)).query)
+            tok = (params.get("token") or [""])[0].strip()
+            if tok:
+                auth_token = f"Bearer {tok}"
+
+    jwt_secret = getattr(env, "JWT_SECRET", "")
+    user = verify_token(auth_token, jwt_secret) if (auth_token and jwt_secret) else None
+
+    try:
+        mat_row = await env.DB.prepare(
+            "SELECT m.id,m.activity_id,m.requires_enrollment,m.is_downloadable,a.host_id "
+            "FROM activity_materials m JOIN activities a ON a.id=m.activity_id "
+            "WHERE m.file_r2_key IN (?, ?) ORDER BY m.updated_at DESC LIMIT 1"
+        ).bind(media_rel, "media/" + media_rel).first()
+    except Exception as exc:
+        await capture_exception(exc, req, env, "serve_r2_media.material_lookup")
+        return False, err("Could not verify material access", 500), "private, no-store"
+
+    if not mat_row:
+        parts = media_rel.split("/")
+        act_ref = parts[1] if len(parts) == 3 else ""
+        if not user:
+            return False, err("Authentication required", 401), "private, no-store"
+        if user.get("role") == "admin":
+            return True, None, "private, no-store"
+        if act_ref:
+            act_row = await env.DB.prepare(
+                "SELECT host_id FROM activities WHERE id=? LIMIT 1"
+            ).bind(act_ref).first()
+            if act_row and getattr(act_row, "host_id", None) == user["id"]:
+                return True, None, "private, no-store"
+        return False, err("Material not found", 404), "private, no-store"
+
+    req_enr = int(getattr(mat_row, "requires_enrollment", 1) or 0)
+    dl_ok = int(getattr(mat_row, "is_downloadable", 1) or 0)
+    if req_enr == 0 and dl_ok != 0:
+        return True, None, "public, max-age=300"
+
+    if not user:
+        return False, err("Authentication required to access this material", 401), "private, no-store"
+
+    is_privileged = (getattr(mat_row, "host_id", None) == user["id"]) or (user.get("role") == "admin")
+    if is_privileged:
+        return True, None, "private, no-store"
+
+    if dl_ok == 0:
+        return False, err("Download is disabled for this material", 403), "private, no-store"
+
+    enr = await env.DB.prepare(
+        "SELECT id FROM enrollments WHERE activity_id=? AND user_id=? AND status='active' LIMIT 1"
+    ).bind(mat_row.activity_id, user["id"]).first()
+    if not enr:
+        return False, err("Enrollment required to access this material", 403), "private, no-store"
+    return True, None, "private, no-store"
+
+
+async def api_download_material(material_id: str, req, env):
+    """GET /api/materials/:id/download — authenticated material download endpoint."""
+    if not material_id:
+        return err("Material not found", 404)
+    row = await env.DB.prepare(
+        "SELECT file_r2_key FROM activity_materials WHERE id=? LIMIT 1"
+    ).bind(material_id).first()
+    if not row or not getattr(row, "file_r2_key", None):
+        return err("Material not found", 404)
+    r2_key = str(row.file_r2_key).lstrip("/")
+    return await serve_r2_media(f"/media/{r2_key}", env, req)
+
+
+async def serve_r2_media(path: str, env, req=None):
     bucket = getattr(env, "MY_BUCKET", None)
     if not bucket:
         return err("Media bucket is not configured", 500)
     key = path.lstrip("/")
     if not key or ".." in key or "\\" in key or "\x00" in key:
         return err("Invalid media path", 400)
+    media_rel = key[len("media/"):] if key.startswith("media/") else key
+    cache_control = "public, max-age=31536000, immutable"
+    if media_rel.startswith("materials/"):
+        allowed, auth_err, cache_control = await _authorize_material_access(env, req, media_rel)
+        if not allowed:
+            return auth_err
     try:
         obj = await bucket.get(key)
         if not obj and key.startswith("media/"):
@@ -5907,7 +5993,7 @@ async def serve_r2_media(path: str, env):
     if not obj:
         return err("Media not found", 404)
     headers = {
-        "Cache-Control": "public, max-age=31536000, immutable",
+        "Cache-Control": cache_control,
         "X-Content-Type-Options": "nosniff",
     }
     http_meta = getattr(obj, "http_metadata", None) or getattr(obj, "httpMetadata", None)
@@ -8999,6 +9085,7 @@ def _get_r2_presign_config(env):
         "access_key": access_key,
         "secret_key": secret_key,
         "endpoint": endpoint,
+        "origin": f"{parsed.scheme}://{parsed.netloc}",
         "host": parsed.netloc,
         "base_path": parsed.path.rstrip("/"),
         "bucket_name": bucket_name,
@@ -9010,6 +9097,7 @@ def _generate_r2_presigned_put_url(
     cfg: Dict[str, str],
     r2_key: str,
     content_type: str,
+    content_length: int,
     expires_in: int = _PRESIGNED_UPLOAD_DEFAULT_EXPIRES,
     now: Optional[datetime.datetime] = None,
 ):
@@ -9033,14 +9121,18 @@ def _generate_r2_presigned_put_url(
         ("X-Amz-Credential", f"{cfg['access_key']}/{credential_scope}"),
         ("X-Amz-Date", amz_date),
         ("X-Amz-Expires", str(expires_in)),
-        ("X-Amz-SignedHeaders", "content-type;host"),
+        ("X-Amz-SignedHeaders", "content-length;content-type;host"),
     ]
     canonical_querystring = "&".join(
         f"{quote(k, safe='-_.~')}={quote(v, safe='-_.~')}"
         for k, v in sorted(query_params, key=lambda kv: kv[0])
     )
-    canonical_headers = f"content-type:{content_type}\nhost:{cfg['host']}\n"
-    signed_headers = "content-type;host"
+    canonical_headers = (
+        f"content-length:{int(content_length)}\n"
+        f"content-type:{content_type}\n"
+        f"host:{cfg['host']}\n"
+    )
+    signed_headers = "content-length;content-type;host"
     canonical_request = "\n".join([
         "PUT",
         canonical_uri,
@@ -9062,8 +9154,10 @@ def _generate_r2_presigned_put_url(
     k_signing = _aws_sigv4_sign(k_service, "aws4_request")
     signature = _hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
 
+    endpoint_parsed = urlparse(cfg["endpoint"])
+    origin = cfg.get("origin") or f"{endpoint_parsed.scheme}://{endpoint_parsed.netloc}"
     upload_url = (
-        f"{cfg['endpoint'].rstrip('/')}{canonical_uri}"
+        f"{origin}{canonical_uri}"
         f"?{canonical_querystring}&X-Amz-Signature={signature}"
     )
     return upload_url, expires_at
@@ -9088,11 +9182,13 @@ async def api_create_presigned_upload_url(req, env):
     if content_type not in policy["mime_to_ext"]:
         return err(f"Unsupported content_type for {purpose}", 400)
 
-    _, size_err = _parse_optional_positive_int(
+    size_bytes, size_err = _parse_optional_positive_int(
         body.get("size_bytes"), "size_bytes", policy["max_bytes"]
     )
     if size_err:
         return size_err
+    if size_bytes is None:
+        return err("size_bytes is required", 400)
 
     raw_exp = body.get("expires_in")
     if raw_exp is None or raw_exp == "":
@@ -9131,6 +9227,12 @@ async def api_create_presigned_upload_url(req, env):
         )
         if key_err:
             return key_err
+        bucket = getattr(env, "MY_BUCKET", None) or getattr(env, "R2", None)
+        head_fn = getattr(bucket, "head", None) if bucket is not None else None
+        if callable(head_fn):
+            head_res = head_fn(r2_key)
+            if inspect.isawaitable(head_res) and await head_res:
+                return err("An object already exists at this bucket path", 409)
     else:
         ext = policy["mime_to_ext"][content_type]
         owner_id = user["id"] if purpose == "avatar" else act_id
@@ -9141,9 +9243,12 @@ async def api_create_presigned_upload_url(req, env):
     if not cfg:
         return err("Direct R2 upload is not configured", 503)
 
-    upload_url, expires_at = _generate_r2_presigned_put_url(cfg, r2_key, content_type, expires_in)
+    upload_url, expires_at = _generate_r2_presigned_put_url(
+        cfg, r2_key, content_type, size_bytes, expires_in
+    )
     r2_public_url = _env_str(env, "R2_PUBLIC_URL").rstrip("/")
-    public_url = f"{r2_public_url}/{r2_key}" if r2_public_url else f"/media/{r2_key}"
+    is_public = purpose == "avatar"
+    public_url = f"{r2_public_url}/{r2_key}" if (r2_public_url and is_public) else f"/media/{r2_key}"
 
     return ok({
         "upload_url": upload_url,
@@ -9152,6 +9257,7 @@ async def api_create_presigned_upload_url(req, env):
         "r2_key": r2_key,
         "public_url": public_url,
         "purpose": purpose,
+        "size_bytes": size_bytes,
         "expires_in": expires_in,
         "expires_at": expires_at,
         "max_size_bytes": policy["max_bytes"],
@@ -9220,20 +9326,31 @@ async def api_complete_upload(req, env):
         content_type = policy["ext_to_mime"][ext]
 
     bucket = getattr(env, "MY_BUCKET", None) or getattr(env, "R2", None)
-    if bucket is not None and callable(getattr(bucket, "head", None)):
-        head_res = bucket.head(r2_key)
-        if inspect.isawaitable(head_res):
-            obj = await head_res
-            if not obj:
-                return err("Uploaded object not found in storage", 404)
-            obj_size = getattr(obj, "size", None)
-            if isinstance(obj_size, (int, float)) and not isinstance(obj_size, bool):
-                if obj_size <= 0 or obj_size > policy["max_bytes"]:
-                    return err(
-                        f"Uploaded file exceeds maximum allowed size of {policy['max_bytes']} bytes",
-                        400,
-                    )
-                size_bytes = int(obj_size)
+    head_fn = getattr(bucket, "head", None) if bucket is not None else None
+    if not callable(head_fn):
+        return err("Media bucket is not configured for upload verification", 503)
+    try:
+        head_res = head_fn(r2_key)
+        if not inspect.isawaitable(head_res):
+            return err("Storage verification failed: invalid bucket response", 500)
+        obj = await head_res
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_complete_upload.head")
+        return err("Failed to verify uploaded object in storage", 500)
+    if not obj:
+        return err("Uploaded object not found in storage", 404)
+    obj_size = getattr(obj, "size", None)
+    if isinstance(obj_size, (int, float)) and not isinstance(obj_size, bool):
+        if obj_size <= 0 or obj_size > policy["max_bytes"]:
+            return err(
+                f"Uploaded file exceeds maximum allowed size of {policy['max_bytes']} bytes",
+                400,
+            )
+        if size_bytes is not None and int(obj_size) != size_bytes:
+            return err("Uploaded file size does not match declared size_bytes", 400)
+        size_bytes = int(obj_size)
+    elif size_bytes is None:
+        return err("Could not verify uploaded object size", 400)
 
     r2_public_url = _env_str(env, "R2_PUBLIC_URL").rstrip("/")
     public_url = f"{r2_public_url}/{r2_key}" if r2_public_url else f"/media/{r2_key}"
@@ -9271,6 +9388,8 @@ async def api_complete_upload(req, env):
 
     is_downloadable = 1 if body.get("is_downloadable", True) else 0
     requires_enrollment = 1 if body.get("requires_enrollment", True) else 0
+    if requires_enrollment == 1 or is_downloadable == 0:
+        public_url = f"/media/{r2_key}"
     due_date = str(body.get("due_date") or "").strip()[:40] or None
     metadata_json = json.dumps({
         "content_type": content_type,
@@ -9488,7 +9607,7 @@ async def _dispatch(request, env):
         return Response("", status=302, headers={"Location": location, **_CORS})
 
     if path.startswith("/media/") and method == "GET":
-        return await serve_r2_media(path, env)
+        return await serve_r2_media(path, env, request)
 
     m_classroom = re.fullmatch(r"/api/classroom/([A-Za-z0-9_-]+)", path)
     if m_classroom:
@@ -9600,6 +9719,10 @@ async def _dispatch(request, env):
 
         if path == "/api/uploads/complete" and method == "POST":
             return await api_complete_upload(request, env)
+
+        m_mat_dl = re.fullmatch(r"/api/materials/([A-Za-z0-9_-]+)/download", path)
+        if m_mat_dl and method == "GET":
+            return await api_download_material(m_mat_dl.group(1), request, env)
 
         if path == "/api/profile/password" and method == "POST":
             return await api_change_password(request, env)

@@ -471,6 +471,12 @@ class TestPresignedUploadUrls:
 
     async def test_size_and_expiry_validation(self):
         env = _r2_presign_env()
+        r_missing_size = await worker.api_create_presigned_upload_url(
+            self._req({"purpose": "avatar", "content_type": "image/png"}),
+            env,
+        )
+        assert r_missing_size.status == 400
+
         r_big = await worker.api_create_presigned_upload_url(
             self._req({"purpose": "avatar", "content_type": "image/png", "size_bytes": 11 * 1024 * 1024}),
             env,
@@ -484,7 +490,7 @@ class TestPresignedUploadUrls:
         assert r_zero.status == 400
 
         r_exp = await worker.api_create_presigned_upload_url(
-            self._req({"purpose": "avatar", "content_type": "image/png", "expires_in": 3600}),
+            self._req({"purpose": "avatar", "content_type": "image/png", "size_bytes": 1024, "expires_in": 3600}),
             env,
         )
         assert r_exp.status == 400
@@ -498,6 +504,7 @@ class TestPresignedUploadUrls:
         d = _parse(r)["data"]
         assert d["method"] == "PUT"
         assert d["headers"] == {"Content-Type": "image/webp"}
+        assert d["size_bytes"] == 4 * 1024 * 1024
         assert d["r2_key"].startswith("avatars/uid-alice/")
         assert d["r2_key"].endswith(".webp")
         assert d["public_url"] == f"https://pub-cdn.r2.dev/{d['r2_key']}"
@@ -509,8 +516,21 @@ class TestPresignedUploadUrls:
         assert parsed.path == f"/alphaonelabs-production/{d['r2_key']}"
         assert qs["X-Amz-Algorithm"] == ["AWS4-HMAC-SHA256"]
         assert qs["X-Amz-Expires"] == ["300"]
-        assert qs["X-Amz-SignedHeaders"] == ["content-type;host"]
+        assert qs["X-Amz-SignedHeaders"] == ["content-length;content-type;host"]
         assert len(qs["X-Amz-Signature"][0]) == 64
+
+    async def test_endpoint_with_base_path_not_duplicated(self):
+        from urllib.parse import urlparse
+        env = _r2_presign_env()
+        env.R2_S3_ENDPOINT = "https://storage.example/gateway"
+        req = self._req({"purpose": "avatar", "content_type": "image/png", "size_bytes": 2048})
+        r = await worker._dispatch(req, env)
+        assert r.status == 200
+        upload_url = _parse(r)["data"]["upload_url"]
+        parsed = urlparse(upload_url)
+        assert parsed.netloc == "storage.example"
+        assert parsed.path.startswith("/gateway/alphaonelabs-production/avatars/")
+        assert "/gateway/gateway/" not in parsed.path
 
     def test_sigv4_signature_matches_reference(self):
         import datetime
@@ -522,6 +542,7 @@ class TestPresignedUploadUrls:
             "access_key": "AKIA_KEY",
             "secret_key": "SECRET_KEY",
             "endpoint": "https://acct1.r2.cloudflarestorage.com",
+            "origin": "https://acct1.r2.cloudflarestorage.com",
             "host": "acct1.r2.cloudflarestorage.com",
             "base_path": "",
             "bucket_name": "my-bucket",
@@ -529,7 +550,7 @@ class TestPresignedUploadUrls:
         }
         fixed_now = datetime.datetime(2026, 12, 20, 1, 0, 0, tzinfo=datetime.timezone.utc)
         url, expires_at = worker._generate_r2_presigned_put_url(
-            cfg, "avatars/u1/pic.png", "image/png", 300, now=fixed_now
+            cfg, "avatars/u1/pic.png", "image/png", 4096, 300, now=fixed_now
         )
         assert expires_at == "2026-12-20T01:05:00Z"
 
@@ -539,13 +560,13 @@ class TestPresignedUploadUrls:
             f"&X-Amz-Credential={quote('AKIA_KEY/' + scope, safe='-_.~')}"
             "&X-Amz-Date=20261220T010000Z"
             "&X-Amz-Expires=300"
-            f"&X-Amz-SignedHeaders={quote('content-type;host', safe='-_.~')}"
+            f"&X-Amz-SignedHeaders={quote('content-length;content-type;host', safe='-_.~')}"
         )
         canon = (
             "PUT\n/my-bucket/avatars/u1/pic.png\n"
             f"{qs}\n"
-            "content-type:image/png\nhost:acct1.r2.cloudflarestorage.com\n\n"
-            "content-type;host\nUNSIGNED-PAYLOAD"
+            "content-length:4096\ncontent-type:image/png\nhost:acct1.r2.cloudflarestorage.com\n\n"
+            "content-length;content-type;host\nUNSIGNED-PAYLOAD"
         )
         sts = (
             "AWS4-HMAC-SHA256\n20261220T010000Z\n"
@@ -566,6 +587,7 @@ class TestPresignedUploadUrls:
             self._req({
                 "purpose": "avatar",
                 "content_type": "image/png",
+                "size_bytes": 1024,
                 "r2_key": "avatars/uid-bob/avatar.png",
             }),
             env,
@@ -577,6 +599,7 @@ class TestPresignedUploadUrls:
             self._req({
                 "purpose": "avatar",
                 "content_type": "image/png",
+                "size_bytes": 1024,
                 "r2_key": "materials/uid-alice/avatar.png",
             }),
             env,
@@ -588,6 +611,7 @@ class TestPresignedUploadUrls:
             self._req({
                 "purpose": "avatar",
                 "content_type": "image/png",
+                "size_bytes": 1024,
                 "r2_key": "avatars/uid-alice/../uid-bob/avatar.png",
             }),
             env,
@@ -599,6 +623,7 @@ class TestPresignedUploadUrls:
             self._req({
                 "purpose": "avatar",
                 "content_type": "image/png",
+                "size_bytes": 1024,
                 "r2_key": "/avatars/uid-alice/avatar.png",
             }),
             env,
@@ -610,6 +635,7 @@ class TestPresignedUploadUrls:
             self._req({
                 "purpose": "avatar",
                 "content_type": "image/png",
+                "size_bytes": 1024,
                 "r2_key": "avatars/uid-alice/avatar.jpg",
             }),
             env,
@@ -621,6 +647,7 @@ class TestPresignedUploadUrls:
             self._req({
                 "purpose": "avatar",
                 "content_type": "image/webp",
+                "size_bytes": 1024,
                 "r2_key": "avatars/uid-alice/custom-1.webp",
             }),
             env,
@@ -634,7 +661,7 @@ class TestPresignedUploadUrls:
         env_other = _r2_presign_env(db=MockDB([make_stmt(first=act_row)]))
         r_forbidden = await worker.api_create_presigned_upload_url(
             self._req(
-                {"purpose": "material", "activity_id": "act-1", "content_type": "application/pdf"},
+                {"purpose": "material", "activity_id": "act-1", "content_type": "application/pdf", "size_bytes": 1024},
                 headers=_auth(uid="uid-bob", username="bob"),
             ),
             env_other,
@@ -648,6 +675,7 @@ class TestPresignedUploadUrls:
                 "purpose": "material",
                 "activity_id": "act-1",
                 "content_type": "application/pdf",
+                "size_bytes": 1024,
                 "r2_key": "materials/act-other/syllabus.pdf",
             }),
             env_cross,
@@ -694,6 +722,30 @@ class TestCompleteUpload:
         )
         assert r_cross.status == 403
 
+        # Missing bucket returns 503 instead of recording unverified upload
+        env.MY_BUCKET = None
+        env.R2 = None
+        r_no_bucket = await worker.api_complete_upload(
+            self._req({"purpose": "avatar", "r2_key": "avatars/uid-alice/a.png"}),
+            env,
+        )
+        assert r_no_bucket.status == 503
+
+        # Non-callable head returns 503; non-awaitable head returns 500
+        env.MY_BUCKET = MagicMock(head="not-callable")
+        r_bad_head = await worker.api_complete_upload(
+            self._req({"purpose": "avatar", "r2_key": "avatars/uid-alice/a.png"}),
+            env,
+        )
+        assert r_bad_head.status == 503
+
+        env.MY_BUCKET = MagicMock(head=lambda _k: "sync-value")
+        r_sync_head = await worker.api_complete_upload(
+            self._req({"purpose": "avatar", "r2_key": "avatars/uid-alice/a.png"}),
+            env,
+        )
+        assert r_sync_head.status == 500
+
         mock_bucket = MagicMock()
         mock_bucket.head = AsyncMock(return_value=None)
         env.MY_BUCKET = mock_bucket
@@ -705,7 +757,8 @@ class TestCompleteUpload:
 
     async def test_completes_avatar_upload_and_records_profile(self):
         from unittest.mock import AsyncMock, MagicMock
-        env = make_env(db=MockDB([*_ensure_profile_stmts(), make_stmt()]))
+        update_stmt = make_stmt()
+        env = make_env(db=MockDB([*_ensure_profile_stmts(), update_stmt]))
         mock_bucket = MagicMock()
         mock_bucket.head = AsyncMock(return_value=MockRow(size=204800))
         env.MY_BUCKET = mock_bucket
@@ -724,14 +777,22 @@ class TestCompleteUpload:
         d = _parse(r)["data"]
         assert d["r2_key"] == "avatars/uid-alice/highres.png"
         assert d["avatar_url"] == "https://pub-cdn.r2.dev/avatars/uid-alice/highres.png"
+        update_stmt.bind.return_value.run.assert_awaited_once()
+        update_stmt.bind.assert_called_once_with(
+            "https://pub-cdn.r2.dev/avatars/uid-alice/highres.png",
+            "avatars/uid-alice/highres.png",
+            "uid-alice",
+        )
 
     async def test_completes_material_upload_and_records_db_row(self):
         from unittest.mock import AsyncMock, MagicMock
         act_row = MockRow(id="act-1", title="Python 101", host_id="uid-alice")
-        env = make_env(db=MockDB([make_stmt(first=act_row), make_stmt()]))
+        insert_stmt = make_stmt()
+        env = make_env(db=MockDB([make_stmt(first=act_row), insert_stmt]))
         mock_bucket = MagicMock()
         mock_bucket.head = AsyncMock(return_value=MockRow(size=12 * 1024 * 1024))
         env.MY_BUCKET = mock_bucket
+        env.R2_PUBLIC_URL = "https://pub-cdn.r2.dev"
 
         r = await worker._dispatch(
             self._req({
@@ -750,8 +811,16 @@ class TestCompleteUpload:
         assert mat["title"] == "Week 1 Slides"
         assert mat["material_type"] == "pdf"
         assert mat["file_r2_key"] == "materials/act-1/slides.pdf"
+        # Restricted materials never leak public CDN URL; served through authenticated Worker route
         assert mat["file_url"] == "/media/materials/act-1/slides.pdf"
         assert mat["size_bytes"] == 12 * 1024 * 1024
+        insert_stmt.bind.return_value.run.assert_awaited_once()
+        bind_args = insert_stmt.bind.call_args.args
+        assert bind_args[1] == "act-1"
+        assert bind_args[3] == "Week 1 Slides"
+        assert bind_args[5] == "pdf"
+        assert bind_args[6] == "/media/materials/act-1/slides.pdf"
+        assert bind_args[7] == "materials/act-1/slides.pdf"
 
     async def test_serve_r2_media_resolves_presigned_key(self):
         from unittest.mock import AsyncMock, MagicMock
@@ -769,3 +838,87 @@ class TestCompleteUpload:
         assert r_ok.headers["Content-Type"] == "image/png"
         assert r_ok.headers["X-Content-Type-Options"] == "nosniff"
         assert r_ok.body == b"PNGDATA"
+
+    async def test_restricted_material_requires_enrollment_or_host(self):
+        from unittest.mock import AsyncMock, MagicMock
+
+        mat_row = MockRow(
+            id="mat-1",
+            activity_id="act-1",
+            requires_enrollment=1,
+            is_downloadable=1,
+            host_id="uid-alice",
+            file_r2_key="materials/act-1/slides.pdf",
+        )
+        pdf_obj = MockRow(body=b"%PDF-1.4", http_metadata=MockRow(contentType="application/pdf"))
+
+        # Anonymous request blocked before bucket read
+        env_anon = make_env(db=MockDB([make_stmt(first=mat_row)]))
+        env_anon.MY_BUCKET = MagicMock(get=AsyncMock(return_value=pdf_obj))
+        r_anon = await worker._dispatch(
+            MockRequest(method="GET", url="https://learn.alphaonelabs.com/media/materials/act-1/slides.pdf"),
+            env_anon,
+        )
+        assert r_anon.status == 401
+        env_anon.MY_BUCKET.get.assert_not_awaited()
+
+        # Non-enrolled authenticated user blocked
+        env_other = make_env(db=MockDB([make_stmt(first=mat_row), make_stmt(first=None)]))
+        env_other.MY_BUCKET = MagicMock(get=AsyncMock(return_value=pdf_obj))
+        r_other = await worker._dispatch(
+            MockRequest(
+                method="GET",
+                url="https://learn.alphaonelabs.com/media/materials/act-1/slides.pdf",
+                headers=_auth(uid="uid-bob", username="bob"),
+            ),
+            env_other,
+        )
+        assert r_other.status == 403
+        env_other.MY_BUCKET.get.assert_not_awaited()
+
+        # Enrolled student succeeds via /media/ and /api/materials/:id/download with private no-store cache
+        env_enrolled = make_env(db=MockDB([make_stmt(first=mat_row), make_stmt(first=MockRow(id="enr-1"))]))
+        env_enrolled.MY_BUCKET = MagicMock(get=AsyncMock(side_effect=[None, pdf_obj]))
+        r_enrolled = await worker._dispatch(
+            MockRequest(
+                method="GET",
+                url="https://learn.alphaonelabs.com/media/materials/act-1/slides.pdf",
+                headers=_auth(uid="uid-bob", username="bob"),
+            ),
+            env_enrolled,
+        )
+        assert r_enrolled.status == 200
+        assert r_enrolled.headers["Cache-Control"] == "private, no-store"
+        assert r_enrolled.body == b"%PDF-1.4"
+
+        env_dl = make_env(
+            db=MockDB([make_stmt(first=mat_row), make_stmt(first=mat_row), make_stmt(first=MockRow(id="enr-1"))])
+        )
+        env_dl.MY_BUCKET = MagicMock(get=AsyncMock(side_effect=[None, pdf_obj]))
+        r_dl = await worker._dispatch(
+            MockRequest(
+                method="GET",
+                url="https://learn.alphaonelabs.com/api/materials/mat-1/download",
+                headers=_auth(uid="uid-bob", username="bob"),
+            ),
+            env_dl,
+        )
+        assert r_dl.status == 200
+        assert r_dl.body == b"%PDF-1.4"
+
+        # Explicitly public material stays accessible anonymously
+        pub_row = MockRow(
+            id="mat-pub",
+            activity_id="act-1",
+            requires_enrollment=0,
+            is_downloadable=1,
+            host_id="uid-alice",
+        )
+        env_pub = make_env(db=MockDB([make_stmt(first=pub_row)]))
+        env_pub.MY_BUCKET = MagicMock(get=AsyncMock(side_effect=[None, pdf_obj]))
+        r_pub = await worker._dispatch(
+            MockRequest(method="GET", url="https://learn.alphaonelabs.com/media/materials/act-1/slides.pdf"),
+            env_pub,
+        )
+        assert r_pub.status == 200
+        assert r_pub.body == b"%PDF-1.4"
