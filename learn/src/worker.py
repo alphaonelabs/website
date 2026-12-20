@@ -7151,7 +7151,15 @@ def _request_origin(req) -> str:
     if req and getattr(req, "url", None):
         parsed = urlparse(str(req.url))
         if parsed.scheme in ("http", "https") and parsed.hostname:
-            return f"{parsed.scheme}://{parsed.netloc}"
+            scheme = parsed.scheme
+            if scheme == "http" and getattr(req, "headers", None):
+                try:
+                    xf_proto = str(req.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+                except Exception:
+                    xf_proto = ""
+                if xf_proto == "https":
+                    scheme = "https"
+            return f"{scheme}://{parsed.netloc}"
     return "https://learn.alphaonelabs.com"
 
 
