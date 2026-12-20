@@ -7234,8 +7234,29 @@ def _activity_social_details(req, payload: Optional[Dict[str, Any]]) -> Dict[str
     canonical_ref = str(act.get("slug") or act.get("id") or "").strip()
     encoded_ref = quote(canonical_ref, safe="") if canonical_ref else ""
     canonical_url = f"{origin}/activity/{encoded_ref}" if encoded_ref else f"{origin}/activity"
-    banner_svg_url = f"{origin}/activity/{encoded_ref}/og-image.svg" if encoded_ref else f"{origin}/images/logo.png"
-    banner_png_url = f"{origin}/activity/{encoded_ref}/og-image.png" if encoded_ref else f"{origin}/images/logo.png"
+    ver_payload = "|".join([
+        "v2",
+        raw_title,
+        clean_desc,
+        host_name,
+        str(act.get("image_url") or ""),
+        str(act.get("type") or ""),
+        str(act.get("format") or ""),
+        str(act.get("price_cents") or 0),
+        str(act.get("price_currency") or ""),
+        str(act.get("updated_at") or ""),
+    ])
+    ver_tag = hashlib.sha256(ver_payload.encode("utf-8")).hexdigest()[:8]
+    banner_svg_url = (
+        f"{origin}/activity/{encoded_ref}/og-image.svg?v={ver_tag}"
+        if encoded_ref
+        else f"{origin}/images/logo.png"
+    )
+    banner_png_url = (
+        f"{origin}/activity/{encoded_ref}/og-image.png?v={ver_tag}"
+        if encoded_ref
+        else f"{origin}/images/logo.png"
+    )
     course_image_url = _resolve_activity_image_url(act.get("image_url"), origin)
     use_png_banner = bool(encoded_ref) and _png_atlas_supports_text("d64", raw_title.upper())
     if not encoded_ref:

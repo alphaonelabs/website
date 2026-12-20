@@ -106,12 +106,12 @@ class TestActivityOpenGraphSSR:
         assert '<link rel="canonical" href="https://learn.alphaonelabs.com/activity/python-for-beginners" />' in body
         assert '<meta property="og:title" content="Python for Beginners - Alpha One Labs" />' in body
         assert '<meta property="og:description" content="Hosted by Alice Chen · Learn Python from scratch with hands-on labs." />' in body
-        assert '<meta property="og:image" content="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.png" />' in body
+        assert '<meta property="og:image" content="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.png?v=' in body
         assert '<meta property="og:image:type" content="image/png" />' in body
         assert '<meta name="twitter:card" content="summary_large_image" />' in body
         assert '<meta name="twitter:title" content="Python for Beginners - Alpha One Labs" />' in body
         assert '<meta name="twitter:description" content="Hosted by Alice Chen · Learn Python from scratch with hands-on labs." />' in body
-        assert '<meta name="twitter:image" content="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.png" />' in body
+        assert '<meta name="twitter:image" content="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.png?v=' in body
         assert '<meta name="author" content="Alice Chen" />' in body
         assert 'id="server-activity-detail-data"' in body
         # Context cache prevents duplicate D1 queries across activity_meta, activity_social_meta, activity_detail_json
@@ -131,8 +131,8 @@ class TestActivityOpenGraphSSR:
 
         assert resp.status == 200
         body = resp.body
-        assert '<meta property="og:image" content="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.png" />' in body
-        assert '<meta name="twitter:image" content="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.png" />' in body
+        assert '<meta property="og:image" content="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.png?v=' in body
+        assert '<meta name="twitter:image" content="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.png?v=' in body
         assert '<meta property="og:image:type" content="image/png" />' in body
 
     async def test_query_slug_route_injects_dynamic_meta(self):
@@ -158,7 +158,7 @@ class TestActivityOpenGraphSSR:
         body = resp.body
         assert '<meta property="og:title" content="JS Meetup - Alpha One Labs" />' in body
         assert '<meta property="og:url" content="http://127.0.0.1:8787/activity/js-meetup" />' in body
-        assert '<meta property="og:image" content="http://127.0.0.1:8787/activity/js-meetup/og-image.png" />' in body
+        assert '<meta property="og:image" content="http://127.0.0.1:8787/activity/js-meetup/og-image.png?v=' in body
 
     async def test_not_found_activity_renders_safe_fallback_meta(self):
         worker._STATIC_TEXT_CACHE.clear()
@@ -201,7 +201,7 @@ class TestActivityOpenGraphSSR:
         assert "&quot;Python&quot; &lt;Fast&gt;" in head_html
         assert "<Fast>" not in head_html
         assert "javascript:alert(1)" not in head_html
-        assert '<meta property="og:image" content="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.svg" />' in head_html
+        assert '<meta property="og:image" content="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.svg?v=' in head_html
         json_block = body.split('id="server-activity-detail-data" type="application/json">', 1)[1].split("</script>", 1)[0]
         assert "{\\u0025 evil %}" in json_block
         assert "{\\u007b secrets }}" in json_block
@@ -381,7 +381,7 @@ class TestActivityOgBannerSvg:
             env_a,
         )
         assert html_resp.status == 200
-        assert '<meta property="og:image" content="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.png" />' in html_resp.body
+        assert '<meta property="og:image" content="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.png?v=' in html_resp.body
 
         # Re-seed mock DB for PNG render
         db_accented_png = await _activity_db(title="José’s Café", host_name="María")
@@ -407,7 +407,7 @@ class TestActivityOgBannerSvg:
             env_cjk,
         )
         assert html_resp.status == 200
-        assert '<meta property="og:image" content="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.svg" />' in html_resp.body
+        assert '<meta property="og:image" content="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.svg?v=' in html_resp.body
         assert '<meta property="og:image:type" content="image/svg+xml" />' in html_resp.body
 
         svg_resp = await worker._dispatch(
@@ -447,7 +447,7 @@ class TestActivityOgBannerSvg:
             MockRequest(method="GET", url="https://learn.alphaonelabs.com/activity/python-for-beginners"),
             env_cjk_svg,
         )
-        assert '<meta property="og:image" content="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.svg" />' in resp_svg_meta.body
+        assert '<meta property="og:image" content="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.svg?v=' in resp_svg_meta.body
 
     async def test_png_decoder_bounds_decompression_and_handles_transparency_and_bad_jpeg(self):
         import struct
