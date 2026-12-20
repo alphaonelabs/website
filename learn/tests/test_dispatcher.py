@@ -6,6 +6,7 @@ unknown API paths (404), and static-file serving.
 """
 
 import json
+import xml.etree.ElementTree as ET
 from unittest.mock import AsyncMock
 
 import pytest
@@ -350,3 +351,155 @@ class TestStudyGroupRedirection:
         r = await worker._dispatch(req, env)
         assert r.status == 302
         assert r.headers.get("Location") == "http://localhost/activity/my-awesome-group"
+
+
+# ---------------------------------------------------------------------------
+# SEO: /sitemap.xml and /robots.txt
+# ---------------------------------------------------------------------------
+
+_SITEMAP_NS = {"sm": "http://www.sitemaps.org/schemas/sitemap/0.9"}
+
+
+class TestSeoSitemapAndRobots:
+    async def test_sitemap_xml_includes_active_activity_slugs_and_static_pages(self):
+        rows = [
+            MockRow(
+                id="act-1",
+                slug="python-beginners",
+                status="published",
+                invite_only=0,
+                created_at="2026-04-05 12:30:00",
+            ),
+            MockRow(
+                id="act-2",
+                slug="ml-waitlist",
+                status="waitlist",
+                invite_only=0,
+                created_at="2026-05-01T09:15:00Z",
+            ),
+            MockRow(
+                id="act-3",
+                slug="",
+                status="published",
+                invite_only=0,
+                created_at="2026-05-02",
+            ),
+            MockRow(
+                id="act-draft",
+                slug="hidden-draft",
+                status="draft",
+                invite_only=0,
+                created_at="2026-05-03",
+            ),
+            MockRow(
+                id="act-archived",
+                slug="old-archived",
+                status="archived",
+                invite_only=0,
+                created_at="2026-05-03",
+            ),
+            MockRow(
+                id="act-invite",
+                slug="invite-only-club",
+                status="published",
+                invite_only=1,
+                created_at="2026-05-03",
+            ),
+        ]
+        env = make_env(db=MockDB([make_stmt(all_results=rows)]))
+        req = MockRequest(method="GET", url="https://learn.alphaonelabs.com/sitemap.xml")
+        r = await worker._dispatch(req, env)
+
+        assert r.status == 200
+        assert "application/xml" in r.headers.get("Content-Type", "")
+
+        root = ET.fromstring(r.body)
+        assert root.tag == "{http://www.sitemaps.org/schemas/sitemap/0.9}urlset"
+
+        urls = {}
+        for url_el in root.findall("sm:url", _SITEMAP_NS):
+            loc = url_el.findtext("sm:loc", default="", namespaces=_SITEMAP_NS)
+            lastmod = url_el.findtext("sm:lastmod", default="", namespaces=_SITEMAP_NS)
+            changefreq = url_el.findtext("sm:changefreq", default="", namespaces=_SITEMAP_NS)
+            assert loc
+            assert lastmod
+            assert changefreq
+            urls[loc] = (lastmod, changefreq)
+
+        assert "https://learn.alphaonelabs.com/" in urls
+        assert "https://learn.alphaonelabs.com/activity" in urls
+        assert "https://learn.alphaonelabs.com/blog" in urls
+        assert "https://learn.alphaonelabs.com/forum" in urls
+
+        assert urls["https://learn.alphaonelabs.com/activity/python-beginners"] == ("2026-04-05", "weekly")
+        assert urls["https://learn.alphaonelabs.com/activity/ml-waitlist"] == ("2026-05-01", "weekly")
+        assert urls["https://learn.alphaonelabs.com/activity/act-3"] == ("2026-05-02", "weekly")
+
+        assert "https://learn.alphaonelabs.com/activity/hidden-draft" not in urls
+        assert "https://learn.alphaonelabs.com/activity/old-archived" not in urls
+        assert "https://learn.alphaonelabs.com/activity/invite-only-club" not in urls
+        assert "https://learn.alphaonelabs.com/dashboard" not in urls
+        assert "https://learn.alphaonelabs.com/profile" not in urls
+
+    async def test_sitemap_xml_escapes_special_slug_characters(self):
+        rows = [
+            MockRow(
+                id="act-special",
+                slug="c++ & python",
+                status="published",
+                invite_only=0,
+                created_at="",
+            ),
+        ]
+        env = make_env(db=MockDB([make_stmt(all_results=rows)]))
+        req = MockRequest(method="GET", url="http://localhost/sitemap.xml")
+        r = await worker._dispatch(req, env)
+
+        assert r.status == 200
+        root = ET.fromstring(r.body)
+        locs = [el.findtext("sm:loc", default="", namespaces=_SITEMAP_NS) for el in root.findall("sm:url", _SITEMAP_NS)]
+        assert "http://localhost/activity/c%2B%2B%20%26%20python" in locs
+
+    async def test_sitemap_xml_degrades_gracefully_without_activities_table(self):
+        stmt = make_stmt()
+        stmt.all = AsyncMock(side_effect=Exception("no such table: activities"))
+        env = make_env(db=MockDB([stmt]))
+        req = MockRequest(method="GET", url="http://localhost/sitemap.xml")
+        r = await worker._dispatch(req, env)
+
+        assert r.status == 200
+        root = ET.fromstring(r.body)
+        locs = [el.findtext("sm:loc", default="", namespaces=_SITEMAP_NS) for el in root.findall("sm:url", _SITEMAP_NS)]
+        assert "http://localhost/" in locs
+
+    async def test_robots_txt_points_to_sitemap_and_disallows_private_routes(self):
+        env = make_env(admin_url="/secret-admin")
+        req = MockRequest(method="GET", url="https://learn.alphaonelabs.com/robots.txt")
+        r = await worker._dispatch(req, env)
+
+        assert r.status == 200
+        assert "text/plain" in r.headers.get("Content-Type", "")
+        assert "User-agent: *" in r.body
+        assert "Allow: /" in r.body
+        assert "Disallow: /api/" in r.body
+        assert "Disallow: /secret-admin" in r.body
+        assert "Disallow: /dashboard" in r.body
+        assert "Sitemap: https://learn.alphaonelabs.com/sitemap.xml" in r.body
+
+    async def test_on_fetch_serves_sitemap_without_page_view_insert(self):
+        rows = [
+            MockRow(id="act-1", slug="intro-to-rust", status="published", invite_only=0, created_at="2026-06-01"),
+        ]
+        env = make_env(db=MockDB([make_stmt(all_results=rows)]))
+        req = MockRequest(
+            method="GET",
+            url="https://learn.alphaonelabs.com/sitemap.xml",
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        r = await worker.on_fetch(req, env)
+
+        assert r.status == 200
+        assert env.DB._idx == 1
+        root = ET.fromstring(r.body)
+        locs = [el.findtext("sm:loc", default="", namespaces=_SITEMAP_NS) for el in root.findall("sm:url", _SITEMAP_NS)]
+        assert "https://learn.alphaonelabs.com/activity/intro-to-rust" in locs
