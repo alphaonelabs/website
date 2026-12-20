@@ -230,7 +230,7 @@ class TestActivityOgBannerSvg:
         assert '<image href="https://learn.alphaonelabs.com/media/courses/python-cover.png" x="0" y="0" width="1200" height="630"' in body_part
         assert 'fill="url(#og-scrim)"' in body_part
 
-    async def test_svg_banner_without_cover_image_uses_brand_art(self):
+    async def test_svg_banner_without_cover_image_uses_default_backdrop(self):
         db = await _activity_db(image_url="", price_cents=0)
         env = make_env(db=db, enc_key=_ENC_KEY)
 
@@ -241,7 +241,7 @@ class TestActivityOgBannerSvg:
         resp = await worker._dispatch(req, env)
 
         assert resp.status == 200
-        assert "<image " not in resp.body
+        assert '<image href="https://learn.alphaonelabs.com/images/features/study_groups.jpg"' in resp.body
         assert "FREE" in resp.body
         assert "ALPHA ONE LABS" in resp.body
 

@@ -7338,7 +7338,7 @@ def _build_activity_og_svg(req, payload: Dict[str, Any]) -> str:
     )
     badge = f"{type_label} · {fmt_label}" if fmt_label else type_label
     price_label = _money_label(act.get("price_cents"), act.get("price_currency") or "USD").upper()
-    has_cover = bool(meta["course_image_url"])
+    cover_url = meta["course_image_url"] or f"{_request_origin(req)}/images/features/study_groups.jpg"
 
     title_lines = _wrap_svg_lines(meta["raw_title"].upper(), 23, 3)
     title_size = 72 if len(title_lines) <= 2 else 58
@@ -7369,23 +7369,11 @@ def _build_activity_og_svg(req, payload: Dict[str, Any]) -> str:
     price_x = badge_x + badge_width + 10
     price_width = max(84, len(price_label) * 11 + 28)
 
-    if has_cover:
-        backdrop_svg = (
-            f'<image href="{svg_esc(meta["course_image_url"])}" x="0" y="0" '
-            'width="1200" height="630" preserveAspectRatio="xMidYMid slice" />'
-            '<rect width="1200" height="630" fill="url(#og-scrim)" />'
-        )
-    else:
-        backdrop_svg = (
-            '<g stroke="#d4af37" stroke-opacity="0.22" stroke-width="2" fill="none">'
-            '<path d="M880 560 L960 480 L1140 480" />'
-            '<path d="M930 560 L1000 490 L1140 490" />'
-            '<circle cx="1140" cy="480" r="6" fill="#d4af37" fill-opacity="0.35" />'
-            '<circle cx="1140" cy="490" r="6" fill="#d4af37" fill-opacity="0.35" />'
-            '<rect x="1036" y="68" width="100" height="100" rx="4" stroke-opacity="0.16" />'
-            '<rect x="1062" y="94" width="48" height="48" rx="2" stroke="#d4af37" stroke-opacity="0.35" />'
-            '</g>'
-        )
+    backdrop_svg = (
+        f'<image href="{svg_esc(cover_url)}" x="0" y="0" '
+        'width="1200" height="630" preserveAspectRatio="xMidYMid slice" />'
+        '<rect width="1200" height="630" fill="url(#og-scrim)" />'
+    )
 
     brand_fonts_css = (
         '@import url("https://fonts.googleapis.com/css2?'
@@ -8590,11 +8578,9 @@ async def render_activity_og_image(req, env, activity_ref: str, fmt: str = "svg"
             headers={"Content-Type": "text/plain; charset=utf-8", **_CORS},
         )
     if fmt == "png":
-        bg_rgb = None
-        img_url = payload["activity"].get("image_url") or ""
-        if img_url:
-            raw_img = await _load_activity_image_bytes(env, req, img_url)
-            bg_rgb = _decode_activity_image_rgb(raw_img)
+        img_url = payload["activity"].get("image_url") or "/images/features/study_groups.jpg"
+        raw_img = await _load_activity_image_bytes(env, req, img_url)
+        bg_rgb = _decode_activity_image_rgb(raw_img)
         png_bytes = _build_activity_og_png(req, payload, bg_rgb=bg_rgb)
         headers = {
             "Content-Type": "image/png",
