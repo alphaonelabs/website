@@ -328,6 +328,10 @@
                 <svg class="w-3.5 h-3.5 text-teal-500 dark:text-teal-400 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="9" x2="20" y2="9"/><line x1="4" y1="15" x2="20" y2="15"/><line x1="10" y1="3" x2="8" y2="21"/><line x1="16" y1="3" x2="14" y2="21"/></svg>
                 <span id="topRoomId">—</span>
             </div>
+            <button type="button" id="btnNetworkMode" class="flex items-center gap-1.5 px-3 py-1 bg-gray-800 hover:bg-gray-700 cursor-pointer rounded-full text-xs font-medium text-gray-300 transition" title="Connection Mode (Full / Audio / Captions)">
+                <span id="networkModeDot" class="w-2 h-2 rounded-full bg-emerald-400"></span>
+                <span id="networkModeText">Full HD</span>
+            </button>
         </div>
         <div class="flex items-center gap-2">
             <button id="btnParticipants"
@@ -712,12 +716,12 @@
 </div>
 
 <!-- BREAKOUT ROOMS MANAGEMENT MODAL (Instructor) -->
-<div id="breakoutModal" class="fixed inset-0 bg-black/80 backdrop-blur-sm z-[100] hidden flex items-center justify-center p-4">
+<div id="breakoutModal" role="dialog" aria-modal="true" aria-labelledby="breakoutModalTitle" class="fixed inset-0 bg-black/80 backdrop-blur-sm z-[100] hidden flex items-center justify-center p-4">
     <div class="bg-gray-900 border border-gray-700 rounded-2xl w-full max-w-md overflow-hidden shadow-2xl flex flex-col text-white">
         <div class="px-5 py-4 border-b border-gray-800 flex items-center justify-between">
             <div class="flex items-center gap-2">
                 <span class="w-3 h-3 rounded-full bg-teal-400"></span>
-                <h3 class="font-bold text-sm text-gray-100">Breakout Rooms</h3>
+                <h3 id="breakoutModalTitle" class="font-bold text-sm text-gray-100">Breakout Rooms</h3>
             </div>
             <button id="btnCloseBreakoutModal" type="button" class="text-gray-400 hover:text-white transition">✕</button>
         </div>
@@ -750,12 +754,12 @@
 </div>
 
 <!-- BREAKOUT INVITATION MODAL (Student) -->
-<div id="breakoutInviteModal" class="fixed inset-0 bg-black/80 backdrop-blur-sm z-[100] hidden flex items-center justify-center p-4">
+<div id="breakoutInviteModal" role="dialog" aria-modal="true" aria-labelledby="breakoutInviteModalTitle" class="fixed inset-0 bg-black/80 backdrop-blur-sm z-[100] hidden flex items-center justify-center p-4">
     <div class="bg-gray-900 border border-teal-500/50 rounded-2xl w-full max-w-sm overflow-hidden shadow-2xl p-5 text-center text-white">
         <div class="w-12 h-12 mx-auto rounded-full bg-teal-500/20 text-teal-400 flex items-center justify-center mb-3">
             <svg class="w-6 h-6 fill-current" viewBox="0 0 24 24"><path d="M4 4h7v7H4V4zm0 9h7v7H4v-7zm9-9h7v7h-7V4zm0 9h7v7h-7v-7z"/></svg>
         </div>
-        <h3 class="font-bold text-base text-gray-100 mb-1">Breakout Room Ready</h3>
+        <h3 id="breakoutInviteModalTitle" class="font-bold text-base text-gray-100 mb-1">Breakout Room Ready</h3>
         <p id="breakoutInviteText" class="text-xs text-gray-400 mb-4">You have been assigned to Breakout Room 1.</p>
         <div class="flex gap-2">
             <button id="btnDismissBreakoutInvite" type="button" class="flex-1 py-2 bg-gray-800 hover:bg-gray-700 text-gray-300 rounded-lg text-xs font-semibold transition">
@@ -769,18 +773,18 @@
 </div>
 
 <!-- SEARCHABLE TRANSCRIPTS & LIVE CAPTIONS MODAL -->
-<div id="transcriptModal" class="fixed inset-0 bg-black/85 backdrop-blur-md z-[100] hidden flex items-center justify-center p-4">
+<div id="transcriptModal" role="dialog" aria-modal="true" aria-labelledby="transcriptModalTitle" class="fixed inset-0 bg-black/85 backdrop-blur-md z-[100] hidden flex items-center justify-center p-4">
     <div class="bg-gray-900 border border-gray-700 rounded-2xl w-full max-w-xl h-[520px] overflow-hidden shadow-2xl flex flex-col text-white">
         <div class="px-5 py-3.5 border-b border-gray-800 flex items-center justify-between">
             <div class="flex items-center gap-2">
                 <svg class="w-5 h-5 text-teal-400 fill-current" viewBox="0 0 24 24"><path d="M19 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm-5 14H7v-2h7v2zm3-4H7v-2h10v2zm0-4H7V7h10v2z"/></svg>
-                <h3 class="font-bold text-sm text-gray-100">Classroom Transcripts & Captions</h3>
+                <h3 id="transcriptModalTitle" class="font-bold text-sm text-gray-100">Classroom Transcripts & Captions</h3>
             </div>
             <button id="btnCloseTranscriptModal" type="button" class="w-8 h-8 rounded-lg flex items-center justify-center text-gray-400 hover:text-white hover:bg-gray-800 transition text-base font-bold" aria-label="Close transcripts">✕</button>
         </div>
         <div class="p-3 border-b border-gray-800">
             <div class="relative">
-                <input id="transcriptSearchInput" type="text" placeholder="Search transcript by speaker or keywords…" class="w-full pl-9 pr-4 py-2 bg-gray-800 border border-gray-700 rounded-lg text-xs text-white placeholder-gray-500 focus:outline-none focus:ring-1 focus:ring-teal-500" />
+                <input id="transcriptSearchInput" type="text" aria-label="Search transcript" placeholder="Search transcript by speaker or keywords…" class="w-full pl-9 pr-4 py-2 bg-gray-800 border border-gray-700 rounded-lg text-xs text-white placeholder-gray-500 focus:outline-none focus:ring-1 focus:ring-teal-500" />
                 <svg class="w-4 h-4 text-gray-500 absolute left-3 top-2.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
             </div>
         </div>
@@ -802,9 +806,9 @@
 </div>
 
 <!-- CONNECTION QUALITY & DEGRADATION MODAL -->
-<div id="networkModeModal" class="fixed inset-0 bg-black/80 backdrop-blur-sm z-[100] hidden flex items-center justify-center p-4">
+<div id="networkModeModal" role="dialog" aria-modal="true" aria-labelledby="networkModeModalTitle" class="fixed inset-0 bg-black/80 backdrop-blur-sm z-[100] hidden flex items-center justify-center p-4">
     <div class="bg-gray-900 border border-gray-700 rounded-2xl w-full max-w-sm overflow-hidden shadow-2xl p-5 text-white">
-        <h3 class="font-bold text-sm text-gray-100 mb-3 flex items-center gap-2">
+        <h3 id="networkModeModalTitle" class="font-bold text-sm text-gray-100 mb-3 flex items-center gap-2">
             <span class="w-2.5 h-2.5 rounded-full bg-emerald-400"></span>
             Connection & Bandwidth Mode
         </h3>
@@ -1053,8 +1057,8 @@
     function sanitizeRoomId(value) {
         return String(value || '')
             .trim()
-            .replace(/[^a-zA-Z0-9_-]/g, '')
-            .slice(0, 64);
+            .replace(/[^a-zA-Z0-9_:-]/g, '')
+            .slice(0, 96);
     }
 
     function sanitizeDisplayName(value) {
@@ -1232,6 +1236,8 @@
     let localMediaPromise = null;
     const localMediaState = { mic_enabled: false, cam_enabled: false };
     const peerConnections = Object.create(null);
+    const peerCameraSenders = Object.create(null);
+    const lastRtpCounters = Object.create(null);
     const pendingCandidates = Object.create(null);
     const remoteStreams = Object.create(null);
     const remoteAudioElements = Object.create(null);
@@ -1380,6 +1386,10 @@
         broadcastMediaState();
         updateAllSeatsMediaUI();
         syncMeshConnections();
+        syncOutboundVideoForAllPeers();
+        if (micSpeechActive && localMediaState.mic_enabled && !captionRecognizer) {
+            startVoxBridgeSTT();
+        }
         return localStream;
     }
 
@@ -1506,11 +1516,15 @@
         if (localStream) {
             localStream.getTracks().forEach(track => {
                 try {
-                    pc.addTrack(track, localStream);
+                    const sender = pc.addTrack(track, localStream);
+                    if (track.kind === 'video') {
+                        peerCameraSenders[peerId] = sender;
+                    }
                 } catch (err) {
                     console.warn('[WebRTC] addTrack error:', err);
                 }
             });
+            syncOutboundVideoForPeer(peerId);
         }
 
         if (localScreenStream) {
@@ -1626,6 +1640,8 @@
             try { peerConnections[peerId].close(); } catch (_) {}
             delete peerConnections[peerId];
         }
+        delete peerCameraSenders[peerId];
+        delete lastRtpCounters[peerId];
         delete pendingCandidates[peerId];
         if (remoteStreams[peerId]) {
             try { remoteStreams[peerId].getTracks().forEach(t => t.stop()); } catch (_) {}
@@ -1693,9 +1709,15 @@
                 const senders = pc.getSenders ? pc.getSenders() : [];
                 localStream.getTracks().forEach(track => {
                     if (!senders.some(s => s.track && s.track.kind === track.kind)) {
-                        try { pc.addTrack(track, localStream); } catch (_) {}
+                        try {
+                            const sender = pc.addTrack(track, localStream);
+                            if (track.kind === 'video') {
+                                peerCameraSenders[peerId] = sender;
+                            }
+                        } catch (_) {}
                     }
                 });
+                syncOutboundVideoForPeer(fromPeerId);
             }
 
             // Polite peer offer collision handling
@@ -1985,11 +2007,24 @@
                 try { oldTrack.stop(); } catch (_) {}
             }
             localStream.addTrack(newTrack);
+            if (kind === 'audio' && audioRecorder) {
+                stopVoxBridgeSTT();
+                startVoxBridgeSTT();
+            }
 
-            Object.values(peerConnections).forEach(pc => {
+            Object.entries(peerConnections).forEach(([peerId, pc]) => {
                 const senders = pc.getSenders ? pc.getSenders() : [];
-                const sender = senders.find(s => s.track && s.track.kind === kind);
+                let sender = (kind === 'video')
+                    ? (peerCameraSenders[peerId] || senders.find(s => s.track && s.track.kind === kind))
+                    : senders.find(s => s.track && s.track.kind === kind);
                 if (sender) {
+                    if (kind === 'video') {
+                        peerCameraSenders[peerId] = sender;
+                        const peerMode = participants[peerId]?.connection_mode || 'full';
+                        if (peerMode === 'audio_only' || peerMode === 'captions_only') {
+                            return;
+                        }
+                    }
                     sender.replaceTrack(newTrack).catch(e => console.warn('[WebRTC] replaceTrack err:', e));
                 }
             });
@@ -2020,6 +2055,8 @@
     let handRaiseQueue = [];
     const sessionTranscripts = [];
     let audioRecorder = null;
+    let sttAudioTrack = null;
+    let captionUploadChain = Promise.resolve();
     let pendingBreakoutRoomId = '';
     let currentConnectionMode = 'full';
     let highLossCount = 0;
@@ -2262,26 +2299,76 @@
         stopVoxBridgeSTT();
     }
 
+    function getCameraSenderForPeer(peerId) {
+        if (peerCameraSenders[peerId]) return peerCameraSenders[peerId];
+        const pc = peerConnections[peerId];
+        if (!pc) return null;
+        const screenTrackIds = new Set(
+            localScreenStream ? localScreenStream.getVideoTracks().map(t => t.id) : []
+        );
+        if (typeof pc.getTransceivers === 'function') {
+            const tr = pc.getTransceivers().find(t =>
+                t.receiver?.track?.kind === 'video' &&
+                (!t.sender?.track || !screenTrackIds.has(t.sender.track.id))
+            );
+            if (tr && tr.sender) {
+                peerCameraSenders[peerId] = tr.sender;
+                return tr.sender;
+            }
+        }
+        const sender = (pc.getSenders ? pc.getSenders() : []).find(
+            s => s.track && s.track.kind === 'video' && !screenTrackIds.has(s.track.id)
+        );
+        if (sender) peerCameraSenders[peerId] = sender;
+        return sender || null;
+    }
+
+    function syncOutboundVideoForPeer(peerId) {
+        const sender = getCameraSenderForPeer(peerId);
+        if (!sender) return;
+        const peerMode = participants[peerId]?.connection_mode || 'full';
+        const wantVideo = (peerMode === 'full');
+        const camTrack = wantVideo && localStream ? (localStream.getVideoTracks()[0] || null) : null;
+        if (sender.track !== camTrack) {
+            sender.replaceTrack(camTrack).catch(e => console.warn('[WebRTC] connection_mode replaceTrack err:', e));
+        }
+    }
+
+    function syncOutboundVideoForAllPeers() {
+        Object.keys(peerConnections).forEach(syncOutboundVideoForPeer);
+    }
+
     function startVoxBridgeSTT() {
-        if (!localStream || audioRecorder || !localMediaState.mic_enabled) return;
+        if (!localStream || audioRecorder || (!localMediaState.mic_enabled && currentConnectionMode !== 'captions_only')) return;
         try {
             const audioTracks = localStream.getAudioTracks();
             if (!audioTracks || audioTracks.length === 0) return;
-            const audioOnlyStream = new MediaStream(audioTracks);
+            sttAudioTrack = audioTracks[0].clone();
+            sttAudioTrack.enabled = true;
+            const audioOnlyStream = new MediaStream([sttAudioTrack]);
             const mimeType = (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported('audio/webm;codecs=opus'))
                 ? 'audio/webm;codecs=opus'
                 : ((typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported('audio/ogg')) ? 'audio/ogg' : '');
             audioRecorder = mimeType ? new MediaRecorder(audioOnlyStream, { mimeType }) : new MediaRecorder(audioOnlyStream);
-            audioRecorder.ondataavailable = async (e) => {
-                if (!localMediaState.mic_enabled || !micSpeechActive || e.data.size < 500) return;
-                try {
-                    const reader = new FileReader();
-                    reader.onloadend = async () => {
-                        const base64Audio = (reader.result || '').split(',')[1];
-                        if (!base64Audio) return;
+            audioRecorder.ondataavailable = (e) => {
+                const canRecord = (localMediaState.mic_enabled || currentConnectionMode === 'captions_only') && micSpeechActive;
+                if (!canRecord || e.data.size < 500) return;
+                const blob = e.data;
+                captionUploadChain = captionUploadChain.then(async () => {
+                    const base64Audio = await new Promise((resolve) => {
+                        const reader = new FileReader();
+                        reader.onloadend = () => resolve((reader.result || '').split(',')[1] || '');
+                        reader.onerror = () => resolve('');
+                        reader.readAsDataURL(blob);
+                    });
+                    if (!base64Audio) return;
+                    const controller = new AbortController();
+                    const timeoutId = setTimeout(() => controller.abort(), 15000);
+                    try {
                         const res = await fetch(`/api/classroom/${encodeURIComponent(roomId)}/caption`, {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
+                            signal: controller.signal,
                             body: JSON.stringify({
                                 audio: base64Audio,
                                 participant_id: myParticipantId,
@@ -2289,18 +2376,19 @@
                                 session_id: mySessionId
                             })
                         });
-                        if (res.ok) {
+                        if (res.ok && (!ws || ws.readyState !== WebSocket.OPEN)) {
                             const json = await res.json();
                             const transcribed = json?.data?.text || json?.text;
-                            if (transcribed && transcribed.trim()) {
+                            if (isCaptionsActive && transcribed && transcribed.trim()) {
                                 showLiveCaption(myDisplayName, transcribed.trim());
                             }
                         }
-                    };
-                    reader.readAsDataURL(e.data);
-                } catch (err) {
+                    } finally {
+                        clearTimeout(timeoutId);
+                    }
+                }).catch((err) => {
                     console.warn('[VoxBridge STT] slice send failed:', err);
-                }
+                });
             };
             audioRecorder.start(3000);
         } catch (err) {
@@ -2313,83 +2401,9 @@
             try { audioRecorder.stop(); } catch (_) {}
             audioRecorder = null;
         }
-    }
-
-    function toggleCaptions() {
-        isCaptionsActive = !isCaptionsActive;
-        const btn = document.getElementById('btnToggleCaptions');
-        if (btn) {
-            btn.classList.toggle('bg-teal-600', isCaptionsActive);
-            btn.classList.toggle('text-white', isCaptionsActive);
-            btn.classList.toggle('bg-[#2b2c2f]', !isCaptionsActive);
-            btn.title = isCaptionsActive ? 'Turn off captions (CC)' : 'Turn on captions (CC)';
-        }
-        const banner = document.getElementById('liveCaptionBanner');
-        if (!isCaptionsActive && banner) {
-            banner.classList.add('hidden');
-        }
-        showToast(isCaptionsActive ? 'Live captions visible' : 'Live captions hidden', 'info');
-    }
-
-    window.sendTestCaption = function(text) {
-        const clean = String(text || 'Hello classroom! Testing live captions and transcription.').trim();
-        const sent = wsSend({ type: 'live_caption', text: clean, is_final: true });
-        if (!sent) showLiveCaption(myDisplayName, clean);
-        return clean;
-    };
-
-    function startVoxBridgeSTT() {
-        if (!localStream || audioRecorder || !localMediaState.mic_enabled) return;
-        try {
-            const audioTracks = localStream.getAudioTracks();
-            if (!audioTracks || audioTracks.length === 0) return;
-            const audioOnlyStream = new MediaStream(audioTracks);
-            const mimeType = (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported('audio/webm;codecs=opus'))
-                ? 'audio/webm;codecs=opus'
-                : ((typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported('audio/ogg')) ? 'audio/ogg' : '');
-            audioRecorder = mimeType ? new MediaRecorder(audioOnlyStream, { mimeType }) : new MediaRecorder(audioOnlyStream);
-            audioRecorder.ondataavailable = async (e) => {
-                if (!localMediaState.mic_enabled || !micSpeechActive || e.data.size < 500) return;
-                try {
-                    const reader = new FileReader();
-                    reader.onloadend = async () => {
-                        const base64Audio = (reader.result || '').split(',')[1];
-                        if (!base64Audio) return;
-                        const res = await fetch(`/api/classroom/${encodeURIComponent(roomId)}/caption`, {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({
-                                audio: base64Audio,
-                                participant_id: myParticipantId,
-                                display_name: myDisplayName,
-                                session_id: mySessionId
-                            })
-                        });
-                        if (res.ok) {
-                            if (!ws || ws.readyState !== WebSocket.OPEN) {
-                                const json = await res.json();
-                                const transcribed = json?.data?.text || json?.text;
-                                if (transcribed && transcribed.trim()) {
-                                    showLiveCaption(myDisplayName, transcribed.trim());
-                                }
-                            }
-                        }
-                    };
-                    reader.readAsDataURL(e.data);
-                } catch (err) {
-                    console.warn('[VoxBridge STT] slice send failed:', err);
-                }
-            };
-            audioRecorder.start(3000);
-        } catch (err) {
-            console.warn('[VoxBridge STT] MediaRecorder init error:', err);
-        }
-    }
-
-    function stopVoxBridgeSTT() {
-        if (audioRecorder) {
-            try { audioRecorder.stop(); } catch (_) {}
-            audioRecorder = null;
+        if (sttAudioTrack) {
+            try { sttAudioTrack.stop(); } catch (_) {}
+            sttAudioTrack = null;
         }
     }
 
@@ -2455,6 +2469,10 @@
             if (!isCaptionsActive) {
                 toggleCaptions();
             }
+            if (localMediaState.mic_enabled && !captionRecognizer && !audioRecorder) {
+                micSpeechActive = true;
+                startVoxBridgeSTT();
+            }
         }
 
         if (notifyServer) {
@@ -2465,20 +2483,22 @@
     function startNetworkQualityMonitor() {
         if (connectionMonitorTimer) clearInterval(connectionMonitorTimer);
         connectionMonitorTimer = setInterval(async () => {
-            const pcs = Object.values(peerConnections);
+            const pcs = Object.entries(peerConnections);
             if (pcs.length === 0) return;
             let totalLoss = 0;
             let totalReceived = 0;
             let maxRtt = 0;
 
-            for (const pc of pcs) {
+            for (const [peerId, pc] of pcs) {
                 if (pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed') continue;
                 try {
                     const stats = await pc.getStats();
+                    let pcLost = 0;
+                    let pcReceived = 0;
                     stats.forEach(report => {
                         if (report.type === 'inbound-rtp') {
-                            totalLoss += (report.packetsLost || 0);
-                            totalReceived += (report.packetsReceived || 0);
+                            pcLost += (report.packetsLost || 0);
+                            pcReceived += (report.packetsReceived || 0);
                         }
                         if (report.type === 'candidate-pair' && report.state === 'succeeded') {
                             if (report.currentRoundTripTime) {
@@ -2486,6 +2506,10 @@
                             }
                         }
                     });
+                    const prev = lastRtpCounters[peerId] || { lost: 0, received: 0 };
+                    totalLoss += Math.max(0, pcLost - prev.lost);
+                    totalReceived += Math.max(0, pcReceived - prev.received);
+                    lastRtpCounters[peerId] = { lost: pcLost, received: pcReceived };
                 } catch (_) {}
             }
 
@@ -2563,18 +2587,25 @@
                 const data = await res.json();
                 const list = data?.data?.transcripts || data?.transcripts || [];
                 if (list.length > 0) {
+                    const matchedLocalIndices = new Set();
                     list.forEach(item => {
-                        if (!sessionTranscripts.some(t => t.text === item.text && t.speaker === item.display_name)) {
-                            const d = item.timestamp ? new Date(item.timestamp) : new Date();
-                            const timeStr = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-                            sessionTranscripts.push({
-                                speaker: item.display_name,
-                                text: item.text,
-                                time: timeStr
-                            });
+                        const matchIdx = sessionTranscripts.findIndex(
+                            (t, idx) => !matchedLocalIndices.has(idx) && t.text === item.text && t.speaker === item.display_name
+                        );
+                        if (matchIdx !== -1) {
+                            matchedLocalIndices.add(matchIdx);
+                            return;
                         }
+                        const d = item.timestamp ? new Date(item.timestamp) : new Date();
+                        const timeStr = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+                        matchedLocalIndices.add(sessionTranscripts.length);
+                        sessionTranscripts.push({
+                            speaker: item.display_name,
+                            text: item.text,
+                            time: timeStr
+                        });
                     });
-                    renderTranscriptLog();
+                    renderTranscriptLog(document.getElementById('transcriptSearchInput')?.value || '');
                 }
             }
         } catch (e) {
@@ -3946,6 +3977,9 @@
             }
 
             case 'breakout_rooms_closed': {
+                pendingBreakoutRoomId = '';
+                const inviteModal = document.getElementById('breakoutInviteModal');
+                if (inviteModal) inviteModal.classList.add('hidden');
                 showToast('Breakout rooms closed by instructor. Returning to main room...', 'warning');
                 const parentRoom = data.parent_room_id || roomId.split(':breakout:')[0];
                 if (roomId.includes(':breakout:')) {
@@ -3968,6 +4002,7 @@
                     setConnectionMode(mode, false);
                 } else if (isSafeId(pid) && participants[pid]) {
                     participants[pid].connection_mode = mode;
+                    syncOutboundVideoForPeer(pid);
                     renderParticipantsList();
                 }
                 break;
@@ -4279,7 +4314,9 @@
                 seat_id:      p.seat_id    || '',
                 role:         p.role       || 'student',
                 is_instructor: Boolean(p.is_instructor),
+                connection_mode: p.connection_mode || 'full',
             };
+            syncOutboundVideoForPeer(pid);
             if (p.seat_id) updateSeatLabel(p.seat_id, p.display_name, pid);
         });
 

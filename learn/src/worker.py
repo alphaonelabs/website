@@ -893,15 +893,17 @@ async def _send_email(to_email: str, subject: str, html: str, env) -> bool:
     Fall back to Mailgun only when Mailgun credentials are present.
     """
     has_sendgrid = bool((getattr(env, "SENDGRID_API_KEY", "") or getattr(env, "sendgrid_api_key", "") or "").strip())
+    raw_key = (
+        getattr(env, "MAILGUN_SENDING_KEY", "")
+        or getattr(env, "mailgun_sending_key", "")
+        or getattr(env, "MAILGUN_API_KEY", "")
+        or getattr(env, "mailgun_api_key", "")
+        or ""
+    )
+    raw_domain = getattr(env, "MAILGUN_DOMAIN", "") or getattr(env, "mailgun_domain", "") or ""
     has_mailgun = bool(
-        (
-            getattr(env, "MAILGUN_SENDING_KEY", "")
-            or getattr(env, "mailgun_sending_key", "")
-            or getattr(env, "MAILGUN_API_KEY", "")
-            or getattr(env, "mailgun_api_key", "")
-            or ""
-        ).strip()
-        and (getattr(env, "MAILGUN_DOMAIN", "") or getattr(env, "mailgun_domain", "") or "").strip()
+        isinstance(raw_key, str) and raw_key.strip()
+        and isinstance(raw_domain, str) and raw_domain.strip()
     )
 
     if has_mailgun:
@@ -7542,7 +7544,7 @@ class ClassroomDO(DurableObject):
         self.hand_raise_queue = []
         self.breakout_rooms = []
         self.transcripts = []
-        self.room_id = "default"
+        self.room_id = None
 
         # Restore hibernated WebSocket connections
         for ws in self.ctx.getWebSockets():
@@ -7551,6 +7553,9 @@ class ClassroomDO(DurableObject):
                 if not attachment:
                     continue
                 data = json.loads(attachment) if isinstance(attachment, str) else attachment
+                restored_room_id = data.get("room_id")
+                if isinstance(restored_room_id, str) and restored_room_id and not self.room_id:
+                    self.room_id = restored_room_id
                 sid = data.get("session_id", str(uuid.uuid4()))
                 pid = data.get("participant_id", "unknown")
                 media_state = data.get("media_state", {"audio": False, "video": False, "mic_enabled": False, "cam_enabled": False})
@@ -7798,6 +7803,7 @@ class ClassroomDO(DurableObject):
 
         attachment = json.dumps({
             "session_id":        session_id,
+            "room_id":           self.room_id,
             "participant_id":    participant_id,
             "display_name":      display_name,
             "position":          initial_position,
@@ -7892,6 +7898,35 @@ class ClassroomDO(DurableObject):
             return
 
         msg_type = data.get("type")
+
+        _ROOM_DEPENDENT_TYPES = {
+            "join",
+            "update_seat",
+            "media_state",
+            "start_screen_share",
+            "stop_screen_share",
+            "hand_raised",
+            "mute_all",
+            "mute_participant",
+            "spotlight",
+            "lower_hand",
+            "lower_all_hands",
+            "live_caption",
+            "create_breakouts",
+            "close_breakouts",
+            "broadcast_to_breakouts",
+            "connection_mode",
+        }
+        if msg_type in _ROOM_DEPENDENT_TYPES and not getattr(self, "room_id", None):
+            try:
+                ws.send(json.dumps({
+                    "type": "error",
+                    "code": "room_uninitialized",
+                    "message": "Room state unavailable; please reconnect.",
+                }))
+            except Exception:
+                pass
+            return
 
         def _valid_norm_position(raw_pos):
             if not isinstance(raw_pos, dict):
@@ -8338,7 +8373,9 @@ class ClassroomDO(DurableObject):
                             continue
                         r_title = str(r.get("title") or f"Breakout Room {i+1}").strip()[:64]
                         sub_id = f"{self.room_id}:breakout:{i+1}"
-                        assigned = [str(p)[:64] for p in r.get("participants", []) if isinstance(p, str)]
+                        raw_participants = r.get("participants")
+                        participants_list = raw_participants if isinstance(raw_participants, list) else []
+                        assigned = [str(p)[:64] for p in participants_list if isinstance(p, str)]
                         created.append({
                             "id": sub_id,
                             "breakout_room_id": sub_id,
@@ -8594,7 +8631,7 @@ class ClassroomDO(DurableObject):
             clean["mode"] = str(value.get("mode", "pen"))[:32]
             try:
                 alpha = float(value.get("alpha", 1.0))
-                clean["alpha"] = alpha if math.isfinite(alpha) else 1.0
+                clean["alpha"] = min(1.0, max(0.0, alpha)) if math.isfinite(alpha) else 1.0
             except (TypeError, ValueError):
                 clean["alpha"] = 1.0
             if "text" in value and value.get("text"):
@@ -8629,6 +8666,9 @@ class ClassroomDO(DurableObject):
 
     async def _persist_transcript(self, sid: str, info: dict, text: str, source: str = "live") -> None:
         """Persist final transcript entry in memory, storage, and database."""
+        room_id = getattr(self, "room_id", None)
+        if not isinstance(room_id, str) or not room_id:
+            return
         clean_text = str(text).strip()[:500]
         if not clean_text:
             return
@@ -8648,7 +8688,7 @@ class ClassroomDO(DurableObject):
                         pass
         entry = {
             "id": str(uuid.uuid4()),
-            "room_id": getattr(self, "room_id", "default"),
+            "room_id": room_id,
             "session_id": sid,
             "participant_id": info.get("participant_id", "unknown"),
             "display_name": info.get("display_name", "Anonymous"),
@@ -8724,8 +8764,9 @@ class ClassroomDO(DurableObject):
                 if info.get("seat_id"):
                     participants_by_pid[pid]["seat_id"] = info["seat_id"]
 
-        is_breakout = ":breakout:" in getattr(self, "room_id", "")
-        parent_room_id = self.room_id.split(":breakout:")[0] if is_breakout else None
+        room_id = getattr(self, "room_id", None) or ""
+        is_breakout = ":breakout:" in room_id
+        parent_room_id = room_id.split(":breakout:")[0] if is_breakout else None
 
         self._broadcast(json.dumps({
             "type":              "room_state",
@@ -8749,6 +8790,7 @@ class ClassroomDO(DurableObject):
             stream_id = getattr(self, "screen_sharer", {}).get("stream_id") if (is_sharing and getattr(self, "screen_sharer", None)) else None
             ws.serializeAttachment(json.dumps({
                 "session_id":        session_id,
+                "room_id":           getattr(self, "room_id", None),
                 "participant_id":    info["participant_id"],
                 "display_name":      info["display_name"],
                 "position":          info["position"],
@@ -9793,6 +9835,11 @@ async def api_classroom_caption(req, env, room_id: str):
     transcript = ""
     try:
         audio_bytes = base64.b64decode(audio_b64)
+    except Exception:
+        return err("Invalid base64 audio payload", 400)
+    if len(audio_bytes) > 1024 * 1024:
+        return err("Audio payload too large (max 1MB decoded)", 413)
+    try:
         if hasattr(env, "AI") and env.AI:
             try:
                 ai_input = to_js({"audio": list(audio_bytes)}, dict_converter=js.Object.fromEntries)
@@ -9825,6 +9872,7 @@ async def api_classroom_caption(req, env, room_id: str):
             ).bind(tid, room_id, session_id, participant_id, display_name, clean_text).run()
         except Exception as exc:
             await capture_exception(exc, req, env, "api_classroom_caption.db")
+            return err("Failed to persist transcript", 500)
 
     if clean_text and hasattr(env, "CLASSROOM_DO") and env.CLASSROOM_DO:
         try:
@@ -9840,8 +9888,8 @@ async def api_classroom_caption(req, env, room_id: str):
                     "is_final": True,
                 }),
             })
-        except Exception:
-            pass
+        except Exception as exc:
+            await capture_exception(exc, req, env, "api_classroom_caption.broadcast")
 
     return ok({"text": clean_text, "room_id": room_id, "participant_id": participant_id})
 

@@ -1526,6 +1526,7 @@ async def test_persist_transcript_deduplicates_consecutive_identical_messages():
     env.DB = mock_db
 
     do = worker.ClassroomDO(_make_ctx(), env)
+    do.room_id = "lobby"
     info = {"participant_id": "alice", "display_name": "Alice"}
     await do._persist_transcript("sid-1", info, "hello")
     assert len(do.transcripts) == 1
@@ -1618,3 +1619,145 @@ async def test_resolve_activity_creator_strips_course_and_activity_prefix():
     assert host_id3 == "user-stripped-host"
     assert name3 == "stripped_bob"
     assert mock_stmt.bind.call_args[0] == ("demo-alpha", "demo-alpha")
+
+
+@pytest.mark.asyncio
+async def test_classroom_do_room_id_lifecycle_and_legacy_guard():
+    """Verify ClassroomDO sets room_id from path, persists/restores it, and guards legacy attachments."""
+    env = make_env()
+    do = worker.ClassroomDO(_make_ctx(), env)
+    assert do.room_id is None
+
+    token = worker.create_token("host-1", "HostOne", "host", env.JWT_SECRET)
+    req = MockRequest(
+        method="GET",
+        url=f"http://localhost/api/classroom/course-py-101?token={token}",
+        headers={"Upgrade": "websocket"},
+    )
+    res = await do.on_fetch(req)
+    assert res.status == 101
+    assert do.room_id == "course-py-101"
+
+    sid = next(iter(do.sessions))
+    ws = do.sessions[sid]["ws"]
+    init_att = json.loads(ws.serializeAttachment.call_args_list[0][0][0])
+    assert init_att["room_id"] == "course-py-101"
+
+    # Hibernation restore reads room_id from attachment
+    ctx_restore = _make_ctx()
+    ws_hib = MagicMock()
+    ws_hib.deserializeAttachment.return_value = json.dumps({
+        "session_id": "sid-hib",
+        "room_id": "course-py-101:breakout:1",
+        "participant_id": "u1",
+        "display_name": "User1",
+    })
+    ctx_restore.getWebSockets.return_value = [ws_hib]
+    do_restored = worker.ClassroomDO(ctx_restore, env)
+    assert do_restored.room_id == "course-py-101:breakout:1"
+
+    # Legacy attachment without room_id rejects room-dependent messages cleanly
+    ctx_legacy = _make_ctx()
+    ws_leg = MagicMock()
+    ws_leg.deserializeAttachment.return_value = json.dumps({
+        "session_id": "sid-leg",
+        "participant_id": "u2",
+        "display_name": "LegacyUser",
+    })
+    ctx_legacy.getWebSockets.return_value = [ws_leg]
+    do_legacy = worker.ClassroomDO(ctx_legacy, env)
+    assert do_legacy.room_id is None
+
+    await do_legacy.on_webSocketMessage(ws_leg, json.dumps({"type": "hand_raised", "hand_raised": True}))
+    sent = [json.loads(c[0][0]) for c in ws_leg.send.call_args_list if c[0]]
+    assert any(m.get("type") == "error" and m.get("code") == "room_uninitialized" for m in sent)
+
+
+@pytest.mark.asyncio
+async def test_create_breakouts_handles_null_participants():
+    """Verify create_breakouts ignores null participants list without crashing."""
+    db = MagicMock()
+    db.prepare = MagicMock(side_effect=lambda sql: make_stmt(first=MockRow(role="instructor")))
+    do = worker.ClassroomDO(_make_ctx(), make_env(db=db))
+    do.room_id = "course-py-101"
+    ws_inst = MagicMock()
+    do.sessions["sid-inst"] = {
+        "ws": ws_inst,
+        "participant_id": "teacher-1",
+        "display_name": "Teacher",
+        "position": {"x": 0.5, "y": 0.25},
+        "direction": "down",
+        "is_moving": False,
+        "seat_id": "seat-teacher",
+        "role": "instructor",
+        "is_instructor": True,
+        "can_interact": True,
+        "media_state": {"audio": False, "video": False, "mic_enabled": False, "cam_enabled": False},
+    }
+    await do.on_webSocketMessage(ws_inst, json.dumps({
+        "type": "create_breakouts",
+        "rooms": [{"title": "Group A", "participants": None}],
+    }))
+    assert len(do.breakout_rooms) == 1
+    assert do.breakout_rooms[0]["participants"] == []
+    assert do.breakout_rooms[0]["breakout_room_id"] == "course-py-101:breakout:1"
+
+
+def test_sanitize_whiteboard_event_clamps_alpha():
+    """Verify whiteboard event sanitizer clamps alpha to [0.0, 1.0]."""
+    do = worker.ClassroomDO(_make_ctx(), make_env())
+    ev_high = do._sanitize_whiteboard_event({
+        "from": {"x": 0.1, "y": 0.1},
+        "to": {"x": 0.5, "y": 0.5},
+        "alpha": 10.0,
+    })
+    assert ev_high["alpha"] == 1.0
+    ev_low = do._sanitize_whiteboard_event({
+        "from": {"x": 0.1, "y": 0.1},
+        "to": {"x": 0.5, "y": 0.5},
+        "alpha": -2.0,
+    })
+    assert ev_low["alpha"] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_api_classroom_caption_oversized_and_db_failure():
+    """Verify api_classroom_caption rejects >1MB decoded audio and returns 500 on DB insert failure."""
+    env = make_env()
+    oversized_b64 = base64.b64encode(b"x" * (1024 * 1024 + 1)).decode("ascii")
+    req_big = MockRequest(
+        method="POST",
+        url="http://localhost/api/classroom/lobby/caption",
+        body=json.dumps({"audio": oversized_b64}),
+    )
+    res_big = await worker.api_classroom_caption(req_big, env, "lobby")
+    assert res_big.status == 413
+
+    env_db_err = make_env()
+    env_db_err.AI = MagicMock()
+    env_db_err.AI.run = AsyncMock(return_value={"text": "Hello"})
+    bad_stmt = MagicMock()
+    bad_stmt.bind.return_value = bad_stmt
+    bad_stmt.run = AsyncMock(side_effect=RuntimeError("D1 write failed"))
+    env_db_err.DB = MagicMock()
+    env_db_err.DB.prepare.return_value = bad_stmt
+    small_b64 = base64.b64encode(b"RIFFmock").decode("ascii")
+    req_err = MockRequest(
+        method="POST",
+        url="http://localhost/api/classroom/lobby/caption",
+        body=json.dumps({"audio": small_b64}),
+    )
+    res_err = await worker.api_classroom_caption(req_err, env_db_err, "lobby")
+    assert res_err.status == 500
+
+
+@pytest.mark.asyncio
+async def test_send_email_non_string_mailgun_values():
+    """Verify _send_email ignores non-string Mailgun credentials without AttributeError."""
+    env = SimpleNamespace(
+        MAILGUN_SENDING_KEY=12345,
+        MAILGUN_DOMAIN=object(),
+        SENDGRID_API_KEY="",
+    )
+    ok_res = await worker._send_email("user@example.com", "Test", "<p>Hi</p>", env)
+    assert ok_res is False
