@@ -5,6 +5,7 @@ Covers routing of all API endpoints, OPTIONS preflight, admin-page guard,
 unknown API paths (404), and static-file serving.
 """
 
+import asyncio
 import json
 from unittest.mock import AsyncMock, MagicMock
 
@@ -595,3 +596,100 @@ class TestAuthRateLimiting:
         assert r.status == 429
         assert "Retry-After" in r.headers
         assert _parse(r).get("error") == "Too many requests"
+
+    async def test_rate_limiter_do_restores_and_persists_storage(self):
+        stored = {"rl:login:198.51.100.1": json.dumps([1000.0, 1001.0, 1002.0, 1003.0])}
+        mock_storage = MagicMock()
+        mock_storage.get = AsyncMock(side_effect=lambda k: stored.get(k))
+        async def mock_put(k, v):
+            stored[k] = v
+        mock_storage.put = AsyncMock(side_effect=mock_put)
+        mock_storage.delete = AsyncMock()
+        mock_ctx = MagicMock()
+        mock_ctx.storage = mock_storage
+
+        do = worker.RateLimiterDO(ctx=mock_ctx)
+        res5 = await do.check_limit("login:198.51.100.1", max_attempts=5, window_seconds=60, now=1004.0)
+        assert res5["allowed"] is True
+        assert res5["count"] == 5
+        assert json.loads(stored["rl:login:198.51.100.1"]) == [1000.0, 1001.0, 1002.0, 1003.0, 1004.0]
+
+        res6 = await do.check_limit("login:198.51.100.1", max_attempts=5, window_seconds=60, now=1005.0)
+        assert res6["allowed"] is False
+        assert res6["retry_after"] == 55
+
+    async def test_rate_limiter_do_on_fetch_paths(self):
+        do = worker.RateLimiterDO()
+        bad_type_req = worker.SimpleRequest(method="POST", url="http://rate-limiter/check", body=json.dumps([1, 2, 3]))
+        bad_type_resp = await do.on_fetch(bad_type_req)
+        assert bad_type_resp.status == 400
+
+        bad_json_req = worker.SimpleRequest(method="POST", url="http://rate-limiter/check", body="{invalid")
+        bad_json_resp = await do.on_fetch(bad_json_req)
+        assert bad_json_resp.status == 400
+
+        for i in range(5):
+            req = worker.SimpleRequest(
+                method="POST",
+                url="http://rate-limiter/check",
+                body=json.dumps({"key": "fetch:ip", "max_attempts": 5, "window_seconds": 60, "now": 2000.0 + i}),
+            )
+            resp = await do.on_fetch(req)
+            assert resp.status == 200
+
+        blocked_req = worker.SimpleRequest(
+            method="POST",
+            url="http://rate-limiter/check",
+            body=json.dumps({"key": "fetch:ip", "max_attempts": 5, "window_seconds": 60, "now": 2005.0}),
+        )
+        blocked_resp = await do.on_fetch(blocked_req)
+        assert blocked_resp.status == 429
+        assert blocked_resp.headers.get("Retry-After") == "55"
+
+    async def test_eval_rate_limit_fetch_stub_non_200_falls_back_to_kv(self):
+        mock_stub = MagicMock(spec=["fetch"])
+        mock_stub.fetch = AsyncMock(return_value=worker.Response(json.dumps({"error": "bad"}), status=400))
+        mock_binding = MagicMock()
+        mock_binding.idFromName.return_value = "id"
+        mock_binding.get.return_value = mock_stub
+
+        storage = {}
+        mock_kv = MagicMock()
+        mock_kv.get = AsyncMock(side_effect=lambda k: storage.get(k))
+        async def mock_put(k, v, expiration_ttl=None):
+            storage[k] = v
+        mock_kv.put = AsyncMock(side_effect=mock_put)
+
+        env = make_env()
+        env.RATE_LIMITER_DO = mock_binding
+        env.RATE_LIMIT_KV = mock_kv
+
+        res = await worker._eval_rate_limit(env, "login:198.51.100.2", max_attempts=1, window_seconds=60, now=1000.0)
+        assert res is None
+        assert "rl:login:198.51.100.2" in storage
+        blocked = await worker._eval_rate_limit(env, "login:198.51.100.2", max_attempts=1, window_seconds=60, now=1001.0)
+        assert blocked is not None
+        assert blocked.status == 429
+
+    async def test_kv_best_effort_fallback_under_concurrency(self):
+        storage = {}
+        mock_kv = MagicMock()
+        async def mock_get(key):
+            await asyncio.sleep(0)
+            return storage.get(key)
+        async def mock_put(key, val, expiration_ttl=None):
+            storage[key] = val
+        mock_kv.get = AsyncMock(side_effect=mock_get)
+        mock_kv.put = AsyncMock(side_effect=mock_put)
+
+        env = make_env()
+        env.RATE_LIMIT_KV = mock_kv
+
+        # KV fallback is best-effort under concurrent requests (no atomic CAS);
+        # verify concurrent calls complete cleanly and record state without crashing.
+        results = await asyncio.gather(*[
+            worker._eval_rate_limit(env, "login:concurrent", max_attempts=5, window_seconds=60, now=3000.0)
+            for _ in range(10)
+        ])
+        assert all(r is None or r.status == 429 for r in results)
+        assert "rl:login:concurrent" in storage

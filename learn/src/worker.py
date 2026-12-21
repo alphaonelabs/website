@@ -38,6 +38,7 @@ import base64
 import html as _html
 import datetime
 import hashlib
+import heapq
 import hmac as _hmac
 import json
 import math
@@ -58,10 +59,12 @@ import uuid
 
 _SENTRY_INITIALIZED = False
 _SENTRY_DSN: str = ""
-_AUTH_RATE_LIMIT_STATE: Dict[str, Dict[str, int]] = {}
+_AUTH_RATE_LIMIT_STATE: Dict[str, Dict[str, Any]] = {}
 _AUTH_RATE_LIMIT_WINDOW_SECONDS = 60
 _AUTH_RATE_LIMIT_MAX_ATTEMPTS = 5
 _AUTH_RATE_LIMIT_MAX_KEYS = 10000
+_AUTH_RATE_LIMIT_SWEEP_INTERVAL = 100
+_AUTH_RATE_LIMIT_SWEEP_CALLS = 0
 _AES_CRYPTO_KEY_CACHE: Dict[str, object] = {}
 
 
@@ -691,10 +694,11 @@ class RateLimiterDO(DurableObject):
         super().__init__(ctx, env)
         # key -> list of float timestamps
         self.windows: dict[str, list[float]] = {}
+        self._max_window: int = 60
 
     async def alarm(self):
         now = time.time()
-        cutoff = now - 60
+        cutoff = now - self._max_window
         expired = []
         for key, ts in list(self.windows.items()):
             active = [float(t) for t in ts if float(t) > cutoff]
@@ -720,6 +724,7 @@ class RateLimiterDO(DurableObject):
         if now is None:
             now = time.time()
         now = float(now)
+        self._max_window = max(self._max_window, int(window_seconds))
         cutoff = now - window_seconds
 
         if key not in self.windows and self.ctx and hasattr(self.ctx, "storage"):
@@ -745,6 +750,17 @@ class RateLimiterDO(DurableObject):
                             await self.ctx.storage.delete(f"rl:{k}")
                         except (AttributeError, RuntimeError, TypeError, ValueError, KeyError, OSError):
                             pass
+            if len(self.windows) >= self.MAX_KEYS:
+                oldest_k = min(
+                    self.windows.items(),
+                    key=lambda item: item[1][0] if item[1] else 0.0,
+                )[0]
+                self.windows.pop(oldest_k, None)
+                if self.ctx and hasattr(self.ctx, "storage"):
+                    try:
+                        await self.ctx.storage.delete(f"rl:{oldest_k}")
+                    except (AttributeError, RuntimeError, TypeError, ValueError, KeyError, OSError):
+                        pass
 
         if len(timestamps) >= max_attempts:
             oldest = timestamps[0]
@@ -813,7 +829,13 @@ class RateLimiterDO(DurableObject):
                 try:
                     text = await request.text()
                     body = json.loads(text) if text else {}
-                except (AttributeError, RuntimeError, TypeError, ValueError, KeyError, OSError, json.JSONDecodeError) as exc:
+                except json.JSONDecodeError:
+                    return Response(
+                        json.dumps({"error": "Invalid JSON body"}),
+                        status=400,
+                        headers={"Content-Type": "application/json", **_CORS},
+                    )
+                except (AttributeError, RuntimeError, TypeError, ValueError, KeyError, OSError) as exc:
                     print(f"[RateLimiterDO.on_fetch.body] error={exc!r}")
                     body = {}
                 if not isinstance(body, dict):
@@ -929,13 +951,15 @@ async def _eval_rate_limit(
                         if hdr_ra and str(hdr_ra).isdigit():
                             ra = int(hdr_ra)
                     return _too_many_requests(ra)
-                if getattr(res, "status", 200) >= 500:
+                if getattr(res, "status", 200) != 200:
                     raise RuntimeError(f"DO returned status {getattr(res, 'status', 200)}")
                 return None
         except (AttributeError, RuntimeError, TypeError, ValueError, KeyError, OSError) as exc:
             print(f"[rate_limit.do_error] {exc!r}")
 
-    # 2. KV binding check (RATE_LIMIT_KV or AUTH_RATE_LIMIT_KV)
+    # 2. Best-effort KV fallback (RATE_LIMIT_KV or AUTH_RATE_LIMIT_KV).
+    # Cloudflare KV lacks atomic compare-and-swap, so concurrent requests across
+    # isolates may race when the Durable Object is unavailable.
     kv_binding = None
     for kv_name in ("RATE_LIMIT_KV", "AUTH_RATE_LIMIT_KV"):
         if hasattr(env, kv_name):
@@ -967,30 +991,34 @@ async def _eval_rate_limit(
             print(f"[rate_limit.kv_error] {exc!r}")
 
     # 3. In-memory sliding-window fallback (_AUTH_RATE_LIMIT_STATE)
+    global _AUTH_RATE_LIMIT_SWEEP_CALLS
+    _AUTH_RATE_LIMIT_SWEEP_CALLS += 1
     max_keys = max(1, _auth_rate_limit_env_value(
         env, "AUTH_RATE_LIMIT_MAX_KEYS", _AUTH_RATE_LIMIT_MAX_KEYS
     ))
     stale_before = now - window_seconds
-    for stale_key, stale_state in list(_AUTH_RATE_LIMIT_STATE.items()):
-        raw_ts = stale_state.get("timestamps")
-        if raw_ts is None:
-            cnt = int(stale_state.get("count", 0))
-            w_start = float(stale_state.get("window_start", now))
-            raw_ts = [w_start] * cnt if w_start > stale_before else []
-        retained = [float(t) for t in raw_ts if float(t) > stale_before]
-        if not retained:
-            _AUTH_RATE_LIMIT_STATE.pop(stale_key, None)
-        else:
-            stale_state["timestamps"] = retained
-            stale_state["count"] = len(retained)
-            stale_state["window_start"] = retained[0]
+    if _AUTH_RATE_LIMIT_SWEEP_CALLS % _AUTH_RATE_LIMIT_SWEEP_INTERVAL == 0:
+        for stale_key, stale_state in list(_AUTH_RATE_LIMIT_STATE.items()):
+            raw_ts = stale_state.get("timestamps")
+            if raw_ts is None:
+                cnt = int(stale_state.get("count", 0))
+                w_start = float(stale_state.get("window_start", now))
+                raw_ts = [w_start] * cnt if w_start > stale_before else []
+            retained = [float(t) for t in raw_ts if float(t) > stale_before]
+            if not retained:
+                _AUTH_RATE_LIMIT_STATE.pop(stale_key, None)
+            else:
+                stale_state["timestamps"] = retained
+                stale_state["count"] = len(retained)
+                stale_state["window_start"] = retained[0]
 
     if len(_AUTH_RATE_LIMIT_STATE) > max_keys:
         overflow = len(_AUTH_RATE_LIMIT_STATE) - max_keys
-        oldest_keys = sorted(
+        oldest_keys = heapq.nsmallest(
+            overflow,
             _AUTH_RATE_LIMIT_STATE.items(),
             key=lambda item: float(item[1].get("window_start", 0)),
-        )[:overflow]
+        )
         for oldest_key, _ in oldest_keys:
             _AUTH_RATE_LIMIT_STATE.pop(oldest_key, None)
 
