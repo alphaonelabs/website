@@ -7,6 +7,9 @@ Tests for activities API handlers:
 
 import base64
 import json
+import sqlite3
+from types import SimpleNamespace
+from unittest.mock import patch
 import pytest
 from tests.helpers import (
     load_worker, MockRequest, MockRow, MockDB, make_env, make_stmt, json_request,
@@ -47,7 +50,7 @@ class TestApiListActivities:
         return MockRequest(method="GET", url=url)
 
     def _activity_row(self, aid="act-1", title="Python 101", atype="course",
-                      fmt="self_paced", sched="ongoing"):
+                      fmt="self_paced", sched="ongoing", tag_names=None):
         return MockRow(
             id=aid,
             title=title,
@@ -59,15 +62,13 @@ class TestApiListActivities:
             host_name_enc=_enc("Alice"),
             participant_count=5,
             session_count=2,
+            tag_names=tag_names,
         )
 
     async def test_returns_activities_list(self):
-        row = self._activity_row()
-        # prepare() call order: list query, then tags query per row
-        tags_row = MockRow(name="Python")
+        row = self._activity_row(tag_names='["Python"]')
         env = make_env(db=MockDB([
-            make_stmt(all_results=[row]),   # main query
-            make_stmt(all_results=[tags_row]),  # tags for row
+            make_stmt(all_results=[row]),   # single aggregate query
         ]))
         r = await worker.api_list_activities(self._req(), env)
         assert r.status == 200
@@ -75,6 +76,8 @@ class TestApiListActivities:
         assert "activities" in data
         assert len(data["activities"]) == 1
         assert data["activities"][0]["title"] == "Python 101"
+        assert data["activities"][0]["tags"] == ["Python"]
+        assert env.DB._idx == 1
 
     async def test_empty_db_returns_empty_list(self):
         env = make_env(db=MockDB([make_stmt(all_results=[])]))
@@ -83,68 +86,51 @@ class TestApiListActivities:
 
     async def test_type_filter_applied(self):
         row = self._activity_row(atype="meetup")
-        env = make_env(db=MockDB([
-            make_stmt(all_results=[row]),
-            make_stmt(all_results=[]),
-        ]))
+        env = make_env(db=MockDB([make_stmt(all_results=[row])]))
         r = await worker.api_list_activities(self._req("type=meetup"), env)
         data = _parse(r)
         assert len(data["activities"]) == 1
 
     async def test_format_filter_applied(self):
         row = self._activity_row(fmt="live")
-        env = make_env(db=MockDB([
-            make_stmt(all_results=[row]),
-            make_stmt(all_results=[]),
-        ]))
+        env = make_env(db=MockDB([make_stmt(all_results=[row])]))
         r = await worker.api_list_activities(self._req("format=live"), env)
         data = _parse(r)
         assert len(data["activities"]) == 1
 
     async def test_type_and_format_filter(self):
         row = self._activity_row()
-        env = make_env(db=MockDB([
-            make_stmt(all_results=[row]),
-            make_stmt(all_results=[]),
-        ]))
+        env = make_env(db=MockDB([make_stmt(all_results=[row])]))
         r = await worker.api_list_activities(self._req("type=course&format=self_paced"), env)
         assert r.status == 200
 
     async def test_tag_filter_unknown_tag_returns_empty(self):
-        # Tag not found → empty activities
-        env = make_env(db=MockDB([make_stmt(first=None)]))
+        # Tag not found → empty activities in 1 query
+        env = make_env(db=MockDB([make_stmt(all_results=[])]))
         r = await worker.api_list_activities(self._req("tag=NonExistent"), env)
         data = _parse(r)
         assert data["activities"] == []
+        assert env.DB._idx == 1
 
     async def test_tag_filter_known_tag(self):
-        tag_row = MockRow(id="tag-1")
-        act_row = self._activity_row()
-        env = make_env(db=MockDB([
-            make_stmt(first=tag_row),          # tag lookup
-            make_stmt(all_results=[act_row]),  # filtered activity query
-            make_stmt(all_results=[]),         # tags for activity
-        ]))
+        act_row = self._activity_row(tag_names='["Python","AI"]')
+        env = make_env(db=MockDB([make_stmt(all_results=[act_row])]))
         r = await worker.api_list_activities(self._req("tag=Python"), env)
         data = _parse(r)
         assert len(data["activities"]) == 1
+        assert data["activities"][0]["tags"] == ["Python", "AI"]
+        assert env.DB._idx == 1
 
     async def test_search_filter_matches_title(self):
         row = self._activity_row(title="Python for Beginners")
-        env = make_env(db=MockDB([
-            make_stmt(all_results=[row]),
-            make_stmt(all_results=[]),
-        ]))
+        env = make_env(db=MockDB([make_stmt(all_results=[row])]))
         r = await worker.api_list_activities(self._req("q=python"), env)
         data = _parse(r)
         assert len(data["activities"]) == 1
 
     async def test_search_filter_no_match(self):
         row = self._activity_row(title="Python for Beginners")
-        env = make_env(db=MockDB([
-            make_stmt(all_results=[row]),
-            make_stmt(all_results=[]),
-        ]))
+        env = make_env(db=MockDB([make_stmt(all_results=[row])]))
         r = await worker.api_list_activities(self._req("q=javascript"), env)
         # "javascript" not in "Python for Beginners" → filtered out
         data = _parse(r)
@@ -152,10 +138,7 @@ class TestApiListActivities:
 
     async def test_activity_fields_present(self):
         row = self._activity_row()
-        env = make_env(db=MockDB([
-            make_stmt(all_results=[row]),
-            make_stmt(all_results=[]),
-        ]))
+        env = make_env(db=MockDB([make_stmt(all_results=[row])]))
         r = await worker.api_list_activities(self._req(), env)
         act = _parse(r)["activities"][0]
         for field in ("id", "title", "description", "type", "format",
@@ -174,8 +157,7 @@ class TestApiListActivities:
             [failing_stmt]                           # first list query fails
             + init_db_stmts                          # init_db schema + migration statements
             + [
-                make_stmt(all_results=[row]),        # retried list query succeeds
-                make_stmt(all_results=[]),           # tags query
+                make_stmt(all_results=[row]),        # retried single list query succeeds
             ]
         ))
 
@@ -483,3 +465,221 @@ class TestApiCertificates:
         req = self._req(method="GET", path="/api/certificates/cert-uuid")
         r = await worker.api_get_certificate(req, env, "cert-uuid")
         assert r.status == 404
+
+
+# ---------------------------------------------------------------------------
+# N+1 Query Elimination & Batch Decryption (SQLite-backed query counter)
+# ---------------------------------------------------------------------------
+
+class _SqliteBoundStmt:
+    def __init__(self, conn, sql, params):
+        self._conn = conn
+        self._sql = sql
+        self._params = params
+
+    async def all(self):
+        cur = self._conn.execute(self._sql, self._params)
+        return SimpleNamespace(results=[MockRow(**dict(r)) for r in cur.fetchall()])
+
+    async def first(self):
+        cur = self._conn.execute(self._sql, self._params)
+        row = cur.fetchone()
+        return MockRow(**dict(row)) if row is not None else None
+
+    async def run(self):
+        cur = self._conn.execute(self._sql, self._params)
+        self._conn.commit()
+        return SimpleNamespace(meta={"changes": cur.rowcount})
+
+
+class _SqliteStmt(_SqliteBoundStmt):
+    def __init__(self, conn, sql):
+        super().__init__(conn, sql, ())
+
+    def bind(self, *params):
+        return _SqliteBoundStmt(self._conn, self._sql, params)
+
+
+class _CountingSqliteDB:
+    """In-memory SQLite D1 adapter that tracks exact SQL query count."""
+
+    def __init__(self):
+        self.conn = sqlite3.connect(":memory:")
+        self.conn.row_factory = sqlite3.Row
+        self.queries = []
+
+    def prepare(self, sql):
+        self.queries.append(sql)
+        return _SqliteStmt(self.conn, sql)
+
+    def reset_counts(self):
+        self.queries.clear()
+
+
+async def _setup_populated_sqlite_env():
+    db = _CountingSqliteDB()
+    env = make_env(db=db)
+    await worker.init_db(env)
+
+    # Seed 5 hosts
+    for h in range(5):
+        db.conn.execute(
+            "INSERT INTO users (id, username_hash, email_hash, name, username, email, password_hash, role)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                f"host-{h}",
+                f"uh-{h}",
+                f"eh-{h}",
+                _enc(f"Host {h}"),
+                _enc(f"host_{h}"),
+                _enc(f"host{h}@example.com"),
+                "pw",
+                _enc("host"),
+            ),
+        )
+
+    # Seed member user for dashboard joined activities
+    db.conn.execute(
+        "INSERT INTO users (id, username_hash, email_hash, name, username, email, password_hash, role)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            "member-1", "uh-m1", "eh-m1",
+            _enc("Member One"), _enc("member1"), _enc("m1@example.com"),
+            "pw", _enc("member"),
+        ),
+    )
+
+    # Seed tags (including one containing a comma)
+    tag_names = ["Python", "AI", "Web, Frontend", "Systems"]
+    for idx, tname in enumerate(tag_names):
+        db.conn.execute("INSERT INTO tags (id, name) VALUES (?, ?)", (f"tag-{idx}", tname))
+
+    # Seed 50 activities across 5 hosts with tags, enrollments, and sessions
+    for i in range(50):
+        aid = f"act-{i:02d}"
+        host_id = f"host-{i % 5}"
+        db.conn.execute(
+            "INSERT INTO activities (id, title, description, type, format, schedule_type, host_id, status, slug)"
+            " VALUES (?, ?, ?, 'course', 'self_paced', 'ongoing', ?, 'published', ?)",
+            (aid, f"Activity {i}", _enc(f"Description {i}"), host_id, aid),
+        )
+        # Attach 2 tags to most activities, 0 tags to every 10th activity
+        if i % 10 != 0:
+            db.conn.execute(
+                "INSERT INTO activity_tags (activity_id, tag_id) VALUES (?, ?)",
+                (aid, "tag-0"),
+            )
+            db.conn.execute(
+                "INSERT INTO activity_tags (activity_id, tag_id) VALUES (?, ?)",
+                (aid, f"tag-{(i % 3) + 1}"),
+            )
+        # Enroll member-1 in 10 activities hosted by others
+        if i < 10:
+            db.conn.execute(
+                "INSERT INTO enrollments (id, activity_id, user_id, role, status)"
+                " VALUES (?, ?, ?, 'participant', 'active')",
+                (f"enr-{i}", aid, "member-1"),
+            )
+
+    db.conn.commit()
+    db.reset_counts()
+    return db, env
+
+
+class TestQueryCountAndBatchDecrypt:
+    async def test_list_50_activities_executes_exactly_one_sql_query(self):
+        db, env = await _setup_populated_sqlite_env()
+        try:
+            req = MockRequest(method="GET", url="http://localhost/api/activities")
+            r = await worker.api_list_activities(req, env)
+            assert r.status == 200
+            data = _parse(r)
+            assert len(data["activities"]) == 50
+            assert len(db.queries) == 1
+
+            by_id = {a["id"]: a for a in data["activities"]}
+            assert by_id["act-00"]["tags"] == []
+            assert by_id["act-00"]["host_name"] == "Host 0"
+            assert by_id["act-00"]["description"] == "Description 0"
+            assert by_id["act-01"]["tags"] == ["Python", "Web, Frontend"]
+            assert by_id["act-02"]["tags"] == ["Python", "Systems"]
+            assert by_id["act-02"]["host_name"] == "Host 2"
+            assert by_id["act-02"]["participant_count"] == 1
+        finally:
+            db.conn.close()
+
+    async def test_list_activities_with_tag_filter_executes_exactly_one_sql_query(self):
+        db, env = await _setup_populated_sqlite_env()
+        try:
+            req = MockRequest(method="GET", url="http://localhost/api/activities?tag=AI")
+            r = await worker.api_list_activities(req, env)
+            assert r.status == 200
+            data = _parse(r)
+            assert len(db.queries) == 1
+            assert len(data["activities"]) > 0
+            for act in data["activities"]:
+                assert "AI" in act["tags"]
+                assert "Python" in act["tags"]
+        finally:
+            db.conn.close()
+
+    async def test_server_list_activities_executes_exactly_one_sql_query(self):
+        db, env = await _setup_populated_sqlite_env()
+        try:
+            payload = await worker._server_list_activities(env, limit=50)
+            assert len(db.queries) == 1
+            assert len(payload["activities"]) == 50
+        finally:
+            db.conn.close()
+
+    async def test_batch_decrypt_deduplicates_host_names_in_single_pass(self):
+        db, env = await _setup_populated_sqlite_env()
+        try:
+            orig = worker.decrypt_aes_with_key
+            decrypt_calls = []
+
+            async def _spy(ciphertext, crypto_key, secret):
+                decrypt_calls.append(ciphertext)
+                return await orig(ciphertext, crypto_key, secret)
+
+            with patch.object(worker, "decrypt_aes_with_key", side_effect=_spy):
+                req = MockRequest(method="GET", url="http://localhost/api/activities")
+                r = await worker.api_list_activities(req, env)
+
+            assert r.status == 200
+            assert len(db.queries) == 1
+            # 50 unique descriptions + 5 unique host names = 55 decryptions (not 100)
+            assert len(decrypt_calls) == 55
+        finally:
+            db.conn.close()
+
+    async def test_dashboard_eliminates_n_plus_one_tag_queries(self):
+        db, env = await _setup_populated_sqlite_env()
+        try:
+            # host-0 hosts 10 activities; enroll host-0 in 5 activities hosted by host-1..4
+            for i in range(1, 6):
+                db.conn.execute(
+                    "INSERT INTO enrollments (id, activity_id, user_id, role, status)"
+                    " VALUES (?, ?, ?, 'participant', 'active')",
+                    (f"enr-h0-{i}", f"act-{i:02d}", "host-0"),
+                )
+            db.conn.commit()
+            db.reset_counts()
+
+            tok = _make_host_token(uid="host-0", username="host_0", role="host")
+            req = MockRequest(method="GET", url="http://localhost/api/dashboard", headers=_auth_header(tok))
+            r = await worker.api_dashboard(req, env)
+            assert r.status == 200
+            data = _parse(r)
+
+            # Exactly 2 SQL queries (hosted + joined), never 2 + N_hosted + N_joined
+            assert len(db.queries) == 2
+            assert len(data["hosted_activities"]) == 10
+            assert len(data["joined_activities"]) == 5
+            hosted_by_id = {a["id"]: a for a in data["hosted_activities"]}
+            assert hosted_by_id["act-05"]["tags"] == ["Python", "Systems"]
+            joined_by_id = {a["id"]: a for a in data["joined_activities"]}
+            assert joined_by_id["act-01"]["host_name"] == "Host 1"
+            assert joined_by_id["act-01"]["tags"] == ["Python", "Web, Frontend"]
+        finally:
+            db.conn.close()

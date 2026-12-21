@@ -34,6 +34,7 @@ Security model
 Static HTML pages (public/) are served via Workers Sites (KV binding).
 """
 
+import asyncio
 import base64
 import html as _html
 import datetime
@@ -296,6 +297,25 @@ def _encrypt_xor(plaintext: str, secret: str) -> str:
     data = plaintext.encode("utf-8")
     ks   = (key * (len(data) // len(key) + 1))[: len(data)]
     return base64.b64encode(bytes(a ^ b for a, b in zip(data, ks))).decode("ascii")
+
+
+async def _batch_decrypt_aes(values, secret: str) -> Dict[str, str]:
+    """Decrypt unique non-empty ciphertexts concurrently in a single edge pass."""
+    unique = []
+    seen = set()
+    for val in values:
+        s = val or ""
+        if s and s not in seen:
+            seen.add(s)
+            unique.append(s)
+    if not unique:
+        return {}
+    has_v1 = any(s.startswith("v1:") for s in unique)
+    crypto_key = await _get_aes_crypto_key(secret) if has_v1 else None
+    decrypted = await asyncio.gather(
+        *(decrypt_aes_with_key(s, crypto_key, secret) for s in unique)
+    )
+    return dict(zip(unique, decrypted))
 
 
 def _decrypt_xor(ciphertext: str, secret: str) -> str:
@@ -2189,6 +2209,146 @@ async def api_list_activities(req, env):
     return json_resp(await _activity_list_payload(req, env))
 
 
+def _parse_tag_names(raw: Any) -> list:
+    """Parse aggregated tag names from JSON array, comma-separated string, or sequence."""
+    if not raw:
+        return []
+    items = raw if isinstance(raw, (list, tuple)) else None
+    if items is None:
+        raw_s = str(raw).strip()
+        if not raw_s:
+            return []
+        if raw_s.startswith("["):
+            try:
+                parsed = json.loads(raw_s)
+                if isinstance(parsed, list):
+                    items = parsed
+            except Exception:
+                items = None
+        if items is None:
+            items = raw_s.split(",")
+    seen = set()
+    tags = []
+    for item in items:
+        if item is None:
+            continue
+        name = str(item).strip()
+        if name and name not in seen:
+            seen.add(name)
+            tags.append(name)
+    return tags
+
+
+def _build_activity_list_query(
+    *,
+    atype: Optional[str] = None,
+    fmt: Optional[str] = None,
+    tag: Optional[str] = None,
+    status: str = "catalog",
+    featured_first: bool = False,
+    limit: Optional[int] = None,
+):
+    """Build a single SQLite aggregate query for activity listings with tags."""
+    base_q = (
+        "SELECT a.id,a.title,a.description,a.type,a.format,a.schedule_type,"
+        "a.created_at,a.status,a.slug,a.image_url,a.price_cents,a.price_currency,"
+        "a.max_students,a.level,a.is_featured,u.name AS host_name_enc,"
+        "(SELECT COUNT(*) FROM enrollments WHERE activity_id=a.id AND status='active')"
+        " AS participant_count,"
+        "(SELECT COUNT(*) FROM activity_interest WHERE activity_id=a.id AND status='interested')"
+        " AS interest_count,"
+        "(SELECT COUNT(*) FROM sessions WHERE activity_id=a.id) AS session_count,"
+        "CASE WHEN COUNT(t.name)=0 THEN '[]' ELSE json_group_array(t.name) END AS tag_names"
+        " FROM activities a"
+        " JOIN users u ON a.host_id=u.id"
+        " LEFT JOIN activity_tags at2 ON at2.activity_id=a.id"
+        " LEFT JOIN tags t ON at2.tag_id=t.id"
+    )
+    clauses = []
+    binds = []
+    if tag:
+        clauses.append(
+            "EXISTS (SELECT 1 FROM activity_tags atf JOIN tags tf ON tf.id=atf.tag_id"
+            " WHERE atf.activity_id=a.id AND tf.name=?)"
+        )
+        binds.append(tag)
+    if status == "catalog":
+        clauses.append("COALESCE(a.status,'published') IN ('published','waitlist')")
+    elif status != "all":
+        clauses.append("a.status=?")
+        binds.append(status)
+    if atype:
+        clauses.append("a.type=?")
+        binds.append(atype)
+    if fmt:
+        clauses.append("a.format=?")
+        binds.append(fmt)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    order_clause = (
+        " ORDER BY a.is_featured DESC, a.created_at DESC"
+        if featured_first
+        else " ORDER BY a.created_at DESC"
+    )
+    sql = base_q + where + " GROUP BY a.id" + order_clause
+    if limit is not None:
+        sql += " LIMIT ?"
+        binds.append(int(limit))
+    return sql, binds
+
+
+async def _serialize_activity_rows(rows, enc: str, *, search: str = "") -> list:
+    """Batch-decrypt descriptions and host names and serialize activity rows."""
+    if not rows:
+        return []
+    plain_map = await _batch_decrypt_aes(
+        (
+            val
+            for row in rows
+            for val in (
+                getattr(row, "description", "") or "",
+                getattr(row, "host_name_enc", "") or "",
+            )
+        ),
+        enc,
+    )
+    activities = []
+    search_l = (search or "").lower()
+    for row in rows:
+        desc = plain_map.get(getattr(row, "description", "") or "", "")
+        host_name = plain_map.get(getattr(row, "host_name_enc", "") or "", "")
+        if search_l and (
+            search_l not in (row.title or "").lower()
+            and search_l not in (desc or "").lower()
+        ):
+            continue
+        raw_tags = getattr(row, "tag_names", None)
+        if raw_tags is None:
+            raw_tags = getattr(row, "tags", None)
+        activities.append({
+            "id":                row.id,
+            "title":             row.title,
+            "description":       desc,
+            "type":              row.type,
+            "format":            row.format,
+            "schedule_type":     row.schedule_type,
+            "status":            getattr(row, "status", "published"),
+            "slug":              getattr(row, "slug", "") or "",
+            "image_url":         getattr(row, "image_url", "") or "",
+            "price_cents":       int(getattr(row, "price_cents", 0) or 0),
+            "price_currency":    getattr(row, "price_currency", "USD") or "USD",
+            "max_students":      getattr(row, "max_students", 0) or 0,
+            "level":             getattr(row, "level", "") or "",
+            "is_featured":       bool(getattr(row, "is_featured", 0)),
+            "host_name":         host_name,
+            "participant_count": int(getattr(row, "participant_count", 0) or 0),
+            "interest_count":    int(getattr(row, "interest_count", 0) or 0),
+            "session_count":     int(getattr(row, "session_count", 0) or 0),
+            "tags":              _parse_tag_names(raw_tags),
+            "created_at":        row.created_at,
+        })
+    return activities
+
+
 async def _activity_list_payload(req, env):
     parsed = urlparse(req.url)
     params = parse_qs(parsed.query)
@@ -2211,44 +2371,12 @@ async def _activity_list_payload(req, env):
     except Exception:
         page_size = None
 
-    base_q = (
-        "SELECT a.id,a.title,a.description,a.type,a.format,a.schedule_type,"
-        "a.created_at,a.status,a.slug,a.image_url,a.price_cents,a.price_currency,"
-        "a.max_students,a.level,a.is_featured,u.name AS host_name_enc,"
-        "(SELECT COUNT(*) FROM enrollments WHERE activity_id=a.id AND status='active')"
-        " AS participant_count,"
-        "(SELECT COUNT(*) FROM activity_interest WHERE activity_id=a.id AND status='interested')"
-        " AS interest_count,"
-        "(SELECT COUNT(*) FROM sessions WHERE activity_id=a.id) AS session_count"
-        " FROM activities a JOIN users u ON a.host_id=u.id"
+    sql, binds = _build_activity_list_query(
+        atype=atype, fmt=fmt, tag=tag, status=status,
     )
 
     async def fetch_activities():
-        join = ""
-        clauses = []
-        binds = []
-        if tag:
-            tag_row = await env.DB.prepare(
-                "SELECT id FROM tags WHERE name=?"
-            ).bind(tag).first()
-            if not tag_row:
-                return _empty_d1_result()
-            join = " JOIN activity_tags at2 ON at2.activity_id=a.id"
-            clauses.append("at2.tag_id=?")
-            binds.append(tag_row.id)
-        if status == "catalog":
-            clauses.append("COALESCE(a.status,'published') IN ('published','waitlist')")
-        elif status != "all":
-            clauses.append("a.status=?")
-            binds.append(status)
-        if atype:
-            clauses.append("a.type=?")
-            binds.append(atype)
-        if fmt:
-            clauses.append("a.format=?")
-            binds.append(fmt)
-        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-        stmt = env.DB.prepare(base_q + join + where + " ORDER BY a.created_at DESC")
+        stmt = env.DB.prepare(sql)
         return await stmt.bind(*binds).all() if binds else await stmt.all()
 
     try:
@@ -2260,53 +2388,7 @@ async def _activity_list_payload(req, env):
         res = await fetch_activities()
 
     rows = list(res.results or [])
-    tag_map = {}
-    if rows:
-        try:
-            placeholders = ",".join(["?"] * len(rows))
-            tag_res = await env.DB.prepare(
-                "SELECT at2.activity_id,t.name FROM tags t"
-                " JOIN activity_tags at2 ON at2.tag_id=t.id"
-                f" WHERE at2.activity_id IN ({placeholders})"
-            ).bind(*[row.id for row in rows]).all()
-            for tag_row in tag_res.results or []:
-                tag_map.setdefault(tag_row.activity_id, []).append(tag_row.name)
-        except Exception:
-            tag_map = {}
-
-    activities = []
-    search_l = (search or "").lower()
-    for row in rows:
-        desc      = await decrypt_aes(row.description or "", enc)
-        host_name = await decrypt_aes(row.host_name_enc or "", enc)
-        if search_l and (
-            search_l not in (row.title or "").lower()
-            and search_l not in (desc or "").lower()
-        ):
-            continue
-
-        activities.append({
-            "id":                row.id,
-            "title":             row.title,
-            "description":       desc,
-            "type":              row.type,
-            "format":            row.format,
-            "schedule_type":     row.schedule_type,
-            "status":            getattr(row, "status", "published"),
-            "slug":              getattr(row, "slug", "") or "",
-            "image_url":         getattr(row, "image_url", "") or "",
-            "price_cents":       int(getattr(row, "price_cents", 0) or 0),
-            "price_currency":    getattr(row, "price_currency", "USD") or "USD",
-            "max_students":      getattr(row, "max_students", 0) or 0,
-            "level":             getattr(row, "level", "") or "",
-            "is_featured":       bool(getattr(row, "is_featured", 0)),
-            "host_name":         host_name,
-            "participant_count": row.participant_count,
-            "interest_count":    int(getattr(row, "interest_count", 0) or 0),
-            "session_count":     row.session_count,
-            "tags":              tag_map.get(row.id, []),
-            "created_at":        row.created_at,
-        })
+    activities = await _serialize_activity_rows(rows, enc, search=search or "")
 
     total = len(activities)
     if page_size:
@@ -3380,60 +3462,85 @@ async def api_dashboard(req, env):
         "SELECT a.id,a.title,a.description,a.slug,a.type,a.format,a.schedule_type,a.created_at,"
         "(SELECT COUNT(*) FROM enrollments WHERE activity_id=a.id AND status='active')"
         " AS participant_count,"
-        "(SELECT COUNT(*) FROM sessions WHERE activity_id=a.id) AS session_count"
-        " FROM activities a WHERE a.host_id=? ORDER BY a.created_at DESC"
+        "(SELECT COUNT(*) FROM sessions WHERE activity_id=a.id) AS session_count,"
+        "CASE WHEN COUNT(t.name)=0 THEN '[]' ELSE json_group_array(t.name) END AS tag_names"
+        " FROM activities a"
+        " LEFT JOIN activity_tags at2 ON at2.activity_id=a.id"
+        " LEFT JOIN tags t ON at2.tag_id=t.id"
+        " WHERE a.host_id=?"
+        " GROUP BY a.id"
+        " ORDER BY a.created_at DESC"
     ).bind(user["id"]).all()
 
+    res2 = await env.DB.prepare(
+        "SELECT a.id,a.title,a.description,a.slug,a.type,a.format,a.schedule_type,"
+        "e.role AS enr_role,e.status AS enr_status,e.created_at AS joined_at,"
+        "u.name AS host_name_enc,"
+        "CASE WHEN COUNT(t.name)=0 THEN '[]' ELSE json_group_array(t.name) END AS tag_names"
+        " FROM enrollments e"
+        " JOIN activities a ON e.activity_id=a.id"
+        " JOIN users u ON a.host_id=u.id"
+        " LEFT JOIN activity_tags at2 ON at2.activity_id=a.id"
+        " LEFT JOIN tags t ON at2.tag_id=t.id"
+        " WHERE e.user_id=?"
+        " GROUP BY e.id"
+        " ORDER BY e.created_at DESC"
+    ).bind(user["id"]).all()
+
+    hosted_rows = list(res.results or [])
+    joined_rows = list(res2.results or [])
+    plain_map = await _batch_decrypt_aes(
+        [
+            val
+            for r in hosted_rows
+            for val in (getattr(r, "description", "") or "",)
+        ] + [
+            val
+            for r in joined_rows
+            for val in (
+                getattr(r, "description", "") or "",
+                getattr(r, "host_name_enc", "") or "",
+            )
+        ],
+        enc,
+    )
+
     hosted = []
-    for r in res.results or []:
-        desc = await decrypt_aes(r.description or "", enc)
-        t_res = await env.DB.prepare(
-            "SELECT t.name FROM tags t JOIN activity_tags at2 ON at2.tag_id=t.id"
-            " WHERE at2.activity_id=?"
-        ).bind(r.id).all()
+    for r in hosted_rows:
+        raw_tags = getattr(r, "tag_names", None)
+        if raw_tags is None:
+            raw_tags = getattr(r, "tags", None)
         hosted.append({
             "id":                r.id,
             "slug":              getattr(r, "slug", "") or "",
             "title":             r.title,
-            "description":       desc,
+            "description":       plain_map.get(getattr(r, "description", "") or "", ""),
             "type":              r.type,
             "format":            r.format,
             "schedule_type":     r.schedule_type,
             "participant_count": r.participant_count,
             "session_count":     r.session_count,
-            "tags":              [t.name for t in (t_res.results or [])],
+            "tags":              _parse_tag_names(raw_tags),
             "created_at":        r.created_at,
         })
 
-    res2 = await env.DB.prepare(
-        "SELECT a.id,a.title,a.description,a.slug,a.type,a.format,a.schedule_type,"
-        "e.role AS enr_role,e.status AS enr_status,e.created_at AS joined_at,"
-        "u.name AS host_name_enc"
-        " FROM enrollments e"
-        " JOIN activities a ON e.activity_id=a.id"
-        " JOIN users u ON a.host_id=u.id"
-        " WHERE e.user_id=? ORDER BY e.created_at DESC"
-    ).bind(user["id"]).all()
-
     joined = []
-    for r in res2.results or []:
-        desc = await decrypt_aes(r.description or "", enc)
-        t_res = await env.DB.prepare(
-            "SELECT t.name FROM tags t JOIN activity_tags at2 ON at2.tag_id=t.id"
-            " WHERE at2.activity_id=?"
-        ).bind(r.id).all()
+    for r in joined_rows:
+        raw_tags = getattr(r, "tag_names", None)
+        if raw_tags is None:
+            raw_tags = getattr(r, "tags", None)
         joined.append({
             "id":            r.id,
             "slug":          getattr(r, "slug", "") or "",
             "title":         r.title,
-            "description":   desc,
+            "description":   plain_map.get(getattr(r, "description", "") or "", ""),
             "type":          r.type,
             "format":        r.format,
             "schedule_type": r.schedule_type,
             "enr_role":      r.enr_role,
             "enr_status":    r.enr_status,
-            "host_name":     await decrypt_aes(r.host_name_enc or "", enc),
-            "tags":          [t.name for t in (t_res.results or [])],
+            "host_name":     plain_map.get(getattr(r, "host_name_enc", "") or "", ""),
+            "tags":          _parse_tag_names(raw_tags),
             "joined_at":     r.joined_at,
         })
 
@@ -6875,94 +6982,25 @@ async def _server_list_activities(env, *, limit: int = 1000, atype: str = "", fm
     if status not in {"catalog", "published", "waitlist", "draft", "archived", "all"}:
         status = "catalog"
     enc = env.ENCRYPTION_KEY
-    base_q = (
-        "SELECT a.id,a.title,a.description,a.type,a.format,a.schedule_type,"
-        "a.created_at,a.status,a.slug,a.image_url,a.price_cents,a.price_currency,"
-        "a.max_students,a.level,a.is_featured,u.name AS host_name_enc,"
-        "(SELECT COUNT(*) FROM enrollments WHERE activity_id=a.id AND status='active') AS participant_count,"
-        "(SELECT COUNT(*) FROM activity_interest WHERE activity_id=a.id AND status='interested') AS interest_count,"
-        "(SELECT COUNT(*) FROM sessions WHERE activity_id=a.id) AS session_count"
-        " FROM activities a JOIN users u ON a.host_id=u.id"
+    sql, binds = _build_activity_list_query(
+        atype=atype or None,
+        fmt=fmt or None,
+        tag=tag or None,
+        status=status,
+        featured_first=True,
+        limit=limit,
     )
 
-    async def fetch_rows():
-        order = " ORDER BY a.is_featured DESC, a.created_at DESC LIMIT " + str(limit)
-        join = ""
-        clauses = []
-        binds = []
-        if tag:
-            tag_row = await env.DB.prepare("SELECT id FROM tags WHERE name=?").bind(tag).first()
-            if not tag_row:
-                return _empty_d1_result()
-            join = " JOIN activity_tags at2 ON at2.activity_id=a.id"
-            clauses.append("at2.tag_id=?")
-            binds.append(tag_row.id)
-        if status == "catalog":
-            clauses.append("COALESCE(a.status,'published') IN ('published','waitlist')")
-        elif status != "all":
-            clauses.append("a.status=?")
-            binds.append(status)
-        if atype:
-            clauses.append("a.type=?")
-            binds.append(atype)
-        if fmt:
-            clauses.append("a.format=?")
-            binds.append(fmt)
-        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-        stmt = env.DB.prepare(base_q + join + where + order)
-        return await stmt.bind(*binds).all() if binds else await stmt.all()
-
     try:
-        res = await fetch_rows()
+        stmt = env.DB.prepare(sql)
+        res = await stmt.bind(*binds).all() if binds else await stmt.all()
     except Exception as exc:
         if _is_no_such_table_error(exc):
             return {"activities": [], "pagination": {"page": 1, "page_size": limit, "total": 0, "total_pages": 1}}
         raise
 
     rows = list(res.results or [])
-    tag_map = {}
-    if rows:
-        try:
-            placeholders = ",".join(["?"] * len(rows))
-            tag_res = await env.DB.prepare(
-                "SELECT at2.activity_id,t.name FROM tags t JOIN activity_tags at2 ON at2.tag_id=t.id"
-                f" WHERE at2.activity_id IN ({placeholders})"
-            ).bind(*[row.id for row in rows]).all()
-            for tag_row in tag_res.results or []:
-                tag_map.setdefault(tag_row.activity_id, []).append(tag_row.name)
-        except Exception:
-            tag_map = {}
-
-    activities = []
-    search_l = (search or "").lower()
-    for row in rows:
-        desc = await decrypt_aes(row.description or "", enc)
-        host_name = await decrypt_aes(row.host_name_enc or "", enc)
-        if search_l and search_l not in (row.title or "").lower() and search_l not in (desc or "").lower():
-            continue
-        tags = tag_map.get(row.id, [])
-        activities.append({
-            "id": row.id,
-            "title": row.title,
-            "description": desc,
-            "type": row.type,
-            "format": row.format,
-            "schedule_type": row.schedule_type,
-            "status": getattr(row, "status", "published"),
-            "slug": getattr(row, "slug", "") or "",
-            "image_url": getattr(row, "image_url", "") or "",
-            "price_cents": int(getattr(row, "price_cents", 0) or 0),
-            "price_currency": getattr(row, "price_currency", "USD") or "USD",
-            "max_students": getattr(row, "max_students", 0) or 0,
-            "level": getattr(row, "level", "") or "",
-            "is_featured": bool(getattr(row, "is_featured", 0)),
-            "host_name": host_name,
-            "participant_count": int(getattr(row, "participant_count", 0) or 0),
-            "interest_count": int(getattr(row, "interest_count", 0) or 0),
-            "session_count": int(getattr(row, "session_count", 0) or 0),
-            "tags": tags,
-            "created_at": row.created_at,
-        })
+    activities = await _serialize_activity_rows(rows, enc, search=search or "")
     return {"activities": activities, "pagination": {"page": 1, "page_size": limit, "total": len(activities), "total_pages": 1}}
 
 
