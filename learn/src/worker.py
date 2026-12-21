@@ -2970,14 +2970,9 @@ async def api_activity_calendar_ics(activity_ref: str, req, env):
     filename = f"activity-{clean_slug}.ics"
 
     has_auth_context = bool(raw_token or auth_header or user)
-    if has_full_access:
+    if has_full_access or has_auth_context:
         cache_headers = {
             "Cache-Control": "private, no-store",
-            "Vary": "Authorization",
-        }
-    elif has_auth_context:
-        cache_headers = {
-            "Cache-Control": "private, max-age=60",
             "Vary": "Authorization",
         }
     else:
