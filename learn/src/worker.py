@@ -407,8 +407,6 @@ def get_pepper(env: Any | None = None) -> bytes:
       4. Fallback to _DEFAULT_PEPPER only when an explicit dev/test signal is present
       5. Fail closed and raise RuntimeError otherwise.
     """
-    global _ACTIVE_PEPPER
-
     # 1. Check explicit env binding
     raw = None
     if env is not None:
@@ -499,28 +497,31 @@ def verify_password(
     Includes backward-compatible verification for hashes created with legacy
     defaults so operators can deploy a new pepper without locking out existing users.
     """
+    if not stored:
+        return False
     if _verify_django_password(password, stored):
         return True
 
     # 1. Primary verification against current active pepper
     if _hmac.compare_digest(
         hash_password(password, username, pepper=pepper, env=env),
-        stored or "",
+        stored,
     ):
         return True
 
-    # 2. Backward compatibility with legacy unkeyed salt using default pepper
-    legacy_default_salt = hashlib.sha256(_DEFAULT_PEPPER + username.encode("utf-8")).digest()
-    legacy_default_dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), legacy_default_salt, _PBKDF2_IT)
-    if _hmac.compare_digest(base64.b64encode(legacy_default_dk).decode("ascii"), stored or ""):
-        return True
+    # Legacy fallbacks only apply when verifying against runtime environment config
+    if pepper is None:
+        # 2. Backward compatibility with legacy unkeyed salt using default pepper
+        legacy_default_salt = hashlib.sha256(_DEFAULT_PEPPER + username.encode("utf-8")).digest()
+        legacy_default_dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), legacy_default_salt, _PBKDF2_IT)
+        if _hmac.compare_digest(base64.b64encode(legacy_default_dk).decode("ascii"), stored):
+            return True
 
-    # 3. Backward compatibility with default pepper if active pepper is custom
-    curr_p = pepper if pepper is not None else get_pepper(env)
-    if curr_p != _DEFAULT_PEPPER:
-        if _hmac.compare_digest(
+        # 3. Backward compatibility with default pepper if active pepper is custom
+        curr_p = get_pepper(env)
+        if curr_p != _DEFAULT_PEPPER and _hmac.compare_digest(
             hash_password(password, username, pepper=_DEFAULT_PEPPER),
-            stored or "",
+            stored,
         ):
             return True
 
@@ -2033,16 +2034,6 @@ async def api_login(req, env):
     if not verify_password(password, password_hash, stored_username, env=env):
         return err("Invalid username or password", 401)
 
-    # Automatically re-hash and upgrade legacy hashes to current pepper upon successful login
-    try:
-        current_expected_hash = hash_password(password, stored_username, env=env)
-        if password_hash != current_expected_hash:
-            await env.DB.prepare(
-                "UPDATE users SET password_hash=? WHERE id=?"
-            ).bind(current_expected_hash, user_id).run()
-    except Exception:
-        pass
-
     if not row.email_verified:
         return json_resp(
             {
@@ -2052,6 +2043,16 @@ async def api_login(req, env):
             },
             403,
         )
+
+    # Automatically re-hash and upgrade legacy hashes to current pepper upon successful login
+    try:
+        current_expected_hash = hash_password(password, stored_username, env=env)
+        if password_hash != current_expected_hash:
+            await env.DB.prepare(
+                "UPDATE users SET password_hash=? WHERE id=?"
+            ).bind(current_expected_hash, user_id).run()
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_login.rehash_password")
 
     real_role = await decrypt_aes(role_enc, enc)
     real_name = await decrypt_aes(name_enc, enc)

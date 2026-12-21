@@ -218,4 +218,33 @@ class TestDynamicPasswordPepper:
         custom_env = make_env(password_pepper="custom-active-pepper-987")
         worker.init_pepper(custom_env)
         assert worker.verify_password("SecretPass123!", legacy_hash, "user1", env=custom_env) is True
+        assert worker.verify_password("SecretPass123!", legacy_hash, "user1", pepper=b"wrong-pepper") is False
+
+    async def test_api_login_upgrades_legacy_hash_to_active_pepper(self):
+        from tests.helpers import MockDB, MockRow, json_request, make_stmt
+
+        worker._AUTH_RATE_LIMIT_STATE.clear()
+        legacy_hash = worker.hash_password("SecretPass123!", "alice", pepper=worker._DEFAULT_PEPPER)
+        custom_env = make_env(password_pepper="upgraded-active-pepper")
+        enc = custom_env.ENCRYPTION_KEY
+        row = MockRow(
+            id="uid-alice",
+            password_hash=legacy_hash,
+            role=await worker.encrypt_aes("member", enc),
+            name=await worker.encrypt_aes("Alice", enc),
+            username=await worker.encrypt_aes("alice", enc),
+            email_verified=1,
+            avatar_url=None,
+        )
+        update_stmt = make_stmt()
+        custom_env.DB = MockDB([make_stmt(first=row), update_stmt])
+        req = json_request(
+            "/api/login",
+            {"username": "alice", "password": "SecretPass123!"},
+            headers={"CF-Connecting-IP": "127.0.0.1"},
+        )
+        r = await worker.api_login(req, custom_env)
+        assert r.status == 200
+        expected_hash = worker.hash_password("SecretPass123!", "alice", env=custom_env)
+        update_stmt.bind.assert_called_once_with(expected_hash, "uid-alice")
 
