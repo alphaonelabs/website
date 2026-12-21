@@ -62,7 +62,27 @@
     .empty { color: var(--muted); }
     .err { color: #dc2626; }
     .pulse { animation: pulse 1.2s ease-in-out infinite; }
+    .sub { font: 500 12px/1.3 "JetBrains Mono", monospace; color: var(--muted); margin: 6px 0 0; }
+    .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 14px; }
+    .input { min-height: 40px; padding: 8px 12px; border: 1px solid var(--hard); border-radius: 4px; background: var(--bg); color: var(--fg); font: 14px/1.3 Inter, sans-serif; min-width: 240px; flex: 1; max-width: 420px; }
+    .input:focus-visible, select.input:focus-visible { outline: 3px solid var(--gold); outline-offset: 2px; }
+    select.input { flex: 0 0 auto; min-width: 96px; }
+    .table-wrapper { overflow: auto; max-inline-size: 100%; max-block-size: min(460px, 75vh); border: 1px solid var(--hard); border-radius: 6px; container-type: inline-size; }
+    .table-wrapper table { border: 0; border-radius: 0; border-collapse: separate; border-spacing: 0; }
+    .table-wrapper thead th { position: sticky; inset-block-start: 0; z-index: 1; background: var(--bg); }
+    .pager { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-top: 12px; }
+    .btn[disabled] { opacity: .45; cursor: not-allowed; }
+    .btn-sm { min-height: 32px; padding: 0 10px; font-size: 12px; }
+    .pill { display: inline-block; padding: 2px 7px; border: 1px solid var(--hard); border-radius: 3px; font: 700 11px/1.2 "JetBrains Mono", monospace; text-transform: uppercase; }
+    .pill--ok { border-color: var(--gold); color: var(--gold-ink); }
     @keyframes pulse { 0%, 100% { opacity: .45; } 50% { opacity: 1; } }
+    @container (width < 600px) {
+      .stack-table, .stack-table thead, .stack-table tbody, .stack-table tr, .stack-table th, .stack-table td { display: block; }
+      .stack-table thead { display: none; }
+      .stack-table tr { border-bottom: 1px solid var(--hard); padding: 6px 0; }
+      .stack-table td { border-top: 0; padding: 5px 12px; }
+      .stack-table td[data-label]::before { content: attr(data-label) ": "; font: 700 11px/1.2 "JetBrains Mono", monospace; text-transform: uppercase; color: var(--muted); }
+    }
     @media (max-width: 760px) {
       .tiles { grid-template-columns: 1fr 1fr; }
       .tile:nth-child(3) { border-left: 0; }
@@ -115,12 +135,81 @@
       <p class="status">Counts page loads by real browsers. Bots, prefetches, API calls and assets are skipped. No IP addresses, cookies or user ids are stored.</p>
     </section>
 
+    <section aria-labelledby="health-title">
+      <div class="section-head">
+        <h2 id="health-title">System health &amp; isolate metrics</h2>
+        <p class="eyebrow" id="isolate-summary">Loading…</p>
+      </div>
+      <div class="tiles">
+        <div class="tile"><p class="eyebrow">D1 storage</p><p class="num gold" id="m-d1">-</p><p class="sub" id="m-d1-sub"></p></div>
+        <div class="tile"><p class="eyebrow">DO WebSockets</p><p class="num" id="m-ws">-</p><p class="sub" id="m-ws-sub"></p></div>
+        <div class="tile"><p class="eyebrow">Signups (7d)</p><p class="num" id="m-vel">-</p><p class="sub" id="m-vel-sub"></p></div>
+        <div class="tile"><p class="eyebrow">Errors (24h)</p><p class="num" id="m-err">-</p><p class="sub" id="m-err-sub"></p></div>
+      </div>
+      <div style="margin-top:18px">
+        <p class="eyebrow" id="error-logs-title" style="margin-bottom:10px">Recent error logs (active isolate)</p>
+        <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="error-logs-title">
+          <table class="stack-table">
+            <thead><tr><th>Time (UTC)</th><th>Where</th><th>Type</th><th>Message</th><th>Path</th></tr></thead>
+            <tbody id="error-logs-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section aria-labelledby="lookup-title">
+      <div class="section-head">
+        <h2 id="lookup-title">User lookup (blind index)</h2>
+        <p class="eyebrow" id="lookup-meta">O(1) HMAC-SHA256 index</p>
+      </div>
+      <form id="user-lookup-form" class="toolbar">
+        <label class="eyebrow" for="user-lookup-q">Query</label>
+        <input id="user-lookup-q" class="input" type="search" placeholder="Exact username, email, or user ID" autocomplete="off" />
+        <button class="btn btn--gold" type="submit">Lookup</button>
+        <button id="user-lookup-clear" class="btn" type="button">Clear</button>
+      </form>
+      <div id="user-lookup-wrap" class="table-wrapper" tabindex="0" role="region" aria-labelledby="lookup-title" hidden>
+        <table class="stack-table">
+          <thead><tr><th>ID</th><th>Username</th><th>Name</th><th>Email</th><th>Role</th><th>Verified</th><th>Created</th></tr></thead>
+          <tbody id="user-lookup-body"></tbody>
+        </table>
+      </div>
+      <p id="user-lookup-status" class="status"></p>
+    </section>
+
     <section aria-labelledby="tables-title">
       <div class="section-head">
         <h2 id="tables-title">Database</h2>
         <p class="eyebrow" id="tables-summary"></p>
       </div>
-      <table><thead><tr><th>Table</th><th class="n">Rows</th></tr></thead><tbody id="rows"></tbody></table>
+      <table><thead><tr><th>Table</th><th class="n">Rows</th><th class="n">Inspect</th></tr></thead><tbody id="rows"></tbody></table>
+
+      <div id="table-inspector" style="margin-top:24px" hidden>
+        <div class="section-head">
+          <h2 id="inspector-title">Table inspector</h2>
+          <p class="eyebrow" id="inspector-summary"></p>
+        </div>
+        <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="inspector-title">
+          <table>
+            <thead id="inspector-head"></thead>
+            <tbody id="inspector-body"></tbody>
+          </table>
+        </div>
+        <div class="pager">
+          <div class="actions">
+            <button id="inspector-prev" class="btn btn-sm" type="button">Previous</button>
+            <button id="inspector-next" class="btn btn-sm" type="button">Next</button>
+          </div>
+          <p class="eyebrow" id="inspector-page-info"></p>
+          <label class="eyebrow">Rows
+            <select id="inspector-limit" class="input" aria-label="Rows per page">
+              <option value="10">10</option>
+              <option value="25" selected>25</option>
+              <option value="50">50</option>
+            </select>
+          </label>
+        </div>
+      </div>
     </section>
 
     <p id="status" class="status">Loading…</p>
@@ -176,8 +265,130 @@
       var total = rows.reduce(function (s, r) { return s + Number(r.count || 0); }, 0);
       document.getElementById('tables-summary').textContent = rows.length + ' tables · ' + fmt(total) + ' rows';
       document.getElementById('rows').innerHTML = rows.length ? rows.map(function (r) {
-        return '<tr><td><code>' + esc(r.table) + '</code></td><td class="n">' + fmt(r.count) + '</td></tr>';
-      }).join('') : emptyRow(2, 'No tables found.');
+        return '<tr><td><code>' + esc(r.table) + '</code></td><td class="n">' + fmt(r.count) + '</td>' +
+          '<td class="n"><button type="button" class="btn btn-sm inspect-btn" data-table="' + esc(r.table) + '">Inspect</button></td></tr>';
+      }).join('') : emptyRow(3, 'No tables found.');
+    }
+
+    function renderMetrics(m) {
+      var d1 = m.d1 || {};
+      document.getElementById('m-d1').textContent = d1.storage_human || '0 B';
+      document.getElementById('m-d1-sub').textContent = fmt(d1.page_count) + ' pages × ' + fmt(d1.page_size) + ' B';
+
+      var ws = m.durable_objects || {};
+      document.getElementById('m-ws').textContent = fmt(ws.total_websockets);
+      document.getElementById('m-ws-sub').textContent =
+        'Classroom ' + fmt(ws.classroom_websockets) + ' · Presence ' + fmt(ws.presence_websockets);
+
+      var vel = m.registration_velocity || {};
+      document.getElementById('m-vel').textContent = fmt(vel.last_7d);
+      document.getElementById('m-vel-sub').textContent =
+        '24h: ' + fmt(vel.last_24h) + ' · 30d: ' + fmt(vel.last_30d) + ' · Total: ' + fmt(vel.total_users);
+
+      var errs = m.errors || {};
+      document.getElementById('m-err').textContent = fmt(errs.last_24h);
+      document.getElementById('m-err-sub').textContent =
+        '1h: ' + fmt(errs.last_1h) + ' · Sentry: ' + (errs.sentry_configured ? ('on (' + fmt(errs.sentry_sent) + ' sent)') : 'off');
+
+      var iso = m.isolate || {};
+      document.getElementById('isolate-summary').textContent =
+        'Up ' + fmt(iso.uptime_seconds) + 's · ' + fmt(iso.requests_handled) + ' reqs · ' +
+        fmt(iso.static_cache_entries) + ' static cache · ' + fmt(iso.rate_limit_tracked_keys) + ' rate keys';
+
+      var recent = errs.recent || [];
+      document.getElementById('error-logs-body').innerHTML = recent.length ? recent.map(function (e) {
+        return '<tr>' +
+          '<td data-label="Time"><code>' + esc(e.timestamp) + '</code></td>' +
+          '<td data-label="Where"><code>' + esc(e.where) + '</code></td>' +
+          '<td data-label="Type"><code>' + esc(e.error_type) + '</code></td>' +
+          '<td data-label="Message">' + esc(e.message) + '</td>' +
+          '<td data-label="Path"><code>' + esc((e.method ? e.method + ' ' : '') + (e.path || '-')) + '</code></td>' +
+          '</tr>';
+      }).join('') : emptyRow(5, 'No errors recorded in active isolate.');
+    }
+
+    var inspectorState = { table: '', offset: 0, limit: 25, total: 0 };
+
+    async function loadTableInspector(tableName, offset) {
+      if (!tableName) return;
+      inspectorState.table = tableName;
+      inspectorState.offset = Math.max(0, offset || 0);
+      var wrap = document.getElementById('table-inspector');
+      wrap.hidden = false;
+      document.getElementById('inspector-title').textContent = 'Table: ' + tableName;
+      document.getElementById('inspector-summary').textContent = 'Loading…';
+      document.getElementById('inspector-head').innerHTML = '';
+      document.getElementById('inspector-body').innerHTML = loadingRow(4);
+
+      try {
+        var url = '/api/tables/' + encodeURIComponent(tableName) +
+          '?limit=' + inspectorState.limit + '&offset=' + inspectorState.offset;
+        var data = await getJson(url);
+        var cols = data.columns || [];
+        var rows = data.rows || [];
+        var pg = data.pagination || {};
+        inspectorState.total = Number(pg.total || 0);
+
+        document.getElementById('inspector-summary').textContent = fmt(pg.total) + ' total rows';
+        document.getElementById('inspector-head').innerHTML = cols.length
+          ? '<tr>' + cols.map(function (c) { return '<th>' + esc(c) + '</th>'; }).join('') + '</tr>'
+          : '';
+        document.getElementById('inspector-body').innerHTML = rows.length
+          ? rows.map(function (r) {
+              return '<tr>' + cols.map(function (c) {
+                var v = r[c];
+                return '<td>' + (v === null || v === undefined ? '<span class="empty">NULL</span>' : esc(v)) + '</td>';
+              }).join('') + '</tr>';
+            }).join('')
+          : emptyRow(Math.max(1, cols.length), 'No rows on this page.');
+
+        document.getElementById('inspector-page-info').textContent =
+          'Page ' + fmt(pg.page || 1) + ' of ' + fmt(pg.total_pages || 1);
+        document.getElementById('inspector-prev').disabled = inspectorState.offset <= 0;
+        document.getElementById('inspector-next').disabled = !pg.has_more;
+      } catch (e) {
+        document.getElementById('inspector-summary').textContent = 'Error';
+        document.getElementById('inspector-body').innerHTML = emptyRow(1, e.message);
+      }
+    }
+
+    async function runUserLookup(q) {
+      var status = document.getElementById('user-lookup-status');
+      var wrap = document.getElementById('user-lookup-wrap');
+      var body = document.getElementById('user-lookup-body');
+      var trimmed = String(q || '').trim();
+      if (!trimmed) {
+        wrap.hidden = true;
+        status.className = 'status err';
+        status.textContent = 'Enter a username, email, or user ID.';
+        return;
+      }
+      status.className = 'status';
+      status.textContent = 'Searching blind index…';
+      wrap.hidden = false;
+      body.innerHTML = loadingRow(7);
+      try {
+        var data = await getJson('/api/users/lookup?q=' + encodeURIComponent(trimmed));
+        var users = data.users || [];
+        document.getElementById('lookup-meta').textContent =
+          fmt(data.matched_count) + ' match(es) via ' + (data.lookup_mode || 'blind_index');
+        body.innerHTML = users.length ? users.map(function (u) {
+          return '<tr>' +
+            '<td data-label="ID"><code>' + esc(u.id) + '</code></td>' +
+            '<td data-label="Username">' + esc(u.username) + '</td>' +
+            '<td data-label="Name">' + esc(u.name) + '</td>' +
+            '<td data-label="Email">' + esc(u.email) + '</td>' +
+            '<td data-label="Role"><span class="pill">' + esc(u.role) + '</span></td>' +
+            '<td data-label="Verified">' + (u.email_verified ? '<span class="pill pill--ok">Yes</span>' : 'No') + '</td>' +
+            '<td data-label="Created"><code>' + esc(u.created_at) + '</code></td>' +
+            '</tr>';
+        }).join('') : emptyRow(7, 'No matching user found.');
+        status.textContent = '';
+      } catch (e) {
+        wrap.hidden = true;
+        status.className = 'status err';
+        status.textContent = e.message;
+      }
     }
 
     async function getJson(path) {
@@ -187,19 +398,48 @@
     }
 
     async function load() {
-      ['top-acts', 'top-pages', 'rows'].forEach(function (id) { document.getElementById(id).innerHTML = loadingRow(2); });
+      ['top-acts', 'top-pages'].forEach(function (id) { document.getElementById(id).innerHTML = loadingRow(2); });
+      document.getElementById('rows').innerHTML = loadingRow(3);
+      document.getElementById('error-logs-body').innerHTML = loadingRow(5);
       var status = document.getElementById('status');
       status.className = 'status';
       status.textContent = 'Loading…';
-      var results = await Promise.allSettled([getJson('/api/views'), getJson('/api/table-counts')]);
+      var results = await Promise.allSettled([getJson('/api/views'), getJson('/api/table-counts'), getJson('/api/metrics')]);
       var errors = [];
       if (results[0].status === 'fulfilled') renderViews(results[0].value);
       else { errors.push(results[0].reason.message); document.getElementById('top-acts').innerHTML = document.getElementById('top-pages').innerHTML = emptyRow(2, 'Failed to load views.'); }
       if (results[1].status === 'fulfilled') renderTables(results[1].value.tables || []);
-      else { errors.push(results[1].reason.message); document.getElementById('rows').innerHTML = emptyRow(2, 'Failed to load table counts.'); }
+      else { errors.push(results[1].reason.message); document.getElementById('rows').innerHTML = emptyRow(3, 'Failed to load table counts.'); }
+      if (results[2].status === 'fulfilled') renderMetrics(results[2].value);
+      else { errors.push(results[2].reason.message); document.getElementById('error-logs-body').innerHTML = emptyRow(5, 'Failed to load metrics.'); }
       status.className = errors.length ? 'status err' : 'status';
       status.textContent = errors.length ? errors.join(' ') : 'Updated at ' + new Date().toLocaleTimeString();
     }
+
+    document.getElementById('rows').addEventListener('click', function (e) {
+      var btn = e.target.closest('.inspect-btn');
+      if (btn) loadTableInspector(btn.getAttribute('data-table'), 0);
+    });
+    document.getElementById('inspector-prev').addEventListener('click', function () {
+      loadTableInspector(inspectorState.table, Math.max(0, inspectorState.offset - inspectorState.limit));
+    });
+    document.getElementById('inspector-next').addEventListener('click', function () {
+      loadTableInspector(inspectorState.table, inspectorState.offset + inspectorState.limit);
+    });
+    document.getElementById('inspector-limit').addEventListener('change', function () {
+      inspectorState.limit = Number(this.value || 25);
+      if (inspectorState.table) loadTableInspector(inspectorState.table, 0);
+    });
+    document.getElementById('user-lookup-form').addEventListener('submit', function (e) {
+      e.preventDefault();
+      runUserLookup(document.getElementById('user-lookup-q').value);
+    });
+    document.getElementById('user-lookup-clear').addEventListener('click', function () {
+      document.getElementById('user-lookup-q').value = '';
+      document.getElementById('user-lookup-wrap').hidden = true;
+      document.getElementById('user-lookup-status').textContent = '';
+      document.getElementById('lookup-meta').textContent = 'O(1) HMAC-SHA256 index';
+    });
 
     document.getElementById('reload').addEventListener('click', load);
     document.getElementById('theme').addEventListener('click', function () {

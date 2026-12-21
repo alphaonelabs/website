@@ -35,10 +35,12 @@ Static HTML pages (public/) are served via Workers Sites (KV binding).
 """
 
 import base64
+from collections import deque
 import html as _html
 import datetime
 import hashlib
 import hmac as _hmac
+import inspect
 import json
 import os
 import re
@@ -62,6 +64,12 @@ _AUTH_RATE_LIMIT_WINDOW_SECONDS = 60
 _AUTH_RATE_LIMIT_MAX_ATTEMPTS = 5
 _AUTH_RATE_LIMIT_MAX_KEYS = 10000
 _AES_CRYPTO_KEY_CACHE: Dict[str, object] = {}
+_ISOLATE_STARTED_EPOCH = time.time()
+_ISOLATE_STARTED_AT = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+_ISOLATE_REQUESTS = 0
+_ACTIVE_DO_ROOMS: Dict[str, Dict[str, float]] = {"classroom": {}, "presence": {}}
+_RECENT_ERRORS: deque = deque(maxlen=50)
+_ERROR_METRICS: Dict[str, int] = {"total": 0, "sentry_sent": 0, "sentry_failed": 0}
 
 
 def init_sentry(env):
@@ -129,32 +137,57 @@ async def _post_to_sentry(exc: Exception, dsn: str, where: str, req=None):
             },
             dict_converter=js.Object.fromEntries,
         )
-        await js.fetch(endpoint, options)
+        resp = await js.fetch(endpoint, options)
+        status_code = getattr(resp, "status", 200)
+        return 200 <= int(status_code) < 300
     except Exception as post_exc:
         print(json.dumps({"level": "warn", "where": "sentry_http_post", "error": str(post_exc)}))
+        return False
 
 
 async def capture_exception(exc: Exception, req=None, _env=None, where: str = ""):
     """Best-effort exception logging via print + Sentry HTTP Store API."""
     try:
+        err_type = type(exc).__name__
+        err_msg = str(exc)
+        req_method = req.method if req else ""
+        req_path = urlparse(req.url).path if req else ""
         payload: Dict[str, Any] = {
             "level":      "error",
             "where":      where or "unknown",
-            "error_type": type(exc).__name__,
-            "error":      str(exc),
+            "error_type": err_type,
+            "error":      err_msg,
             "traceback":  "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)),
         }
         if req:
             payload["request"] = {
                 "method": req.method,
                 "url":    _redact_url(req.url),
-                "path":   urlparse(req.url).path,
+                "path":   req_path,
             }
         print(json.dumps(payload))
 
         dsn = _SENTRY_DSN or (getattr(_env, "SENTRY_DSN", "") if _env else "")
+        sent_ok = False
         if dsn:
-            await _post_to_sentry(exc, dsn, where, req)
+            sent_ok = bool(await _post_to_sentry(exc, dsn, where, req))
+            if sent_ok:
+                _ERROR_METRICS["sentry_sent"] += 1
+            else:
+                _ERROR_METRICS["sentry_failed"] += 1
+
+        now_epoch = time.time()
+        _ERROR_METRICS["total"] += 1
+        _RECENT_ERRORS.append({
+            "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "ts": now_epoch,
+            "where": where or "unknown",
+            "error_type": err_type,
+            "message": err_msg[:300],
+            "method": req_method,
+            "path": req_path[:200],
+            "sentry_dispatched": sent_ok,
+        })
     except Exception:
         pass
 
@@ -749,6 +782,20 @@ def _is_basic_auth_valid(req, env) -> bool:
         return False
 
     return _hmac.compare_digest(user, username) and _hmac.compare_digest(pwd, password)
+
+
+def _require_admin_basic(req, env):
+    """Enforce Basic Auth on admin routes; return 403 for non-admin Bearer tokens, 401 otherwise."""
+    if _is_basic_auth_valid(req, env):
+        return None
+    auth = (req.headers.get("Authorization") or "").strip()
+    if auth.lower().startswith("bearer "):
+        jwt_secret = getattr(env, "JWT_SECRET", None)
+        if isinstance(jwt_secret, str) and jwt_secret:
+            user = verify_token(auth, jwt_secret)
+            if user and user.get("role") != "admin":
+                return err("Forbidden: Admin credentials required", 403)
+    return _unauthorized_basic()
 
 
 # ---------------------------------------------------------------------------
@@ -6599,8 +6646,9 @@ async def api_create_learning_intent(req, env):
 
 
 async def api_admin_table_counts(req, env):
-    if not _is_basic_auth_valid(req, env):
-        return _unauthorized_basic()
+    auth_err = _require_admin_basic(req, env)
+    if auth_err:
+        return auth_err
 
     async def fetch_counts():
         tables_res = await env.DB.prepare(
@@ -6709,8 +6757,9 @@ async def record_page_view(request, env, response) -> None:
 
 
 async def api_admin_views(req, env):
-    if not _is_basic_auth_valid(req, env):
-        return _unauthorized_basic()
+    auth_err = _require_admin_basic(req, env)
+    if auth_err:
+        return auth_err
     today = datetime.datetime.now(datetime.timezone.utc).date()
     since_30 = (today - datetime.timedelta(days=29)).isoformat()
     since_7 = (today - datetime.timedelta(days=6)).isoformat()
@@ -6768,6 +6817,363 @@ async def api_admin_views(req, env):
             {"title": r.title, "slug": r.slug, "id": r.id, "path": r.path, "views": int(r.views or 0)}
             for r in (acts.results or [])
         ],
+    })
+
+
+_ADMIN_REDACTED_COLS = {"password_hash", "token_hash", "secret", "password", "api_key"}
+_ADMIN_ENCRYPTED_COLS = {
+    "users": {"name", "username", "email", "role"},
+    "user_profiles": {
+        "bio", "expertise", "discord_username", "slack_username",
+        "github_username", "how_did_you_hear_about_us", "referral_code",
+    },
+    "activities": {"description", "legacy_metadata"},
+    "sessions": {"description", "location"},
+    "notifications": {"title", "message"},
+    "feedback_messages": {"name", "email", "message"},
+}
+
+
+def _format_bytes(num_bytes: int) -> str:
+    n = float(max(0, int(num_bytes or 0)))
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{int(n)} B" if unit == "B" else f"{n:.2f} {unit}"
+        n /= 1024.0
+    return "0 B"
+
+
+def _row_to_dict(row) -> Dict[str, Any]:
+    if row is None:
+        return {}
+    if isinstance(row, dict):
+        return dict(row)
+    if hasattr(row, "to_py"):
+        converted = row.to_py()
+        if isinstance(converted, dict):
+            return converted
+    try:
+        return {k: v for k, v in vars(row).items() if not k.startswith("_")}
+    except TypeError:
+        return {}
+
+
+async def _sanitize_admin_cell(table_name: str, col: str, val: Any, enc: str) -> Any:
+    if col in _ADMIN_REDACTED_COLS:
+        return "[redacted]"
+    if val is None or isinstance(val, (bool, int, float)):
+        return val
+    if col in _ADMIN_ENCRYPTED_COLS.get(table_name, set()) and isinstance(val, str) and val and enc:
+        dec = await decrypt_aes(val, enc)
+        if dec != "[decryption error]":
+            val = dec
+    text = str(val)
+    return text[:500] + ("..." if len(text) > 500 else "")
+
+
+def _track_do_room(kind: str, room_id: str) -> None:
+    rooms = _ACTIVE_DO_ROOMS.get(kind)
+    if rooms is None or not room_id:
+        return
+    if len(rooms) >= 500 and room_id not in rooms:
+        oldest = min(rooms, key=rooms.get)
+        rooms.pop(oldest, None)
+    rooms[room_id] = time.time()
+
+
+async def _collect_do_ws_metrics(env) -> Dict[str, Any]:
+    summary: Dict[str, Any] = {
+        "classroom_websockets": 0,
+        "presence_websockets": 0,
+        "total_websockets": 0,
+        "classroom_rooms": 0,
+        "presence_rooms": 0,
+    }
+    for kind, binding_name in (("classroom", "CLASSROOM_DO"), ("presence", "PRESENCE_DO")):
+        rooms = _ACTIVE_DO_ROOMS.get(kind, {})
+        if not rooms:
+            continue
+        ns = getattr(env, binding_name, None)
+        if ns is None or not callable(getattr(ns, "idFromName", None)) or not callable(getattr(ns, "get", None)):
+            continue
+        ws_total = 0
+        active_rooms = 0
+        for room_id in list(rooms.keys())[:50]:
+            try:
+                do_id = ns.idFromName(room_id)
+                stub = ns.get(do_id)
+                fetch_fn = getattr(stub, "fetch", None)
+                if not callable(fetch_fn):
+                    continue
+                res = fetch_fn("https://do.internal/__metrics")
+                if not inspect.isawaitable(res):
+                    continue
+                resp = await res
+                if getattr(resp, "status", 500) != 200:
+                    continue
+                raw_text = await resp.text() if hasattr(resp, "text") else getattr(resp, "body", "{}")
+                payload = json.loads(raw_text) if isinstance(raw_text, str) else {}
+                count = int(payload.get("active_websockets", 0) or 0)
+                if count > 0:
+                    ws_total += count
+                    active_rooms += 1
+                else:
+                    rooms.pop(room_id, None)
+            except Exception:
+                continue
+        summary[f"{kind}_websockets"] = ws_total
+        summary[f"{kind}_rooms"] = active_rooms
+        summary["total_websockets"] += ws_total
+    return summary
+
+
+async def api_admin_metrics(req, env):
+    """GET /api/admin/metrics — D1 size, DO WebSockets, registration velocity, Sentry/isolate metrics."""
+    auth_err = _require_admin_basic(req, env)
+    if auth_err:
+        return auth_err
+
+    page_count = 0
+    page_size = 0
+    try:
+        pragma_row = await env.DB.prepare(
+            "SELECT"
+            " (SELECT page_count FROM pragma_page_count()) AS page_count,"
+            " (SELECT page_size FROM pragma_page_size()) AS page_size"
+        ).first()
+        if pragma_row:
+            raw_pc = getattr(pragma_row, "page_count", 0)
+            raw_ps = getattr(pragma_row, "page_size", 0)
+            if isinstance(raw_pc, (int, float)) and not isinstance(raw_pc, bool):
+                page_count = int(raw_pc)
+            if isinstance(raw_ps, (int, float)) and not isinstance(raw_ps, bool):
+                page_size = int(raw_ps)
+    except Exception:
+        page_count = 0
+        page_size = 0
+    storage_bytes = max(0, page_count * page_size)
+
+    async def load_velocity():
+        summary_row = await env.DB.prepare(
+            "SELECT"
+            " COUNT(*) AS total_users,"
+            " COALESCE(SUM(CASE WHEN created_at >= datetime('now', '-1 day') THEN 1 ELSE 0 END), 0) AS last_24h,"
+            " COALESCE(SUM(CASE WHEN created_at >= datetime('now', '-7 days') THEN 1 ELSE 0 END), 0) AS last_7d,"
+            " COALESCE(SUM(CASE WHEN created_at >= datetime('now', '-30 days') THEN 1 ELSE 0 END), 0) AS last_30d"
+            " FROM users WHERE role <> 'deleted'"
+        ).first()
+        daily_res = await env.DB.prepare(
+            "SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS count"
+            " FROM users"
+            " WHERE created_at >= date('now', '-29 days') AND role <> 'deleted'"
+            " GROUP BY day ORDER BY day"
+        ).all()
+        return summary_row, daily_res
+
+    try:
+        vel_row, daily_res = await load_velocity()
+    except Exception as exc:
+        if not _is_no_such_table_error(exc):
+            raise
+        await init_db(env)
+        vel_row, daily_res = await load_velocity()
+
+    def _safe_int(obj, attr: str) -> int:
+        val = getattr(obj, attr, 0) if obj else 0
+        return int(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else 0
+
+    daily_series = [
+        {"day": r.day, "count": int(getattr(r, "count", 0) or 0)}
+        for r in (daily_res.results or [])
+        if isinstance(getattr(r, "day", None), str)
+    ]
+
+    do_ws = await _collect_do_ws_metrics(env)
+
+    now_epoch = time.time()
+    recent_list = list(_RECENT_ERRORS)
+    last_1h = sum(1 for e in recent_list if now_epoch - float(e.get("ts", 0)) <= 3600)
+    last_24h = sum(1 for e in recent_list if now_epoch - float(e.get("ts", 0)) <= 86400)
+    raw_dsn = getattr(env, "SENTRY_DSN", None)
+    sentry_configured = bool(_SENTRY_DSN or (isinstance(raw_dsn, str) and raw_dsn.strip()))
+    recent_errors = [
+        {k: v for k, v in item.items() if k != "ts"}
+        for item in reversed(recent_list[-20:])
+    ]
+
+    return json_resp({
+        "d1": {
+            "page_count": page_count,
+            "page_size": page_size,
+            "storage_bytes": storage_bytes,
+            "storage_human": _format_bytes(storage_bytes),
+        },
+        "durable_objects": do_ws,
+        "registration_velocity": {
+            "total_users": _safe_int(vel_row, "total_users"),
+            "last_24h": _safe_int(vel_row, "last_24h"),
+            "last_7d": _safe_int(vel_row, "last_7d"),
+            "last_30d": _safe_int(vel_row, "last_30d"),
+            "daily": daily_series,
+        },
+        "errors": {
+            "total_in_isolate": _ERROR_METRICS["total"],
+            "last_1h": last_1h,
+            "last_24h": last_24h,
+            "sentry_configured": sentry_configured,
+            "sentry_sent": _ERROR_METRICS["sentry_sent"],
+            "sentry_failed": _ERROR_METRICS["sentry_failed"],
+            "recent": recent_errors,
+        },
+        "isolate": {
+            "started_at": _ISOLATE_STARTED_AT,
+            "uptime_seconds": max(0, int(now_epoch - _ISOLATE_STARTED_EPOCH)),
+            "requests_handled": _ISOLATE_REQUESTS,
+            "static_cache_entries": len(_STATIC_TEXT_CACHE),
+            "aes_key_cache_entries": len(_AES_CRYPTO_KEY_CACHE),
+            "rate_limit_tracked_keys": len(_AUTH_RATE_LIMIT_STATE),
+        },
+    })
+
+
+async def api_admin_table_rows(req, env, table_name: str):
+    """GET /api/admin/tables/:table — paginated, redacted D1 table inspector."""
+    auth_err = _require_admin_basic(req, env)
+    if auth_err:
+        return auth_err
+
+    if not re.fullmatch(r"[A-Za-z0-9_]+", table_name or "") or table_name.startswith("_"):
+        return err("Invalid table name", 400)
+
+    params = parse_qs(urlparse(req.url).query)
+    limit = _query_int(params, "limit", default=25, min_val=1, max_val=100)
+    if "offset" in params:
+        offset = _query_int(params, "offset", default=0, min_val=0, max_val=1_000_000)
+    elif "page" in params:
+        page_num = _query_int(params, "page", default=1, min_val=1, max_val=100_000)
+        offset = (page_num - 1) * limit
+    else:
+        offset = 0
+
+    async def load_table():
+        tables_res = await env.DB.prepare(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        ).all()
+        allowed = {
+            r.name for r in (tables_res.results or [])
+            if getattr(r, "name", None) and not r.name.startswith("_")
+        }
+        if table_name not in allowed:
+            return None, 0, []
+
+        quoted = table_name.replace('"', '""')
+        count_row = await env.DB.prepare(f'SELECT COUNT(*) AS cnt FROM "{quoted}"').first()
+        total = int(getattr(count_row, "cnt", 0) or 0) if count_row else 0
+        rows_res = await env.DB.prepare(f'SELECT * FROM "{quoted}" LIMIT ? OFFSET ?').bind(limit, offset).all()
+        return table_name, total, list(rows_res.results or [])
+
+    try:
+        found, total, raw_rows = await load_table()
+    except Exception as exc:
+        if not _is_no_such_table_error(exc):
+            raise
+        await init_db(env)
+        found, total, raw_rows = await load_table()
+
+    if found is None:
+        return err("Table not found", 404)
+
+    enc = getattr(env, "ENCRYPTION_KEY", None)
+    enc_key = enc if isinstance(enc, str) else ""
+    columns = []
+    sanitized_rows = []
+    for raw in raw_rows:
+        d = _row_to_dict(raw)
+        if not columns and d:
+            columns = list(d.keys())
+        clean_row = {}
+        for col, val in d.items():
+            clean_row[col] = await _sanitize_admin_cell(table_name, col, val, enc_key)
+        sanitized_rows.append(clean_row)
+
+    page = (offset // limit) + 1
+    total_pages = max(1, (total + limit - 1) // limit)
+    return json_resp({
+        "table": table_name,
+        "columns": columns,
+        "rows": sanitized_rows,
+        "pagination": {
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "page": page,
+            "total_pages": total_pages,
+            "has_more": (offset + len(sanitized_rows)) < total,
+        },
+    })
+
+
+async def api_admin_user_lookup(req, env):
+    """GET /api/admin/users/lookup?q=... — O(1) blind-index lookup by username, email, or user ID."""
+    auth_err = _require_admin_basic(req, env)
+    if auth_err:
+        return auth_err
+
+    params = parse_qs(urlparse(req.url).query)
+    q = (
+        (params.get("q") or [""])[0]
+        or (params.get("username") or [""])[0]
+        or (params.get("email") or [""])[0]
+        or (params.get("user_id") or [""])[0]
+    ).strip()
+    if not q:
+        return err("Query parameter q is required", 400)
+    if len(q) > 256:
+        return err("Query parameter q is too long", 400)
+
+    enc = env.ENCRYPTION_KEY
+    q_hash = blind_index(q, enc)
+
+    async def find_users():
+        res = await env.DB.prepare(
+            "SELECT u.id,u.name,u.username,u.email,u.role,u.email_verified,u.created_at,u.updated_at,"
+            "p.avatar_url,p.is_teacher,p.is_profile_public,p.referral_earnings_cents"
+            " FROM users u LEFT JOIN user_profiles p ON p.user_id=u.id"
+            " WHERE u.username_hash=? OR u.email_hash=? OR u.id=?"
+            " LIMIT 10"
+        ).bind(q_hash, q_hash, q).all()
+        return list(res.results or [])
+
+    try:
+        rows = await find_users()
+    except Exception as exc:
+        if not _is_no_such_table_error(exc):
+            raise
+        await init_db(env)
+        rows = await find_users()
+
+    users = []
+    for r in rows:
+        users.append({
+            "id": r.id,
+            "name": await decrypt_aes(getattr(r, "name", "") or "", enc),
+            "username": await decrypt_aes(getattr(r, "username", "") or "", enc),
+            "email": await decrypt_aes(getattr(r, "email", "") or "", enc),
+            "role": await decrypt_aes(getattr(r, "role", "") or "", enc),
+            "email_verified": bool(getattr(r, "email_verified", 0)),
+            "is_teacher": bool(getattr(r, "is_teacher", 0)),
+            "is_profile_public": bool(getattr(r, "is_profile_public", 0)),
+            "avatar_url": getattr(r, "avatar_url", "") or "",
+            "referral_earnings_cents": int(getattr(r, "referral_earnings_cents", 0) or 0),
+            "created_at": getattr(r, "created_at", "") or "",
+            "updated_at": getattr(r, "updated_at", "") or "",
+        })
+
+    return json_resp({
+        "query": q,
+        "lookup_mode": "blind_index",
+        "matched_count": len(users),
+        "users": users,
     })
 
 
@@ -7533,6 +7939,16 @@ class ClassroomDO(DurableObject):
         )
 
     async def on_fetch(self, request):
+        parsed = urlparse(request.url)
+        if parsed.path == "/__metrics" and request.method.upper() == "GET":
+            return Response(
+                json.dumps({
+                    "active_websockets": len(self.ctx.getWebSockets()),
+                    "sessions": len(self.sessions),
+                }),
+                status=200,
+                headers={"Content-Type": "application/json"},
+            )
         upgrade = request.headers.get("Upgrade") or ""
         if upgrade.lower() != "websocket":
             return Response(
@@ -7541,7 +7957,6 @@ class ClassroomDO(DurableObject):
                 headers={"Content-Type": "application/json"},
             )
 
-        parsed = urlparse(request.url)
         qs = parse_qs(parsed.query)
 
         token_param = (qs.get("token") or [None])[0]
@@ -8045,6 +8460,17 @@ class PresenceDO(DurableObject):
         )
 
     async def on_fetch(self, request):
+        parsed = urlparse(request.url)
+        if parsed.path == "/__metrics" and request.method.upper() == "GET":
+            return Response(
+                json.dumps({
+                    "active_websockets": len(self.ctx.getWebSockets()),
+                    "sessions": len(self.sessions),
+                    "presence_users": len(self.presence),
+                }),
+                status=200,
+                headers={"Content-Type": "application/json"},
+            )
         upgrade = request.headers.get("Upgrade") or ""
         if upgrade.lower() != "websocket":
             return Response(
@@ -8053,7 +8479,6 @@ class PresenceDO(DurableObject):
                 headers={"Content-Type": "application/json"},
             )
 
-        parsed = urlparse(request.url)
         qs = parse_qs(parsed.query)
         token_param = (qs.get("token") or [None])[0]
         user_param = (qs.get("user_id") or [None])[0]
@@ -8933,11 +9358,14 @@ async def api_list_users(req, env):
 # ---------------------------------------------------------------------------
 
 async def _dispatch(request, env):
+    global _ISOLATE_REQUESTS
+    _ISOLATE_REQUESTS += 1
     path   = urlparse(request.url).path
     method = request.method.upper()
     admin_path = _clean_path(getattr(env, "ADMIN_URL", ""))
     admin_path_slash = admin_path + "/" if admin_path != "/" else admin_path
-    admin_api_counts_path = admin_path.rstrip("/") + "/api/table-counts"
+    admin_base = admin_path.rstrip("/")
+    admin_api_counts_path = admin_base + "/api/table-counts"
 
     if method == "OPTIONS":
         return Response("", status=204, headers=_CORS)
@@ -8985,15 +9413,26 @@ async def _dispatch(request, env):
         return await serve_static(STATIC_CLEAN_ROUTES[route_path], env, request)
 
     if path in (admin_path, admin_path_slash) and method == "GET":
-        if not _is_basic_auth_valid(request, env):
-            return _unauthorized_basic()
+        auth_err = _require_admin_basic(request, env)
+        if auth_err:
+            return auth_err
         return await serve_static("/admin.html", env, request)
 
     if path == admin_api_counts_path and method == "GET":
         return await api_admin_table_counts(request, env)
 
-    if path == admin_path.rstrip("/") + "/api/views" and method == "GET":
+    if path == admin_base + "/api/views" and method == "GET":
         return await api_admin_views(request, env)
+
+    if path == admin_base + "/api/metrics" and method == "GET":
+        return await api_admin_metrics(request, env)
+
+    if path == admin_base + "/api/users/lookup" and method == "GET":
+        return await api_admin_user_lookup(request, env)
+
+    if path.startswith(admin_base + "/api/tables/") and method == "GET":
+        tname = unquote(path[len(admin_base + "/api/tables/"):])
+        return await api_admin_table_rows(request, env, tname)
 
     if path in ("/legacy-features", "/legacy-features.html", "/features", "/features.html") and method == "GET":
         return await render_ssr_record_page(request, env, "/feature-votes", SSR_RECORD_PAGES["/feature-votes"])
@@ -9009,6 +9448,7 @@ async def _dispatch(request, env):
     m_classroom = re.fullmatch(r"/api/classroom/([A-Za-z0-9_-]+)", path)
     if m_classroom:
         room_id = m_classroom.group(1)
+        _track_do_room("classroom", room_id)
         try:
             do_id = env.CLASSROOM_DO.idFromName(room_id)
             stub = env.CLASSROOM_DO.get(do_id)
@@ -9020,6 +9460,7 @@ async def _dispatch(request, env):
     m_presence = re.fullmatch(r"/api/presence/([A-Za-z0-9_-]+)", path)
     if m_presence:
         room_id = m_presence.group(1)
+        _track_do_room("presence", room_id)
         try:
             do_id = env.PRESENCE_DO.idFromName(room_id)
             stub = env.PRESENCE_DO.get(do_id)
@@ -9203,6 +9644,16 @@ async def _dispatch(request, env):
 
         if path == "/api/admin/views" and method == "GET":
             return await api_admin_views(request, env)
+
+        if path == "/api/admin/metrics" and method == "GET":
+            return await api_admin_metrics(request, env)
+
+        if path == "/api/admin/users/lookup" and method == "GET":
+            return await api_admin_user_lookup(request, env)
+
+        m_admin_table = re.fullmatch(r"/api/admin/tables/([^/]+)", path)
+        if m_admin_table and method == "GET":
+            return await api_admin_table_rows(request, env, unquote(m_admin_table.group(1)))
 
         if path.rstrip("/") == "/api/error" and method == "GET":
             exc = RuntimeError("Sentry test error from /api/error")
