@@ -17,6 +17,27 @@
     .justify-center { justify-content: center; }
     .w-full { width: 100%; }
     .min-h-screen { min-height: 100vh; }
+    .learn-skip-link {
+      position: fixed;
+      inset-block-start: .75rem;
+      inset-inline-start: .75rem;
+      z-index: 100;
+      border: 2px solid var(--a1-text, #101010);
+      border-radius: 4px;
+      background: var(--a1-bg, #fff);
+      color: var(--a1-text, #101010);
+      padding: .5rem .75rem;
+      font-weight: 700;
+      text-decoration: underline;
+    }
+    .learn-skip-link:not(:focus) { clip-path: inset(50%); }
+    .learn-skip-link:focus { outline: 3px solid currentColor; outline-offset: 3px; }
+    html.dark .learn-skip-link {
+      background: var(--a1-bg, #000);
+      color: var(--a1-text, #fafafa);
+      border-color: currentColor;
+    }
+    #learn-content-start { scroll-margin-block-start: 5rem; }
     /* Pre-paint header (white in light, black in dark) so the page does not jump before Tailwind loads. */
     #site-navbar { min-height: 77px; background: #ffffff; color: #101010; }
     html.dark #site-navbar { background: #000000; color: #fafafa; }
@@ -197,7 +218,9 @@
   </script>
 </head>
 <body class="{% block body_class %}min-h-screen flex flex-col bg-white text-gray-900 dark:bg-black dark:text-gray-100 transition-colors duration-300 overflow-x-hidden{% endblock %}">
+  <a class="learn-skip-link" href="#learn-content-start">Skip to main content</a>
   <div id="site-navbar" data-inline="true">{% include "partials/navbar.html" %}</div>
+  <span id="learn-content-start" tabindex="-1"></span>
   {% block content %}{% endblock %}
   <div id="site-footer" data-inline="true">{% include "partials/footer.html" %}</div>
 
