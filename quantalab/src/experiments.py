@@ -116,6 +116,37 @@ EXPERIMENTS: dict[str, list[dict]] = {
                 "Predict how changing one variable affects the others.",
             ],
         },
+        {
+            "id": "hookes_law",
+            "title": "Hooke's Law",
+            "description": (
+                "Apply a force to an ideal spring and measure how far it stretches. "
+                "Compare extensions at different forces and spring stiffnesses."
+            ),
+            "parameters": [
+                {
+                    "id": "force",
+                    "label": "Applied Force (N)",
+                    "min": 0,
+                    "max": 20,
+                    "default": 10,
+                    "step": 1,
+                },
+                {
+                    "id": "stiffness",
+                    "label": "Spring Stiffness (N/m)",
+                    "min": 20,
+                    "max": 100,
+                    "default": 40,
+                    "step": 5,
+                },
+            ],
+            "learning_objectives": [
+                "Predict spring extension using F = kx.",
+                "Compare the extensions at 5 N, 10 N, and 20 N with stiffness held fixed.",
+                "Explain why a stiffer spring stretches less under the same force.",
+            ],
+        },
     ],
     "chemistry": [
         {

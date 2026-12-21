@@ -8,7 +8,7 @@
 
 | Domain | Experiments |
 |---|---|
-| ⚛️ **Physics** | Simple Pendulum, Projectile Motion, Ohm's Law |
+| ⚛️ **Physics** | Simple Pendulum, Projectile Motion, Ohm's Law, Hooke's Law |
 | 🧪 **Chemistry** | Acid–Base Reactions, Boyle's Law, Acid–Base Titration |
 | 🧬 **Biology** | Mitosis, Natural Selection, Photosynthesis |
 

@@ -105,6 +105,7 @@ class TestGetExperiment:
         pairs = [
             ("physics",   "projectile"),
             ("physics",   "ohms_law"),
+            ("physics",   "hookes_law"),
             ("chemistry", "acid_base"),
             ("chemistry", "boyles_law"),
             ("chemistry", "titration"),
