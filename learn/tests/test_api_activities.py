@@ -409,6 +409,91 @@ class TestApiGetActivity:
         assert data["is_enrolled"] is True
         assert data["enrollment"]["role"] == "participant"
 
+    async def test_cancelled_enrollment_is_not_enrolled_and_locks_sessions(self):
+        token = _make_host_token(uid="member-1", role="member")
+        act = self._activity_row(host_uid="host-1")
+        enrollment = MockRow(id="enr-1", role="participant", status="cancelled")
+        session_row = MockRow(
+            id="ses-1",
+            title="Intro",
+            description=_enc("secret-desc"),
+            start_time="2024-01-01",
+            end_time="2024-01-01",
+            location=_enc("secret-link"),
+        )
+        count = self._count_row(cnt=0)
+        interest_count = MockRow(cnt=0)
+        env = make_env(db=MockDB([
+            make_stmt(first=act),
+            make_stmt(first=enrollment),
+            make_stmt(first=None),                 # activity_completions
+            make_stmt(first=None),                 # activity_interest
+            make_stmt(all_results=[session_row]),  # sessions
+            make_stmt(all_results=[]),             # tags
+            make_stmt(first=count),                # COUNT enrollments
+            make_stmt(first=interest_count),       # COUNT interested
+        ]))
+        r = await worker.api_get_activity("act-1", self._req(token=token), env)
+        assert r.status == 200
+        data = _parse(r)
+        assert data["is_enrolled"] is False
+        assert data["enrollment"]["status"] == "cancelled"
+        assert data["sessions"][0]["description"] is None
+        assert data["sessions"][0]["location"] is None
+
+    async def test_active_enrollment_decrypts_session_details(self):
+        token = _make_host_token(uid="member-1", role="member")
+        act = self._activity_row(host_uid="host-1")
+        enrollment = MockRow(id="enr-1", role="participant", status="active")
+        session_row = MockRow(
+            id="ses-1",
+            title="Intro",
+            description=_enc("secret-desc"),
+            start_time="2024-01-01",
+            end_time="2024-01-01",
+            location=_enc("secret-link"),
+        )
+        count = self._count_row(cnt=1)
+        interest_count = MockRow(cnt=0)
+        env = make_env(db=MockDB([
+            make_stmt(first=act),
+            make_stmt(first=enrollment),
+            make_stmt(first=None),
+            make_stmt(first=None),
+            make_stmt(all_results=[session_row]),
+            make_stmt(all_results=[]),
+            make_stmt(first=count),
+            make_stmt(first=interest_count),
+        ]))
+        r = await worker.api_get_activity("act-1", self._req(token=token), env)
+        assert r.status == 200
+        data = _parse(r)
+        assert data["is_enrolled"] is True
+        assert data["enrollment"]["status"] == "active"
+        assert data["sessions"][0]["description"] == "secret-desc"
+        assert data["sessions"][0]["location"] == "secret-link"
+
+    async def test_missing_enrollment_is_not_enrolled(self):
+        token = _make_host_token(uid="member-2", role="member")
+        act = self._activity_row(host_uid="host-1")
+        count = self._count_row(cnt=0)
+        interest_count = MockRow(cnt=0)
+        env = make_env(db=MockDB([
+            make_stmt(first=act),
+            make_stmt(first=None),
+            make_stmt(first=None),
+            make_stmt(first=None),
+            make_stmt(all_results=[]),
+            make_stmt(all_results=[]),
+            make_stmt(first=count),
+            make_stmt(first=interest_count),
+        ]))
+        r = await worker.api_get_activity("act-1", self._req(token=token), env)
+        assert r.status == 200
+        data = _parse(r)
+        assert data["is_enrolled"] is False
+        assert data["enrollment"] is None
+
     async def test_activity_fields_complete(self):
         act = self._activity_row()
         count = self._count_row(cnt=7)
