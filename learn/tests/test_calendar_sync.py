@@ -1,12 +1,12 @@
 """
 Tests for Calendar Sync (.ics Export & iCal Subscription Feed):
-- _escape_ical_text()
-- _parse_iso_datetime()
-- _fold_ical_line()
-- _generate_vcalendar()
-- api_activity_calendar_ics()
-- api_user_calendar_ics()
-- _dispatch routing for calendar endpoints
+  * _escape_ical_text()
+  * _parse_iso_datetime()
+  * _fold_ical_line()
+  * _generate_vcalendar()
+  * api_activity_calendar_ics()
+  * api_user_calendar_ics()
+  * _dispatch routing for calendar endpoints
 """
 
 import base64
