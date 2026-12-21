@@ -45,6 +45,13 @@ THEME_MAP = {
     "on-accent": "a1-on-accent",
 }
 
+# Semantic colors used by CSS components but absent from the exported token set.
+CSS_ONLY_COLORS = {"a1-surface", "a1-accent-hover", "a1-focus"}
+COLOR_VALUE = re.compile(
+    r"#[0-9a-f]{3,8}|(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\(.*\)"
+)
+VARIABLE = re.compile(r"var\(--([a-zA-Z0-9-]+)\)")
+
 
 def declarations(block: str) -> dict[str, str]:
     return {
@@ -64,19 +71,16 @@ def first_block(css: str, selector: str) -> dict[str, str]:
     return declarations(match.group(1)) if match else {}
 
 
-def resolve(value: str, variables: dict[str, str]) -> str:
-    seen = set()
-    while "var(--" in value and value not in seen:
-        seen.add(value)
-        names = re.findall(r"var\(--([a-zA-Z0-9-]+)\)", value)
-        if not names:
-            break
-        for name in names:
-            value = value.replace(
-                f"var(--{name})",
-                variables.get(name, f"var(--{name})"),
-            )
-    return value.strip().lower()
+def resolve(
+    value: str, variables: dict[str, str], active: frozenset[str] = frozenset()
+) -> str:
+    def substitute(match: re.Match[str]) -> str:
+        name = match.group(1)
+        if name in active or name not in variables:
+            return match.group(0)
+        return resolve(variables[name], variables, active | {name})
+
+    return VARIABLE.sub(substitute, value).strip().lower()
 
 
 def normalize(value: str) -> str:
@@ -84,29 +88,38 @@ def normalize(value: str) -> str:
 
 
 def main() -> int:
-    css = CSS_PATH.read_text(encoding="utf-8")
+    css = re.sub(r"/\*.*?\*/", " ", CSS_PATH.read_text(encoding="utf-8"), flags=re.DOTALL)
     tokens = json.loads(TOKENS_PATH.read_text(encoding="utf-8"))
     root = first_block(css, ":root")
-    light = root
-    selected_dark = first_block(css, '[data-a1-theme="dark"]')
-    system_dark = first_block(css, ':root:not([data-a1-theme="light"])')
-    dark = {**root, **selected_dark}
-
     mismatches = []
-    if not selected_dark:
-        mismatches.append("Missing selected dark theme declarations")
-    if not system_dark:
-        mismatches.append("Missing system dark theme declarations")
-    if selected_dark and system_dark:
-        system_variables = {**root, **system_dark}
-        for name in sorted(selected_dark.keys() | system_dark.keys()):
-            selected_value = resolve(dark.get(name, ""), dark)
-            system_value = resolve(system_variables.get(name, ""), system_variables)
-            if selected_value != system_value:
-                mismatches.append(
-                    f"Dark theme mismatch: --{name}={selected_value or '(missing)'} "
-                    f"when selected, {system_value or '(missing)'} in system dark mode"
-                )
+    themes = {"base light": ("light", root)}
+    for theme, label, selector in (
+        ("light", "selected light", '[data-a1-theme="light"]'),
+        ("dark", "selected dark", '[data-a1-theme="dark"]'),
+        ("dark", "system dark", ':root:not([data-a1-theme="light"])'),
+    ):
+        overrides = first_block(css, selector)
+        if not overrides:
+            mismatches.append(f"Missing {label} theme declarations")
+        themes[label] = (theme, {**root, **overrides})
+
+    _, selected_dark = themes["selected dark"]
+    _, system_dark = themes["system dark"]
+    for name in sorted(selected_dark.keys() | system_dark.keys()):
+        selected = resolve(selected_dark.get(name, ""), selected_dark)
+        system = resolve(system_dark.get(name, ""), system_dark)
+        if selected != system:
+            mismatches.append(
+                f"Dark theme mismatch: --{name}={selected or '(missing)'} "
+                f"when selected, {system or '(missing)'} in system dark mode"
+            )
+
+    known_colors = {f"a1-{suffix}" for suffix in COLOR_MAP}
+    known_colors.update(THEME_MAP.values())
+    known_colors.update(CSS_ONLY_COLORS)
+    for name in sorted(root.keys() - known_colors):
+        if name.startswith("a1-") and COLOR_VALUE.fullmatch(resolve(root[name], root)):
+            mismatches.append(f"Unmapped CSS color --{name}")
 
     for css_suffix, token_key in COLOR_MAP.items():
         css_name = f"a1-{css_suffix}"
@@ -126,14 +139,14 @@ def main() -> int:
                     f"color.{token_key}={normalize(json_value)}"
                 )
 
-    for theme_name, variables in (("light", light), ("dark", dark)):
+    for label, (theme_name, variables) in themes.items():
         token_theme = tokens.get("theme", {}).get(theme_name, {})
         for token_key, css_name in THEME_MAP.items():
             css_value = variables.get(css_name)
             json_value = token_theme.get(token_key)
             if css_value is None:
                 mismatches.append(
-                    f"Missing CSS token --{css_name} in {theme_name} theme"
+                    f"Missing CSS token --{css_name} in {label} theme"
                 )
             elif json_value is None:
                 mismatches.append(
@@ -147,7 +160,7 @@ def main() -> int:
                     )
                 elif normalize(css_color) != normalize(json_value):
                     mismatches.append(
-                        f"Theme mismatch ({theme_name}): --{css_name}={css_color}, "
+                        f"Theme mismatch ({label}): --{css_name}={css_color}, "
                         f"theme.{theme_name}.{token_key}={normalize(json_value)}"
                     )
 

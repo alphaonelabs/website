@@ -4,3 +4,4 @@ LICENSE
 .wrangler
 scripts-circuits.py
 build-kit.py
+scripts
