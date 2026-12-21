@@ -183,6 +183,7 @@
         </section>
       </div>
     </div>
+  </section>
   <!-- ===== SESSION ATTENDANCE MODAL (Host / Instructor) ===== -->
   <div id="attendance-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm" role="dialog" aria-modal="true" aria-labelledby="att-modal-title">
     <div class="bg-white dark:bg-gray-800 rounded-2xl shadow-2xl border border-gray-200 dark:border-gray-700 w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden">
@@ -524,7 +525,7 @@
 
       let hostActionBtn = '';
       if (data.is_host) {
-        hostActionBtn = '<button type="button" onclick="openAttendanceModal(\'' + esc(s.id) + '\', ' + esc(JSON.stringify(s.title || 'Session')) + ')" class="a1-btn a1-btn--sm shrink-0" style="min-height:32px" title="Mark student attendance"><i class="fas fa-clipboard-user" aria-hidden="true"></i><span>Attendance</span></button>';
+        hostActionBtn = '<button type="button" onclick="openAttendanceModal(' + esc(JSON.stringify(s.id || '')) + ', ' + esc(JSON.stringify(s.title || 'Session')) + ')" class="a1-btn a1-btn--sm shrink-0" style="min-height:32px" title="Mark student attendance"><i class="fas fa-clipboard-user" aria-hidden="true"></i><span>Attendance</span></button>';
       }
 
       return '<li class="px-5 py-4">' +
@@ -543,8 +544,6 @@
             hostActionBtn +
             (sessionGcalUrl ? '<a href="' + esc(sessionGcalUrl) + '" target="_blank" rel="noopener noreferrer" class="a1-btn a1-btn--sm shrink-0" style="min-height:32px" title="Add this session to Google Calendar"><i class="fab fa-google" aria-hidden="true"></i><span>Add</span></a>' : '') +
           '</div>' +
-        '</div>' +
-        '</li>';
         '</div>' +
         '</li>';
     }).join('');
@@ -890,7 +889,10 @@
       statusMsg.textContent = '';
     }
     // Keep save button disabled until register loads successfully
-    if (saveBtn) saveBtn.disabled = true;
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      saveBtn.innerHTML = '<i class="fas fa-save"></i>Save Attendance';
+    }
 
     // Trap focus and handle Escape
     if (attendanceKeydownHandler) {
@@ -908,7 +910,10 @@
         if (!focusable.length) return;
         const first = focusable[0];
         const last = focusable[focusable.length - 1];
-        if (e.shiftKey && document.activeElement === first) {
+        if (!modal.contains(document.activeElement)) {
+          e.preventDefault();
+          (e.shiftKey ? last : first).focus();
+        } else if (e.shiftKey && document.activeElement === first) {
           e.preventDefault();
           last.focus();
         } else if (!e.shiftKey && document.activeElement === last) {
@@ -1011,10 +1016,10 @@
             </div>
           </div>
           <div class="flex items-center gap-1.5 shrink-0 self-end sm:self-auto" role="group" aria-label="Attendance status for ${esc(st.name)}">
-            <button type="button" aria-pressed="${isAttended}" onclick="setStudentStatus('${esc(st.user_id)}', 'attended')" class="px-3 py-1.5 text-xs font-semibold rounded-lg transition-all flex items-center gap-1 ${isAttended ? 'bg-emerald-600 text-white shadow-sm ring-2 ring-emerald-400/50' : 'bg-gray-100 dark:bg-gray-700 text-gray-700 dark:text-gray-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/30'}">
+            <button type="button" aria-pressed="${isAttended}" onclick="setStudentStatus(${esc(JSON.stringify(st.user_id || ''))}, 'attended')" class="px-3 py-1.5 text-xs font-semibold rounded-lg transition-all flex items-center gap-1 ${isAttended ? 'bg-emerald-600 text-white shadow-sm ring-2 ring-emerald-400/50' : 'bg-gray-100 dark:bg-gray-700 text-gray-700 dark:text-gray-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/30'}">
               <i class="fas fa-check text-[10px]"></i><span>Attended</span>
             </button>
-            <button type="button" aria-pressed="${isMissed}" onclick="setStudentStatus('${esc(st.user_id)}', 'missed')" class="px-3 py-1.5 text-xs font-semibold rounded-lg transition-all flex items-center gap-1 ${isMissed ? 'bg-rose-600 text-white shadow-sm ring-2 ring-rose-400/50' : 'bg-gray-100 dark:bg-gray-700 text-gray-700 dark:text-gray-300 hover:bg-rose-50 dark:hover:bg-rose-950/30'}">
+            <button type="button" aria-pressed="${isMissed}" onclick="setStudentStatus(${esc(JSON.stringify(st.user_id || ''))}, 'missed')" class="px-3 py-1.5 text-xs font-semibold rounded-lg transition-all flex items-center gap-1 ${isMissed ? 'bg-rose-600 text-white shadow-sm ring-2 ring-rose-400/50' : 'bg-gray-100 dark:bg-gray-700 text-gray-700 dark:text-gray-300 hover:bg-rose-50 dark:hover:bg-rose-950/30'}">
               <i class="fas fa-times text-[10px]"></i><span>Missed</span>
             </button>
           </div>
@@ -1075,6 +1080,7 @@
       statusMsg.textContent = 'Saving attendance...';
     }
 
+    let saveSucceeded = false;
     try {
       const res = await fetch('/api/sessions/' + encodeURIComponent(activeAttendanceSessionId) + '/attendance', {
         method: 'POST',
@@ -1085,8 +1091,10 @@
         body: JSON.stringify(payload)
       });
       const data = await res.json();
+      if (saveDialogGen !== attendanceDialogGeneration) return;
       if (!res.ok) throw new Error(data.error || 'Failed to record attendance');
 
+      saveSucceeded = true;
       if (statusMsg) {
         statusMsg.className = 'text-xs text-emerald-600 dark:text-emerald-400 font-semibold';
         statusMsg.textContent = '✅ ' + (data.message || 'Attendance saved successfully!');
@@ -1099,12 +1107,13 @@
         }
       }, 700);
     } catch (err) {
+      if (saveDialogGen !== attendanceDialogGeneration) return;
       if (statusMsg) {
         statusMsg.className = 'text-xs text-rose-600 dark:text-rose-400 font-semibold';
         statusMsg.textContent = '❌ ' + (err.message || 'Error saving attendance');
       }
     } finally {
-      if (saveBtn) {
+      if (saveBtn && saveDialogGen === attendanceDialogGeneration && !saveSucceeded) {
         saveBtn.disabled = false;
         saveBtn.innerHTML = '<i class="fas fa-save"></i>Save Attendance';
       }

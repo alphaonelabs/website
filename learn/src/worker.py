@@ -2482,6 +2482,7 @@ async def api_classes_near_me(req, env):
 
 
 async def api_get_activity(activity_ref: str, req, env):
+    """GET /api/activities/:id — fetch activity details, sessions, enrollment, and attendance summary."""
     user    = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
     enc     = env.ENCRYPTION_KEY
 
@@ -3414,6 +3415,7 @@ async def api_join(req, env):
 
     return ok(None, "Joined activity successfully")
 async def api_dashboard(req, env):
+    """GET /api/dashboard — return hosted/joined activities and attendance summary for the current user."""
     user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
     if not user:
         return err("Authentication required", 401)
@@ -3973,6 +3975,7 @@ async def api_create_session(req, env):
 
 
 async def api_get_session_attendance(req, env, session_id: str):
+    """GET /api/sessions/:id/attendance — return the session attendance register and summary for hosts/admins."""
     user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
     if not user:
         return err("Authentication required", 401)
@@ -4079,6 +4082,7 @@ async def api_get_session_attendance(req, env, session_id: str):
 
 
 async def api_record_session_attendance(req, env, session_id: str):
+    """POST /api/sessions/:id/attendance — validate and batch-save student attendance marks for a session."""
     user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
     if not user:
         return err("Authentication required", 401)
@@ -4126,7 +4130,7 @@ async def api_record_session_attendance(req, env, session_id: str):
         if not uid:
             return err("user_id is required for each attendance record", 400)
         if raw_status not in valid_statuses:
-            return err(f"Invalid status '{item.get('status')}'. Must be one of: attended, missed, registered", 400)
+            return err(f"Invalid status '{item.get('status')}'. Must be one of: attended, missed, registered, unmarked", 400)
         records_to_save.append((uid, raw_status))
 
     # Verify users exist for attended or missed status before persisting
