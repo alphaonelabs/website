@@ -9,7 +9,7 @@ import base64
 import json
 import sqlite3
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 import pytest
 from tests.helpers import (
     load_worker, MockRequest, MockRow, MockDB, make_env, make_stmt, json_request,
@@ -542,7 +542,11 @@ async def _setup_populated_sqlite_env():
     db.conn.execute(
         "INSERT INTO users (id, username_hash, email_hash, name, username, email, password_hash, role)"
         " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        ("member-1", "uh-m1", "eh-m1", _enc("Member One"), _enc("member1"), _enc("m1@example.com"), "pw", _enc("member")),
+        (
+            "member-1", "uh-m1", "eh-m1",
+            _enc("Member One"), _enc("member1"), _enc("m1@example.com"),
+            "pw", _enc("member"),
+        ),
     )
 
     # Seed tags (including one containing a comma)
@@ -572,7 +576,8 @@ async def _setup_populated_sqlite_env():
         # Enroll member-1 in 10 activities hosted by others
         if i < 10:
             db.conn.execute(
-                "INSERT INTO enrollments (id, activity_id, user_id, role, status) VALUES (?, ?, ?, 'participant', 'active')",
+                "INSERT INTO enrollments (id, activity_id, user_id, role, status)"
+                " VALUES (?, ?, ?, 'participant', 'active')",
                 (f"enr-{i}", aid, "member-1"),
             )
 
@@ -654,7 +659,8 @@ class TestQueryCountAndBatchDecrypt:
             # host-0 hosts 10 activities; enroll host-0 in 5 activities hosted by host-1..4
             for i in range(1, 6):
                 db.conn.execute(
-                    "INSERT INTO enrollments (id, activity_id, user_id, role, status) VALUES (?, ?, ?, 'participant', 'active')",
+                    "INSERT INTO enrollments (id, activity_id, user_id, role, status)"
+                    " VALUES (?, ?, ?, 'participant', 'active')",
                     (f"enr-h0-{i}", f"act-{i:02d}", "host-0"),
                 )
             db.conn.commit()

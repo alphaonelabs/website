@@ -2245,7 +2245,7 @@ def _build_activity_list_query(
     fmt: Optional[str] = None,
     tag: Optional[str] = None,
     status: str = "catalog",
-    order_by: str = "a.created_at DESC",
+    featured_first: bool = False,
     limit: Optional[int] = None,
 ):
     """Build a single SQLite aggregate query for activity listings with tags."""
@@ -2284,7 +2284,12 @@ def _build_activity_list_query(
         clauses.append("a.format=?")
         binds.append(fmt)
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-    sql = base_q + where + " GROUP BY a.id ORDER BY " + order_by
+    order_clause = (
+        " ORDER BY a.is_featured DESC, a.created_at DESC"
+        if featured_first
+        else " ORDER BY a.created_at DESC"
+    )
+    sql = base_q + where + " GROUP BY a.id" + order_clause
     if limit is not None:
         sql += " LIMIT ?"
         binds.append(int(limit))
@@ -6982,7 +6987,7 @@ async def _server_list_activities(env, *, limit: int = 1000, atype: str = "", fm
         fmt=fmt or None,
         tag=tag or None,
         status=status,
-        order_by="a.is_featured DESC, a.created_at DESC",
+        featured_first=True,
         limit=limit,
     )
 
