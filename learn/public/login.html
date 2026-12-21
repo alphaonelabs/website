@@ -270,8 +270,10 @@ function switchTab(tab) {
 
 // Store authentication data and handle post-login flow
 function storeAuth(data) {
-    localStorage.setItem('edu_token', data.token);
-    localStorage.setItem('edu_user', JSON.stringify(data.user));
+    try {
+        localStorage.setItem('edu_token', data.token);
+        localStorage.setItem('edu_user', JSON.stringify(data.user));
+    } catch (_) {}
     
     // Set cross-subdomain SSO cookies on .alphaonelabs.com
     try {

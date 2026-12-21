@@ -32,19 +32,31 @@ function getAuth() {
     const cToken = getCookie('a1_token');
     const cUserRaw = getCookie('a1_user');
 
-    if (cToken && cUserRaw) {
+    if (cToken) {
         if (isTokenExpired(cToken)) {
             logoutCookiesOnly();
             return { token: null, user: null };
         }
-        try {
-            const user = JSON.parse(cUserRaw);
+        if (cUserRaw) {
             try {
-                localStorage.setItem('edu_token', cToken);
-                localStorage.setItem('edu_user', JSON.stringify(user));
+                const user = JSON.parse(cUserRaw);
+                try {
+                    localStorage.setItem('edu_token', cToken);
+                    localStorage.setItem('edu_user', JSON.stringify(user));
+                } catch (_) {}
+                return { token: cToken, user: user };
             } catch (_) {}
-            return { token: cToken, user: user };
+        }
+        try {
+            if (localStorage.getItem('edu_token') === cToken) {
+                const localUser = JSON.parse(localStorage.getItem('edu_user') || 'null');
+                if (localUser) return { token: cToken, user: localUser };
+            } else {
+                localStorage.removeItem('edu_token');
+                localStorage.removeItem('edu_user');
+            }
         } catch (_) {}
+        return { token: null, user: null };
     }
 
     if (isAlphaOne) {
@@ -79,10 +91,11 @@ function getAuth() {
 function logoutCookiesOnly() {
     const isAlphaOne = location.hostname === 'alphaonelabs.com' || location.hostname.endsWith('.alphaonelabs.com');
     const domain = isAlphaOne ? '; domain=.alphaonelabs.com' : '';
-    document.cookie = `a1_token=; path=/; max-age=0; SameSite=Lax${domain}`;
-    document.cookie = `a1_user=; path=/; max-age=0; SameSite=Lax${domain}`;
-    document.cookie = 'a1_token=; path=/; max-age=0; SameSite=Lax';
-    document.cookie = 'a1_user=; path=/; max-age=0; SameSite=Lax';
+    const secure = location.protocol === 'https:' ? '; Secure' : '';
+    document.cookie = `a1_token=; path=/; max-age=0; SameSite=Lax${domain}${secure}`;
+    document.cookie = `a1_user=; path=/; max-age=0; SameSite=Lax${domain}${secure}`;
+    document.cookie = `a1_token=; path=/; max-age=0; SameSite=Lax${secure}`;
+    document.cookie = `a1_user=; path=/; max-age=0; SameSite=Lax${secure}`;
     try {
         localStorage.removeItem('edu_token');
         localStorage.removeItem('edu_user');

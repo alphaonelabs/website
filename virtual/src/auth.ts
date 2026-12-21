@@ -75,8 +75,10 @@ export function getUser(): AuthUser | null {
   }
   if (!isAlphaOneDomain()) {
     try {
-      const raw = localStorage.getItem(USER_KEY);
-      if (raw) return JSON.parse(raw) as AuthUser;
+      if (localStorage.getItem(TOKEN_KEY) === token) {
+        const raw = localStorage.getItem(USER_KEY);
+        if (raw) return JSON.parse(raw) as AuthUser;
+      }
     } catch (_) {}
   }
   return null;
@@ -118,10 +120,11 @@ export function storeAuth(token: string, user: AuthUser): void {
 function logoutCookiesOnly(): void {
   try {
     const domain = isAlphaOneDomain() ? '; domain=.alphaonelabs.com' : '';
-    document.cookie = `a1_token=; path=/; max-age=0; SameSite=Lax${domain}`;
-    document.cookie = `a1_user=; path=/; max-age=0; SameSite=Lax${domain}`;
-    document.cookie = 'a1_token=; path=/; max-age=0; SameSite=Lax';
-    document.cookie = 'a1_user=; path=/; max-age=0; SameSite=Lax';
+    const secure = location.protocol === 'https:' ? '; Secure' : '';
+    document.cookie = `a1_token=; path=/; max-age=0; SameSite=Lax${domain}${secure}`;
+    document.cookie = `a1_user=; path=/; max-age=0; SameSite=Lax${domain}${secure}`;
+    document.cookie = `a1_token=; path=/; max-age=0; SameSite=Lax${secure}`;
+    document.cookie = `a1_user=; path=/; max-age=0; SameSite=Lax${secure}`;
     localStorage.removeItem(TOKEN_KEY);
     localStorage.removeItem(USER_KEY);
     sessionStorage.clear();

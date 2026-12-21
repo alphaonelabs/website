@@ -497,12 +497,32 @@ _CORS = {
 }
 
 
-def json_resp(data, status: int = 200, headers: Optional[Dict[str, str]] = None):
+def json_resp(
+    data,
+    status: int = 200,
+    headers: Optional[Dict[str, str]] = None,
+    set_cookies: Optional[List[str]] = None,
+):
+    body = json.dumps(data)
+    if set_cookies:
+        js_headers = js.Headers.new()
+        js_headers.set("Content-Type", "application/json")
+        for k, v in _CORS.items():
+            js_headers.set(k, v)
+        if headers:
+            for k, v in headers.items():
+                js_headers.set(k, v)
+        for cookie in set_cookies:
+            js_headers.append("Set-Cookie", cookie)
+        return js.Response.new(
+            body,
+            to_js({"status": status, "headers": js_headers}, dict_converter=js.Object.fromEntries),
+        )
     resp_headers = {"Content-Type": "application/json", **_CORS}
     if headers:
         resp_headers.update(headers)
     return Response(
-        json.dumps(data),
+        body,
         status=status,
         headers=resp_headers,
     )
@@ -558,15 +578,20 @@ def _get_request_postal_code(req) -> str:
     return getattr(cf, "postalCode", "") or getattr(cf, "postal_code", "") or ""
 
 
-def ok(data=None, msg: str = "OK", headers: Optional[Dict[str, str]] = None):
+def ok(
+    data=None,
+    msg: str = "OK",
+    headers: Optional[Dict[str, str]] = None,
+    set_cookies: Optional[List[str]] = None,
+):
     body = {"success": True, "message": msg}
     if data is not None:
         body["data"] = data
-    return json_resp(body, 200, headers=headers)
+    return json_resp(body, 200, headers=headers, set_cookies=set_cookies)
 
 
-def err(msg: str, status: int = 400):
-    return json_resp({"error": msg}, status)
+def err(msg: str, status: int = 400, headers: Optional[Dict[str, str]] = None):
+    return json_resp({"error": msg}, status, headers=headers)
 
 
 async def parse_json_object(req):
@@ -1859,7 +1884,8 @@ async def api_register(req, env):
 
 def _is_alphaonelabs_host(url: str) -> bool:
     try:
-        host = (urlparse(url).hostname or "").lower()
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
         return host == "alphaonelabs.com" or host.endswith(".alphaonelabs.com")
     except Exception:
         return False
@@ -1869,9 +1895,14 @@ def _cors_headers_for_req(req) -> Dict[str, str]:
     headers = {}
     if req and hasattr(req, "headers"):
         origin = req.headers.get("Origin") or ""
-        if _is_alphaonelabs_host(origin):
+        try:
+            scheme = urlparse(origin).scheme.lower()
+        except Exception:
+            scheme = ""
+        if scheme in ("https", "http") and _is_alphaonelabs_host(origin):
             headers["Access-Control-Allow-Origin"] = origin
             headers["Access-Control-Allow-Credentials"] = "true"
+            headers["Vary"] = "Origin"
     return headers
 
 
@@ -1963,27 +1994,36 @@ async def api_logout(req, env):
     """POST /api/logout — clear cross-site auth cookies."""
     req_url = getattr(req, "url", "") or ""
     domain = "; Domain=.alphaonelabs.com" if _is_alphaonelabs_host(req_url) else ""
+    secure = "; Secure" if req_url.startswith("https:") else ""
     cookies = [
-        f"a1_token=; Path=/; Max-Age=0; SameSite=Lax{domain}",
-        f"a1_user=; Path=/; Max-Age=0; SameSite=Lax{domain}",
-        "a1_token=; Path=/; Max-Age=0; SameSite=Lax",
-        "a1_user=; Path=/; Max-Age=0; SameSite=Lax",
+        f"a1_token=; Path=/; Max-Age=0; SameSite=Lax{secure}",
+        f"a1_user=; Path=/; Max-Age=0; SameSite=Lax{secure}",
     ]
-    cookie_header = ", ".join(cookies) if domain else "a1_token=; Path=/; Max-Age=0; SameSite=Lax, a1_user=; Path=/; Max-Age=0; SameSite=Lax"
-    resp_headers = {"Set-Cookie": cookie_header, **_cors_headers_for_req(req)}
-    return ok({"logged_out": True}, "Logged out successfully", headers=resp_headers)
+    if domain:
+        cookies = [
+            f"a1_token=; Path=/; Max-Age=0; SameSite=Lax{domain}{secure}",
+            f"a1_user=; Path=/; Max-Age=0; SameSite=Lax{domain}{secure}",
+            *cookies,
+        ]
+    return ok(
+        {"logged_out": True},
+        "Logged out successfully",
+        headers=_cors_headers_for_req(req),
+        set_cookies=cookies,
+    )
 
 
 async def api_me(req, env):
     """GET /api/me — return current authenticated user data from token or cookie."""
+    cors = _cors_headers_for_req(req)
     token = extract_auth_token(req)
     user = verify_token(token, env.JWT_SECRET) if token and getattr(env, "JWT_SECRET", None) else None
     if not user:
-        return err("Not authenticated", 401)
+        return err("Not authenticated", 401, headers=cors)
     user_id = user["id"]
     user_row = await env.DB.prepare("SELECT id FROM users WHERE id=?").bind(user_id).first()
     if not user_row:
-        return err("Account not found", 401)
+        return err("Account not found", 401, headers=cors)
     profile_row = await env.DB.prepare(
         "SELECT avatar_url FROM user_profiles WHERE user_id=?"
     ).bind(user_id).first()
@@ -1993,7 +2033,7 @@ async def api_me(req, env):
         "username": user.get("username", ""),
         "role": user.get("role", "member"),
         "avatar_url": avatar_url,
-    }, headers=_cors_headers_for_req(req))
+    }, headers=cors)
 
 
 async def api_verify_email(req, env):
@@ -5985,8 +6025,8 @@ async def api_create_donation_checkout(req, env):
         return err("Could not create donation checkout", 500)
 
 
-async def serve_r2_media(path: str, env):
-    bucket = getattr(env, "MY_BUCKET", None)
+async def serve_r2_media(path: str, env, bucket_attr: str = "MY_BUCKET"):
+    bucket = getattr(env, bucket_attr, None) or getattr(env, "MY_BUCKET", None)
     if not bucket:
         return err("Media bucket is not configured", 500)
     key = path.lstrip("/")
@@ -9103,6 +9143,9 @@ async def _dispatch(request, env):
 
     if path.startswith("/media/") and method == "GET":
         return await serve_r2_media(path, env)
+
+    if path.startswith("/r2/avatars/") and method == "GET":
+        return await serve_r2_media(path[len("/r2/"):], env, bucket_attr="R2")
 
     m_classroom = re.fullmatch(r"/api/classroom/([A-Za-z0-9_-]+)", path)
     if m_classroom:

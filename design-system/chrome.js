@@ -129,10 +129,11 @@
 
   const clearAuthCookies = () => {
     const domain = isAlphaOneDomain() ? "; domain=.alphaonelabs.com" : "";
-    document.cookie = `a1_token=; path=/; max-age=0; SameSite=Lax${domain}`;
-    document.cookie = `a1_user=; path=/; max-age=0; SameSite=Lax${domain}`;
-    document.cookie = "a1_token=; path=/; max-age=0; SameSite=Lax";
-    document.cookie = "a1_user=; path=/; max-age=0; SameSite=Lax";
+    const secure = location.protocol === "https:" ? "; Secure" : "";
+    document.cookie = `a1_token=; path=/; max-age=0; SameSite=Lax${domain}${secure}`;
+    document.cookie = `a1_user=; path=/; max-age=0; SameSite=Lax${domain}${secure}`;
+    document.cookie = `a1_token=; path=/; max-age=0; SameSite=Lax${secure}`;
+    document.cookie = `a1_user=; path=/; max-age=0; SameSite=Lax${secure}`;
     try {
       localStorage.removeItem("edu_token");
       localStorage.removeItem("edu_user");
@@ -174,8 +175,10 @@
     }
     if (!isAlphaOneDomain()) {
       try {
-        const local = localStorage.getItem("edu_user");
-        if (local) return JSON.parse(local);
+        if (localStorage.getItem("edu_token") === token) {
+          const local = localStorage.getItem("edu_user");
+          if (local) return JSON.parse(local);
+        }
       } catch (_) {}
     }
     return null;
@@ -205,7 +208,7 @@
     clearAuth: clearAuthCookies,
     logout() {
       clearAuthCookies();
-      if (location.hostname.includes("learn.")) {
+      if (location.hostname === "learn.alphaonelabs.com" || location.hostname.startsWith("learn.")) {
         location.href = "/login";
       } else {
         location.reload();
@@ -242,6 +245,7 @@
 
   class A1Header extends HTMLElement {
     connectedCallback() {
+      this.disconnectedCallback();
       if (!this.shadowRoot) {
         this.attachShadow({ mode: "open" });
       }

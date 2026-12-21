@@ -146,11 +146,84 @@ class _WebSocketRequestResponsePair:
         return MagicMock()
 
 
+class _Headers:
+    """Minimal Web Fetch Headers stub supporting multi-value Set-Cookie."""
+
+    def __init__(self, init=None):
+        self._entries: list[tuple[str, str]] = []
+        if isinstance(init, _Headers):
+            self._entries = list(init._entries)
+        elif isinstance(init, dict):
+            for k, v in init.items():
+                self.set(k, v)
+        elif init:
+            for k, v in init:
+                self.append(k, v)
+
+    def set(self, key: str, value: str) -> None:
+        lk = str(key).lower()
+        self._entries = [(k, v) for k, v in self._entries if k.lower() != lk]
+        self._entries.append((str(key), str(value)))
+
+    def append(self, key: str, value: str) -> None:
+        self._entries.append((str(key), str(value)))
+
+    def get(self, key: str, default=None):
+        lk = str(key).lower()
+        vals = [v for k, v in self._entries if k.lower() == lk]
+        if not vals:
+            return default
+        return ", ".join(vals)
+
+    def getSetCookie(self) -> list[str]:
+        return [v for k, v in self._entries if k.lower() == "set-cookie"]
+
+    def items(self):
+        seen = []
+        for k, _ in self._entries:
+            lk = k.lower()
+            if lk not in seen:
+                seen.append(lk)
+        return [(k, self.get(k)) for k in seen]
+
+    def __contains__(self, key: object) -> bool:
+        lk = str(key).lower()
+        return any(k.lower() == lk for k, _ in self._entries)
+
+    def __getitem__(self, key: str) -> str:
+        val = self.get(key)
+        if val is None:
+            raise KeyError(key)
+        return val
+
+
+class _JsResponse:
+    """Stub for js.Response."""
+
+    @staticmethod
+    def new(body="", init=None):
+        init = init or {}
+        resp = _Response(body, status=init.get("status", 200))
+        hdrs = init.get("headers")
+        resp.headers = hdrs if isinstance(hdrs, _Headers) else _Headers(hdrs)
+        return resp
+
+
+class _JsHeaders:
+    """Stub for js.Headers."""
+
+    @staticmethod
+    def new(init=None):
+        return _Headers(init)
+
+
 class _JsModule:
     crypto = _Crypto()
     Uint8Array = _Uint8Array()
     WebSocketPair = _WebSocketPair()
     WebSocketRequestResponsePair = _WebSocketRequestResponsePair()
+    Headers = _JsHeaders
+    Response = _JsResponse
 
     class Object:
         @staticmethod

@@ -110,11 +110,23 @@
       }
 
       function storedAuthExists() {
+        const isAlphaOne = location.hostname === 'alphaonelabs.com' || location.hostname.endsWith('.alphaonelabs.com');
+        let hasCookies = false;
         try {
-          if (!!localStorage.getItem('edu_token') && !!localStorage.getItem('edu_user')) return true;
+          hasCookies = /(?:^|; )a1_token=/.test(document.cookie) && /(?:^|; )a1_user=/.test(document.cookie);
         } catch (_) {}
+        if (isAlphaOne) {
+          if (!hasCookies) {
+            try {
+              localStorage.removeItem('edu_token');
+              localStorage.removeItem('edu_user');
+            } catch (_) {}
+          }
+          return hasCookies;
+        }
+        if (hasCookies) return true;
         try {
-          return /(?:^|; )a1_token=/.test(document.cookie) && /(?:^|; )a1_user=/.test(document.cookie);
+          return !!localStorage.getItem('edu_token') && !!localStorage.getItem('edu_user');
         } catch (_) {
           return false;
         }
