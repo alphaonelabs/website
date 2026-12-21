@@ -360,7 +360,7 @@ def hash_password(password: str, username: str) -> str:
 def verify_password(password: str, stored: str, username: str) -> bool:
     if _verify_django_password(password, stored):
         return True
-    return hash_password(password, username) == stored
+    return _hmac.compare_digest(hash_password(password, username), stored or "")
 
 
 def _verify_django_password(password: str, stored: str) -> bool:
@@ -930,17 +930,17 @@ def _branded_email_html(frontend_url: str, title: str, intro: str, cta_label: st
         '<body style="margin:0;background:#f8fafc;color:#0f172a;font-family:Segoe UI,Helvetica,Arial,sans-serif;">'
         '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f8fafc;padding:28px 12px;">'
         '<tr><td align="center">'
-        '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:640px;background:#ffffff;border:1px solid #e2e8f0;border-radius:20px;overflow:hidden;">'
-        '<tr><td style="background:linear-gradient(135deg,#0f766e,#0891b2);padding:28px;text-align:center;color:#ffffff;">'
+        '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:640px;background:#ffffff;border:1px solid #e2e8f0;border-radius:6px;overflow:hidden;">'
+        '<tr><td style="background:#000000;border-bottom:4px solid #d4af37;padding:28px;text-align:center;color:#ffffff;">'
         f'<img src="{logo}" alt="Alpha One Labs" width="56" height="56" style="width:56px;height:56px;border-radius:12px;background:#ffffff;padding:6px;margin-bottom:12px;">'
         '<div style="font-size:22px;font-weight:800;letter-spacing:.01em;">Alpha One Labs</div>'
-        '<div style="font-size:13px;color:#ccfbf1;margin-top:4px;">Open Source Education Platform</div>'
+        '<div style="font-size:13px;color:#d4af37;margin-top:4px;">Open Source Education Platform</div>'
         '</td></tr>'
         '<tr><td style="padding:32px;">'
         f'<h1 style="font-size:26px;line-height:1.2;margin:0 0 16px;color:#0f172a;">{title}</h1>'
         f'<p style="font-size:16px;line-height:1.6;margin:0 0 24px;color:#334155;">{intro}</p>'
-        f'<p style="margin:0 0 24px;"><a href="{link}" style="display:inline-block;background:#f97316;color:#ffffff;text-decoration:none;font-weight:700;padding:13px 20px;border-radius:12px;">{cta_label}</a></p>'
-        f'<p style="font-size:13px;line-height:1.5;color:#64748b;margin:0 0 20px;">If the button does not work, copy and paste this link:<br><a href="{link}" style="color:#0f766e;word-break:break-all;">{link}</a></p>'
+        f'<p style="margin:0 0 24px;"><a href="{link}" style="display:inline-block;background:#d4af37;color:#080808;text-decoration:none;font-weight:700;padding:13px 20px;border-radius:4px;">{cta_label}</a></p>'
+        f'<p style="font-size:13px;line-height:1.5;color:#64748b;margin:0 0 20px;">If the button does not work, copy and paste this link:<br><a href="{link}" style="color:#7a6418;word-break:break-all;">{link}</a></p>'
         f'<p style="font-size:13px;line-height:1.5;color:#64748b;margin:0;">{note}</p>'
         '</td></tr>'
         '<tr><td style="border-top:1px solid #e2e8f0;padding:18px 32px;text-align:center;font-size:12px;color:#94a3b8;">'
@@ -1490,6 +1490,13 @@ async def init_db(env):
         )""",
         "CREATE INDEX IF NOT EXISTS idx_survey_answers_response ON survey_answers(response_id)",
         "CREATE INDEX IF NOT EXISTS idx_survey_answers_question ON survey_answers(question_id)",
+        # Page views: one counter per page per UTC day. No IPs, cookies or user ids.
+        """CREATE TABLE IF NOT EXISTS page_views (
+            day   TEXT NOT NULL,
+            path  TEXT NOT NULL,
+            views INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (day, path)
+        )""",
     ]
     for sql in legacy_tables:
         await env.DB.prepare(sql).run()
@@ -2144,7 +2151,45 @@ async def api_reset_password(req, env):
     return ok(None, "Password reset successfully. You can now sign in with your new password.")
 
 
+_ACTIVITY_LIST_CACHE_SECONDS = 120
+
+
+async def api_list_activities_cached(req, env):
+    """Serve the public catalog from the edge cache; it's identical for every visitor."""
+    cache = getattr(getattr(js, "caches", None), "default", None)
+    if req.headers.get("Authorization"):
+        cache = None
+    key = None
+    if cache is not None:
+        try:
+            key = js.Request.new(req.url)
+            hit = await cache.match(key)
+            if hit:
+                return Response(
+                    await hit.text(),
+                    headers={"Content-Type": "application/json", "X-Cache": "HIT", **_CORS},
+                )
+        except Exception:
+            key = None
+    body = json.dumps(await _activity_list_payload(req, env))
+    if key is not None:
+        try:
+            await cache.put(key, js.Response.new(body, to_js({
+                "headers": {
+                    "Content-Type": "application/json",
+                    "Cache-Control": f"public, max-age={_ACTIVITY_LIST_CACHE_SECONDS}",
+                },
+            }, dict_converter=js.Object.fromEntries)))
+        except Exception:
+            pass
+    return Response(body, headers={"Content-Type": "application/json", "X-Cache": "MISS", **_CORS})
+
+
 async def api_list_activities(req, env):
+    return json_resp(await _activity_list_payload(req, env))
+
+
+async def _activity_list_payload(req, env):
     parsed = urlparse(req.url)
     params = parse_qs(parsed.query)
     atype  = (params.get("type")   or [None])[0]
@@ -2273,7 +2318,7 @@ async def api_list_activities(req, env):
     else:
         total_pages = 1
 
-    return json_resp({
+    return {
         "activities": activities,
         "pagination": {
             "page": page,
@@ -2281,7 +2326,7 @@ async def api_list_activities(req, env):
             "total": total,
             "total_pages": total_pages,
         },
-    })
+    }
 
 
 async def api_create_activity(req, env):
@@ -5401,7 +5446,7 @@ def _ssr_record_card(record: Dict[str, Any]) -> str:
     if status:
         pills += f'<span class="rounded-full bg-gray-100 dark:bg-gray-900 px-3 py-1 text-gray-600 dark:text-gray-300">{status}</span>'
     if amount:
-        pills += f'<span class="rounded-full bg-amber-100 dark:bg-amber-900/30 px-3 py-1 text-amber-700 dark:text-amber-300">{amount}</span>'
+        pills += f'<span class="rounded-full bg-teal-100 dark:bg-teal-900/30 px-3 py-1 text-teal-700 dark:text-teal-300">{amount}</span>'
     if url:
         pills += f'<a href="{url}" target="_blank" rel="noopener" class="rounded-full bg-teal-100 dark:bg-teal-900/30 px-3 py-1 text-teal-700 dark:text-teal-300 hover:underline">Open link</a>'
     if route_url:
@@ -5447,7 +5492,7 @@ def _ssr_meme_grid_html(records: list) -> str:
             f'<img src="{image_url}" alt="{title}" class="max-w-full max-h-full object-contain" loading="lazy" onerror="this.closest(\'a\').classList.add(\'hidden\');">'
             '</div>'
             if image_url else
-            '<div class="w-full h-56 bg-gradient-to-br from-teal-100 to-cyan-100 dark:from-teal-900 dark:to-cyan-900 flex items-center justify-center text-teal-700 dark:text-teal-200"><i class="fa-solid fa-face-smile text-4xl"></i></div>'
+            '<div class="w-full h-56 flex items-center justify-center text-teal-700 dark:text-teal-200 a1s-icontile"><i class="fa-solid fa-face-smile text-4xl"></i></div>'
         )
         cards.append(
             f'<a href="{href}" class="group bg-white dark:bg-gray-800 rounded-2xl shadow-sm border border-gray-200 dark:border-gray-700 overflow-hidden transition-all duration-300 hover:shadow-xl hover:-translate-y-0.5">'
@@ -5624,7 +5669,7 @@ async def _server_forum_records_html(env) -> str:
             '<h3 class="text-xl font-black text-gray-900 dark:text-white"><a href="' + href + '" class="hover:text-teal-700 dark:hover:text-teal-300">' + title + '</a></h3>'
             + (('<p class="mt-2 text-sm text-gray-600 dark:text-gray-300 whitespace-pre-wrap">' + desc + '</p>') if desc else '') +
             '</div><div class="flex md:flex-col gap-2 shrink-0 text-sm">'
-            '<span class="rounded-xl bg-orange-100 dark:bg-orange-900/30 text-orange-700 dark:text-orange-300 px-3 py-2 font-black"><i class="fa-solid fa-arrow-up mr-1"></i>' + str(score) + ' votes</span>'
+            '<span class="rounded-xl bg-teal-100 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300 px-3 py-2 font-black"><i class="fa-solid fa-arrow-up mr-1"></i>' + str(score) + ' votes</span>'
             '<span class="rounded-xl bg-cyan-100 dark:bg-cyan-900/30 text-cyan-700 dark:text-cyan-300 px-3 py-2 font-black"><i class="fa-solid fa-reply mr-1"></i>' + str(replies) + ' replies</span>'
             '</div></div></article>'
         )
@@ -5681,7 +5726,7 @@ async def render_forum_topic_detail(req, env, topic_ref: str):
         + _SSR_BRAND_HEAD + '</head>'
         '<body class="min-h-screen flex flex-col bg-gray-50 text-gray-900 dark:bg-black dark:text-gray-100">' + _ssr_nav() +
         '<main class="flex-1 max-w-5xl mx-auto w-full px-4 md:px-6 py-10"><a href="/forum" class="inline-flex items-center text-sm font-bold text-teal-700 dark:text-teal-300 hover:underline mb-6"><i class="fa-solid fa-arrow-left mr-2"></i>Back to forum</a>'
-        f'<article class="bg-white dark:bg-gray-900 rounded-3xl border border-gray-200 dark:border-gray-700 p-6 md:p-10 shadow-sm"><div class="flex flex-wrap gap-2 mb-4"><span class="rounded-full bg-orange-100 dark:bg-orange-900/30 text-orange-700 dark:text-orange-300 px-3 py-1 text-xs font-black"><i class="fa-solid fa-arrow-up mr-1"></i>{votes} votes</span>' + (f'<span class="text-xs text-gray-500 dark:text-gray-400 px-2 py-1">{date}</span>' if date else '') + f'</div><h1 class="text-4xl md:text-5xl font-black text-gray-950 dark:text-white leading-tight">{title}</h1><div class="mt-8 text-gray-700 dark:text-gray-200 whitespace-pre-wrap">{desc}</div></article>'
+        f'<article class="bg-white dark:bg-gray-900 rounded-3xl border border-gray-200 dark:border-gray-700 p-6 md:p-10 shadow-sm"><div class="flex flex-wrap gap-2 mb-4"><span class="rounded-full bg-teal-100 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300 px-3 py-1 text-xs font-black"><i class="fa-solid fa-arrow-up mr-1"></i>{votes} votes</span>' + (f'<span class="text-xs text-gray-500 dark:text-gray-400 px-2 py-1">{date}</span>' if date else '') + f'</div><h1 class="text-4xl md:text-5xl font-black text-gray-950 dark:text-white leading-tight">{title}</h1><div class="mt-8 text-gray-700 dark:text-gray-200 whitespace-pre-wrap">{desc}</div></article>'
         '<section class="mt-8"><h2 class="text-2xl font-black mb-4">Replies</h2><div class="space-y-4">' + replies_html + '</div></section></main>' + _ssr_footer() + '</body></html>'
     )
     return Response(html, headers={"Content-Type": "text/html; charset=utf-8", **_CORS})
@@ -5725,7 +5770,7 @@ async def render_ssr_record_page(req, env, clean_path: str, config: Dict[str, An
         f'<p class="text-sm text-gray-600 dark:text-gray-400 mt-1">{kicker}</p></div>'
         f'<nav class="space-y-2 text-sm">{_ssr_side_nav(clean_path)}</nav>'
         '</aside>'
-        '<section class="flex-1 bg-gray-50 dark:bg-gray-900 p-4 lg:p-6">'
+        '<section class="flex-1 bg-white dark:bg-black p-4 lg:p-6">'
         '<div class="flex flex-wrap justify-between items-start gap-4 mb-6">'
         f'<div><p class="text-sm uppercase tracking-wide text-teal-600 dark:text-teal-300 font-bold">{kicker}</p><h2 class="text-3xl font-bold mt-1 text-gray-900 dark:text-gray-100">{title}</h2><p class="text-gray-600 dark:text-gray-400 mt-2 max-w-3xl">{desc}</p></div>'
         f'<div class="rounded-lg bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 px-4 py-3 text-sm text-gray-600 dark:text-gray-300"><span class="text-2xl font-black text-teal-600 dark:text-teal-300">{count}</span> {noun}</div>'
@@ -6585,6 +6630,148 @@ async def api_admin_table_counts(req, env):
 
 
 # ---------------------------------------------------------------------------
+# Page views
+# ---------------------------------------------------------------------------
+
+_VIEW_SKIP_PREFIXES = ("/api/", "/media/", "/images/", "/js/", "/css/", "/partials/", "/static/", "/fonts/")
+_VIEW_BOT_RE = re.compile(
+    r"bot|crawl|spider|slurp|preview|monitor|uptime|curl|wget|python-|httpx|axios|headless|lighthouse|facebookexternalhit",
+    re.IGNORECASE,
+)
+
+
+def _page_view_path(request, env):
+    """Return the normalized page path to count for this request, or None to skip it."""
+    if request.method.upper() != "GET":
+        return None
+    parsed = urlparse(request.url)
+    path = parsed.path or "/"
+    if path.startswith(_VIEW_SKIP_PREFIXES):
+        return None
+    admin_path = _clean_path(getattr(env, "ADMIN_URL", ""))
+    if path == admin_path or path.startswith(admin_path.rstrip("/") + "/"):
+        return None
+    if path.endswith(".html"):
+        path = path[:-5] or "/"
+    if path.endswith("/index"):
+        path = path[:-6] or "/"
+    last = path.rsplit("/", 1)[-1]
+    if "." in last:
+        return None
+    if len(path) > 1:
+        path = path.rstrip("/")
+    if path == "/activity":
+        query = parse_qs(parsed.query)
+        ref = (query.get("slug") or query.get("id") or [""])[0]
+        if ref:
+            path = "/activity/" + ref
+    ua = request.headers.get("User-Agent") or ""
+    if not ua or _VIEW_BOT_RE.search(ua):
+        return None
+    purpose = (request.headers.get("Sec-Purpose") or request.headers.get("Purpose") or "").lower()
+    if "prefetch" in purpose or "prerender" in purpose:
+        return None
+    return path[:200]
+
+
+async def record_page_view(request, env, response) -> None:
+    """Count a successful HTML page view. Never raises."""
+    try:
+        if getattr(response, "status", 200) != 200:
+            return
+        # On Workers, Response.headers is a plain dict whose key case varies.
+        headers = response.headers
+        pairs = headers.items() if hasattr(headers, "items") else headers
+        ctype = ""
+        for key, value in pairs:
+            if str(key).lower() == "content-type":
+                ctype = str(value or "").lower()
+                break
+        if "text/html" not in ctype:
+            return
+        path = _page_view_path(request, env)
+        if not path:
+            return
+        day = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+        stmt = (
+            "INSERT INTO page_views (day, path, views) VALUES (?, ?, 1)"
+            " ON CONFLICT(day, path) DO UPDATE SET views = views + 1"
+        )
+        try:
+            await env.DB.prepare(stmt).bind(day, path).run()
+        except Exception as e:
+            if not _is_no_such_table_error(e):
+                raise
+            await init_db(env)
+            await env.DB.prepare(stmt).bind(day, path).run()
+    except Exception as exc:
+        print(f"[page_views] {type(exc).__name__}: {exc}")
+
+
+async def api_admin_views(req, env):
+    if not _is_basic_auth_valid(req, env):
+        return _unauthorized_basic()
+    today = datetime.datetime.now(datetime.timezone.utc).date()
+    since_30 = (today - datetime.timedelta(days=29)).isoformat()
+    since_7 = (today - datetime.timedelta(days=6)).isoformat()
+
+    async def load():
+        totals = await env.DB.prepare(
+            "SELECT"
+            " COALESCE(SUM(CASE WHEN day = ? THEN views END), 0) AS today,"
+            " COALESCE(SUM(CASE WHEN day >= ? THEN views END), 0) AS last7,"
+            " COALESCE(SUM(CASE WHEN day >= ? THEN views END), 0) AS last30,"
+            " COALESCE(SUM(views), 0) AS all_time,"
+            " MIN(day) AS since"
+            " FROM page_views"
+        ).bind(today.isoformat(), since_7, since_30).first()
+        daily = await env.DB.prepare(
+            "SELECT day, SUM(views) AS views FROM page_views WHERE day >= ? GROUP BY day ORDER BY day"
+        ).bind(since_30).all()
+        pages = await env.DB.prepare(
+            "SELECT path, SUM(views) AS views FROM page_views WHERE day >= ?"
+            " GROUP BY path ORDER BY views DESC LIMIT 20"
+        ).bind(since_30).all()
+        acts = await env.DB.prepare(
+            "SELECT pv.path AS path, SUM(pv.views) AS views, a.title AS title, a.slug AS slug, a.id AS id"
+            " FROM page_views pv"
+            " JOIN activities a ON pv.path = '/activity/' || a.slug OR pv.path = '/activity/' || a.id"
+            " WHERE pv.day >= ? AND pv.path LIKE '/activity/%'"
+            " GROUP BY a.id ORDER BY views DESC LIMIT 20"
+        ).bind(since_30).all()
+        return totals, daily, pages, acts
+
+    try:
+        totals, daily, pages, acts = await load()
+    except Exception as e:
+        if not _is_no_such_table_error(e):
+            raise
+        await init_db(env)
+        totals, daily, pages, acts = await load()
+
+    by_day = {r.day: int(r.views or 0) for r in (daily.results or [])}
+    series = []
+    for i in range(29, -1, -1):
+        d = (today - datetime.timedelta(days=i)).isoformat()
+        series.append({"day": d, "views": by_day.get(d, 0)})
+    return json_resp({
+        "totals": {
+            "today": int(getattr(totals, "today", 0) or 0),
+            "last7": int(getattr(totals, "last7", 0) or 0),
+            "last30": int(getattr(totals, "last30", 0) or 0),
+            "all_time": int(getattr(totals, "all_time", 0) or 0),
+            "since": getattr(totals, "since", None),
+        },
+        "daily": series,
+        "top_pages": [{"path": r.path, "views": int(r.views or 0)} for r in (pages.results or [])],
+        "top_activities": [
+            {"title": r.title, "slug": r.slug, "id": r.id, "path": r.path, "views": int(r.views or 0)}
+            for r in (acts.results or [])
+        ],
+    })
+
+
+# ---------------------------------------------------------------------------
 # Static-asset serving  (Workers Sites / __STATIC_CONTENT KV)
 # ---------------------------------------------------------------------------
 
@@ -6785,53 +6972,71 @@ async def _server_featured_activities(env, limit: int) -> list:
     return sorted(activities, key=_activity_score, reverse=True)[:limit]
 
 
+_A1_CARD_CHIP_SVG = (
+    '<svg viewBox="0 0 760 120" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">'
+    '<rect x="340" y="20" width="84" height="80" stroke-width="3.5"/><circle cx="352" cy="32" r="3.2" fill="currentColor" stroke="none"/>'
+    '<path d="M0 18 L196 18 L212 34 L326 34"/><path d="M438 34 L456 34 L472 18 L690 18 L704 32"/><circle cx="708" cy="36" r="5.5"/>'
+    '<path d="M0 34 L202 34 L218 50 L326 50"/><path d="M438 50 L462 50 L478 34 L668 34 L682 48"/><circle cx="686" cy="52" r="5.5"/>'
+    '<path d="M0 50 L208 50 L224 66 L326 66"/><path d="M438 66 L468 66 L484 50 L646 50 L660 64"/><circle cx="664" cy="68" r="5.5"/>'
+    '<path d="M0 66 L214 66 L230 82 L326 82"/><path d="M438 82 L474 82 L490 66 L624 66 L638 80"/><circle cx="642" cy="84" r="5.5"/></svg>'
+)
+_A1_CARD_ICONS = {
+    "group": '<path d="M8 8.5a3 3 0 1 1 0 .01M16 8.5a3 3 0 1 1 0 .01"/><path d="M2.5 20c0-3.5 2.5-6 5.5-6s5.5 2.5 5.5 6M12.5 15.2c.9-.8 2.2-1.2 3.5-1.2 3 0 5.5 2.5 5.5 6"/>',
+    "live": '<circle cx="12" cy="12" r="1.8" fill="currentColor" stroke="none"/><path d="M8.5 8.5a5 5 0 0 0 0 7M15.5 8.5a5 5 0 0 1 0 7M5.5 5.5a9.2 9.2 0 0 0 0 13M18.5 5.5a9.2 9.2 0 0 1 0 13"/>',
+    "video": '<rect x="2.5" y="5" width="19" height="14" rx="1.5"/><path d="M10 9v6l5-3z"/>',
+    "book": '<path d="M12 6.5c-2.4-1.8-5.6-2.2-9-1.6v13.2c3.4-.6 6.6-.2 9 1.6 2.4-1.8 5.6-2.2 9-1.6V4.9c-3.4-.6-6.6-.2-9 1.6zM12 6.5v13.2"/>',
+    "tool": '<path d="M14.5 6.5a4 4 0 0 0 5 5L12 19a2.1 2.1 0 0 1-3-3l7.5-7.5"/><path d="M14.5 6.5l3-3 3 3-3 3"/>',
+}
+
+
 def _server_activity_card_html(activity: Dict[str, Any], *, home: bool = False) -> str:
+    """Activity card in the Alpha One Labs design system (matches the homepage cards)."""
     title = _html_escape(activity.get("title", "Untitled activity"))
-    desc = _html_escape((activity.get("description") or "")[:180])
+    raw_desc = re.sub(r"\s+", " ", re.sub(r"[#*_`>\[\]]", "", str(activity.get("description") or ""))).strip()
+    atype = activity.get("type") or ""
+    fmt_raw = activity.get("format") or ""
+    type_label = _activity_type_label(atype)
+    if not raw_desc:
+        raw_desc = type_label + (" hosted by " + str(activity.get("host_name")) if activity.get("host_name") else "") + "."
+    if len(raw_desc) > 170:
+        raw_desc = raw_desc[:167].rsplit(" ", 1)[0] + "…"
+    desc = _html_escape(raw_desc)
     host = _html_escape(activity.get("host_name") or "Alpha One Labs")
     image = _html_escape(activity.get("image_url") or "")
     href = _html_escape(_activity_href(activity))
     price = _html_escape(_money_label(activity.get("price_cents"), activity.get("price_currency") or "USD"))
-    level = _html_escape(activity.get("level") or "All levels")
-    fmt = _html_escape((activity.get("format") or "activity").replace("_", " "))
+    fmt_label = {"live": "Live", "self_paced": "Self-paced", "hybrid": "Hybrid"}.get(fmt_raw, fmt_raw.replace("_", " ").title() or type_label)
+    if fmt_raw == "live":
+        tag = '<span class="a1-tag a1-tag--gold a1-tag--live">Live</span>'
+    elif atype == "study_group":
+        tag = '<span class="a1-tag a1s-tag-white">Study group</span>'
+    else:
+        tag = f'<span class="a1-tag a1s-tag-black">{_html_escape("Featured" if activity.get("is_featured") else fmt_label)}</span>'
+    icon_key = "group" if atype == "study_group" else "video" if atype == "video" else "tool" if atype == "workshop" else "live" if fmt_raw == "live" else "book"
+    signals = []
     count = int(activity.get("participant_count") or 0)
     interest = int(activity.get("interest_count") or 0)
-    tags = "".join(
-        f'<span class="rounded-full bg-teal-50 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300 px-2.5 py-1 text-xs font-semibold">{_html_escape(tag)}</span>'
-        for tag in (activity.get("tags") or [])[:3]
-    )
-    badge = "Featured" if activity.get("is_featured") else _html_escape(_activity_type_label(activity.get("type")))
-    metrics = []
     if count > 0:
-        metrics.append(f'<span><i class="fas fa-users mr-1 text-teal-500"></i>{count} enrolled</span>')
+        signals.append(f"{count} enrolled")
     if interest > 0:
-        metrics.append(f'<span><i class="fas fa-hand-paper mr-1 text-orange-500"></i>{interest} interested</span>')
-    metrics_html = ""
-    if metrics:
-        metrics_html = '<div class="flex items-center justify-between text-xs text-gray-500 dark:text-gray-400">' + "".join(metrics) + '</div>'
-    action_html = (
-        '<div class="px-5 pb-5 mt-auto">'
-        f'<span class="w-full min-h-11 bg-orange-500 hover:bg-orange-600 text-white font-semibold px-3 py-2 rounded-lg flex items-center justify-center">'
-        '<i class="fas fa-circle-info mr-2"></i>View More Info</span>'
-        '</div>'
+        signals.append(f"{interest} interested")
+    by_line = f"by {host}" + (" &middot; " + _html_escape(" · ".join(signals)) if signals else "")
+    media = (
+        f'<img src="{image}" alt="" width="500" height="250" loading="lazy" decoding="async" fetchpriority="low" '
+        'onerror="if(window.a1sImgFallback){a1sImgFallback(this)}else{this.remove()}">'
+        if image else f'<span class="a1s-card__art" aria-hidden="true">{_A1_CARD_CHIP_SVG}</span>'
     )
     return (
-        '<article class="group h-full min-h-[36rem] bg-white dark:bg-gray-800 rounded-2xl shadow-md border border-gray-200 dark:border-gray-700 overflow-hidden hover:shadow-xl hover:-translate-y-1 transition-all duration-300 flex flex-col">'
-        f'<a href="{href}" class="block">'
-        '<div class="aspect-square bg-gray-100 dark:bg-gray-700 overflow-hidden">'
-        f'<img src="{image}" alt="{title}" width="500" height="500" class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300" loading="lazy" decoding="async" fetchpriority="low" onerror="this.remove();">'
-        '</div>'
-        '<div class="p-5 flex flex-col flex-1">'
-        '<div class="flex items-center justify-between gap-3 mb-3">'
-        f'<span class="rounded-full bg-teal-100 dark:bg-teal-900/40 text-teal-700 dark:text-teal-300 px-3 py-1 text-xs font-bold uppercase tracking-wide">{badge}</span>'
-        f'<span class="text-sm font-black text-orange-600 dark:text-orange-300">{price}</span>'
-        '</div>'
-        f'<h3 class="text-lg font-black text-gray-900 dark:text-gray-100 leading-snug mb-2 min-h-[3.25rem]">{title}</h3>'
-        f'<p class="text-sm text-gray-600 dark:text-gray-300 leading-relaxed line-clamp-3 mb-4 min-h-[4.75rem]">{desc}</p>'
-        f'<div class="text-xs text-gray-500 dark:text-gray-400 mb-3 min-h-[1.25rem]">by {host} · {fmt} · {level}</div>'
-        f'<div class="flex flex-wrap gap-2 mb-4 min-h-[4.5rem] content-start">{tags}</div>'
-        f'{metrics_html}'
-        f'</div></a><a href="{href}" class="block">{action_html}</a></article>'
+        f'<a class="a1s-card" href="{href}">'
+        f'<div class="a1s-card__media">{tag}{media}</div>'
+        '<div class="a1s-card__body">'
+        f'<h3 class="a1s-card__title">{title}</h3>'
+        f'<p class="a1s-card__by">{by_line}</p>'
+        f'<p class="a1s-card__desc">{desc}</p>'
+        '<div class="a1s-card__meta">'
+        f'<span class="a1s-card__cat"><svg viewBox="0 0 24 24" class="a1s-icon" aria-hidden="true">{_A1_CARD_ICONS[icon_key]}</svg><span>{_html_escape(type_label)}</span></span>'
+        f'<span class="a1s-card__price">{price}</span>'
+        '</div></div></a>'
     )
 
 
@@ -7057,7 +7262,7 @@ async def _render_data_tag(name: str, attrs: Dict[str, str], env, req, context: 
         limit = _template_attr_int(attrs, "limit", 3, 1, 12)
         activities = await _server_featured_activities(env, limit)
         if not activities:
-            return '<div class="col-span-3 rounded-2xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-8 text-center text-gray-500 dark:text-gray-400">No featured classes found yet.</div>'
+            return '<div class="col-span-full a1s-panel p-8 text-center a1s-muted">No featured classes found yet.</div>'
         return "".join(_server_activity_card_html(a, home=True) for a in activities)
     if name == "activities_json":
         if activity_ref:
@@ -7084,7 +7289,7 @@ async def _render_data_tag(name: str, attrs: Dict[str, str], env, req, context: 
         )
         activities = payload.get("activities", [])[:limit]
         if not activities:
-            return '<div class="col-span-3 rounded-2xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-8 text-center text-gray-500 dark:text-gray-400">No activities found yet.</div>'
+            return '<div class="col-span-full a1s-panel p-8 text-center a1s-muted">No activities found yet.</div>'
         return "".join(_server_activity_card_html(a) for a in activities)
     if name == "activity_detail_json":
         ref = _template_activity_ref(req)
@@ -7143,10 +7348,23 @@ async def render_500(req, env):
     )
 
 
+_STATIC_TEXT_CACHE: Dict[str, str] = {}
+
+
 async def _load_static_text(env, key: str) -> Optional[str]:
     normalized = (key or "").lstrip("/")
     if not normalized:
         normalized = "index.html"
+    # Assets can't change without a redeploy, which starts fresh isolates.
+    if normalized in _STATIC_TEXT_CACHE:
+        return _STATIC_TEXT_CACHE[normalized]
+    value = await _load_static_text_uncached(env, normalized)
+    if value is not None and len(_STATIC_TEXT_CACHE) < 300:
+        _STATIC_TEXT_CACHE[normalized] = value
+    return value
+
+
+async def _load_static_text_uncached(env, normalized: str) -> Optional[str]:
 
     # Older Workers Sites binding used by the first Worker version.
     try:
@@ -7400,9 +7618,7 @@ class ClassroomDO(DurableObject):
                 "display_name":   display_name,
                 "can_interact":   can_interact,
             }))
-            whiteboard_events = await self.ctx.storage.get("whiteboard_events")
-            if not isinstance(whiteboard_events, list):
-                whiteboard_events = []
+            whiteboard_events = await self._load_whiteboard_events()
             server.send(json.dumps({
                 "type": "whiteboard_state",
                 "events": whiteboard_events[-1000:],
@@ -7510,12 +7726,10 @@ class ClassroomDO(DurableObject):
             event["display_name"] = info["display_name"]
             event["timestamp"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
             try:
-                events = await self.ctx.storage.get("whiteboard_events")
-                if not isinstance(events, list):
-                    events = []
+                events = await self._load_whiteboard_events()
                 events.append(event)
                 events = events[-1000:]
-                await self.ctx.storage.put("whiteboard_events", events)
+                await self._save_whiteboard_events(events)
             except Exception as exc:
                 await capture_exception(exc, None, self.env, "classroom.whiteboard_event.persist")
             self._broadcast(json.dumps({
@@ -7525,7 +7739,7 @@ class ClassroomDO(DurableObject):
 
         elif msg_type == "whiteboard_clear":
             try:
-                await self.ctx.storage.put("whiteboard_events", [])
+                await self._save_whiteboard_events([])
             except Exception as exc:
                 await capture_exception(exc, None, self.env, "classroom.whiteboard_clear.persist")
             self._broadcast(json.dumps({
@@ -7536,15 +7750,13 @@ class ClassroomDO(DurableObject):
 
         elif msg_type == "whiteboard_undo":
             try:
-                events = await self.ctx.storage.get("whiteboard_events")
-                if not isinstance(events, list):
-                    events = []
+                events = await self._load_whiteboard_events()
                 for idx in range(len(events) - 1, -1, -1):
                     event = events[idx]
                     if isinstance(event, dict) and event.get("participant_id") == info["participant_id"]:
                         events.pop(idx)
                         break
-                await self.ctx.storage.put("whiteboard_events", events)
+                await self._save_whiteboard_events(events)
                 self._broadcast(json.dumps({
                     "type": "whiteboard_state",
                     "events": events[-1000:],
@@ -7676,6 +7888,23 @@ class ClassroomDO(DurableObject):
             return None
         return {"x": max(0.0, min(1.0, x)), "y": max(0.0, min(1.0, y))}
 
+    async def _load_whiteboard_events(self):
+        # Stored as a JSON string: Python lists can't be structured-cloned into DO storage.
+        stored = await self.ctx.storage.get("whiteboard_events")
+        if isinstance(stored, str):
+            try:
+                events = json.loads(stored)
+            except ValueError:
+                events = []
+        elif hasattr(stored, "to_py"):
+            events = stored.to_py()
+        else:
+            events = stored
+        return events if isinstance(events, list) else []
+
+    async def _save_whiteboard_events(self, events):
+        await self.ctx.storage.put("whiteboard_events", json.dumps(events[-1000:]))
+
     def _sanitize_whiteboard_event(self, value):
         if not isinstance(value, dict):
             return None
@@ -7688,9 +7917,9 @@ class ClassroomDO(DurableObject):
             kind = "stroke"
         if kind != "text" and not end:
             return None
-        color = value.get("color", "#0f766e")
+        color = value.get("color", "#7a6418")
         if not isinstance(color, str) or not re.fullmatch(r"#[0-9A-Fa-f]{6}", color):
-            color = "#0f766e"
+            color = "#7a6418"
         mode = value.get("mode") or ("text" if kind == "text" else "pen")
         if mode not in {"pen", "highlighter", "eraser", "shape", "text"}:
             mode = "pen"
@@ -8763,6 +8992,9 @@ async def _dispatch(request, env):
     if path == admin_api_counts_path and method == "GET":
         return await api_admin_table_counts(request, env)
 
+    if path == admin_path.rstrip("/") + "/api/views" and method == "GET":
+        return await api_admin_views(request, env)
+
     if path in ("/legacy-features", "/legacy-features.html", "/features", "/features.html") and method == "GET":
         return await render_ssr_record_page(request, env, "/feature-votes", SSR_RECORD_PAGES["/feature-votes"])
 
@@ -8826,7 +9058,7 @@ async def _dispatch(request, env):
             return await api_classes_near_me(request, env)
 
         if path == "/api/activities" and method == "GET":
-            return await api_list_activities(request, env)
+            return await api_list_activities_cached(request, env)
 
         if path == "/api/activities" and method == "POST":
             return await api_create_activity(request, env)
@@ -8969,6 +9201,9 @@ async def _dispatch(request, env):
         if path == "/api/admin/table-counts" and method == "GET":
             return await api_admin_table_counts(request, env)
 
+        if path == "/api/admin/views" and method == "GET":
+            return await api_admin_views(request, env)
+
         if path.rstrip("/") == "/api/error" and method == "GET":
             exc = RuntimeError("Sentry test error from /api/error")
             await capture_exception(exc, request, env, "api_error_test")
@@ -9064,7 +9299,7 @@ async def api_submit_feedback(request, env):
         safe_email = _html.escape(email)
         safe_description = _html.escape(description)
         html = f"""
-        <h2 style="color:#0d9488">New Feedback Received</h2>
+        <h2 style="color:#7a6418">New Feedback Received</h2>
         <table style="border-collapse:collapse;width:100%;max-width:600px">
           <tr><td style="padding:8px;font-weight:bold;width:120px">From</td><td style="padding:8px">{safe_name}</td></tr>
           <tr style="background:#f9fafb"><td style="padding:8px;font-weight:bold">Email</td><td style="padding:8px">{safe_email}</td></tr>
@@ -9096,10 +9331,28 @@ async def api_submit_feedback(request, env):
     return ok({"message": "Thank you for your feedback! We appreciate your input."})
 
 
+# Vulnerability-scanner probes (.env, PHP, WordPress, git). None of these exist here,
+# so answer before any setup, D1 or template work.
+_SCANNER_PATH_RE = re.compile(
+    r"(\.(php\d?|asp|aspx|jsp|cgi|env|ini|sql|bak|old|swp)$)"
+    r"|(/\.(env|git|svn|hg|aws|ssh|docker|vscode|idea|DS_Store))"
+    r"|(^/(wp-admin|wp-content|wp-includes|wp-json|wordpress|wp|cgi-bin|phpmyadmin|xmlrpc)(/|$))",
+    re.IGNORECASE,
+)
+
+
+def _is_scanner_probe(path: str) -> bool:
+    return bool(path) and not path.startswith("/.well-known/") and bool(_SCANNER_PATH_RE.search(path))
+
+
 async def on_fetch(request, env):
+    if _is_scanner_probe(urlparse(request.url).path):
+        return Response("Not found", status=404, headers={"Content-Type": "text/plain", "Cache-Control": "public, max-age=86400"})
     try:
         init_sentry(env)
-        return await _dispatch(request, env)
+        response = await _dispatch(request, env)
+        await record_page_view(request, env, response)
+        return response
     except Exception as e:
         await capture_exception(e, request, env, "on_fetch_unhandled")
         if urlparse(request.url).path.startswith("/api/"):
