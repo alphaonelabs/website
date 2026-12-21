@@ -443,12 +443,13 @@ async def _get_geojson(env, parsed) -> Response:
         stmt = env.DB.prepare(
             "SELECT source, location, latitude, longitude, parameter, value, unit, timestamp "
             "FROM readings WHERE parameter = ? AND latitude IS NOT NULL "
+            "AND longitude IS NOT NULL "
             "ORDER BY timestamp DESC LIMIT 500"
         ).bind(parameter)
     else:
         stmt = env.DB.prepare(
             "SELECT source, location, latitude, longitude, parameter, value, unit, timestamp "
-            "FROM readings WHERE latitude IS NOT NULL "
+            "FROM readings WHERE latitude IS NOT NULL AND longitude IS NOT NULL "
             "ORDER BY timestamp DESC LIMIT 500"
         )
 
