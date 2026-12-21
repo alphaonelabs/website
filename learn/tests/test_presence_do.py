@@ -271,17 +271,19 @@ class TestPresenceDOMessage:
         return do, sid, ws
 
     async def test_spectator_messages_are_ignored(self):
-        do = _make_presence_do()
+        do, _, observer_ws = await self._setup_user()
         req = _make_request(
             upgrade="websocket",
             user_id="spectator",
             display_name="Spectator",
         )
-        await do.on_fetch(req)
+        response = await do.on_fetch(req)
+        assert response.status == 101
 
-        sid = next(iter(do.sessions))
-        ws = do.sessions[sid]["ws"]
+        spectator = next(session for session in do.sessions.values() if session["user_id"] == "spectator")
+        ws = spectator["ws"]
         ws.send.reset_mock()
+        observer_ws.send.reset_mock()
 
         for payload in (
             {"type": "presence", "x": 0.9, "y": 0.1},
@@ -292,6 +294,7 @@ class TestPresenceDOMessage:
 
         assert "spectator" not in do.presence
         ws.send.assert_not_called()
+        observer_ws.send.assert_not_called()
 
     async def test_position_update_changes_presence(self):
         do, sid, ws = await self._setup_user()
