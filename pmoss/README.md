@@ -279,23 +279,11 @@ wrangler dev
 Open http://localhost:8787/ and choose Connect with GitHub. A successful
 sign-in requires valid credentials from the local OAuth app.
 
-### Testing GitHub Webhooks Locally
+### Local webhook testing
 
-GitHub cannot deliver events directly to localhost. Keep `wrangler dev` running
-in one terminal. If `cloudflared` is not already installed, install it using
-Cloudflare's [installation instructions](https://developers.cloudflare.com/tunnel/downloads/).
-Then expose the local Worker from a second terminal:
-
-```sh
-cloudflared tunnel --url http://localhost:8787
-```
-
-Use the generated HTTPS URL with `/webhook` as the payload URL in the GitHub
-repository's webhook settings. Set the webhook secret to the same value as
-`GITHUB_WEBHOOK_SECRET` in `.dev.vars`, select the Issues event, and save. To
-replay an earlier delivery, open that webhook's Recent Deliveries in GitHub and
-choose Redeliver. See Cloudflare's
-[Quick Tunnels guide](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/).
+The local OAuth steps above do not require a webhook. Signed webhook delivery
+is not covered by this walkthrough; setting `GITHUB_WEBHOOK_SECRET` alone does
+not validate end-to-end delivery.
 
 ## Security Considerations
 
