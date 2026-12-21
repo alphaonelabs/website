@@ -71,7 +71,7 @@ class _ClassListScreenState extends State<ClassListScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('My Classes'),
+        title: const Text('Activities'),
         actions: [
           IconButton(
             icon: const Icon(Icons.logout),

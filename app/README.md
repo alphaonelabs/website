@@ -5,7 +5,7 @@ A Flutter application that enables teachers to host video meetings and students 
 ## Features
 
 - User authentication with Learn
-- View enrolled classes
+- Browse the activity catalog
 - Join video meetings
 - Peer-to-peer video streaming
 - Audio mute/unmute
