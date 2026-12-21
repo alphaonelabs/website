@@ -755,6 +755,26 @@ class TestCompleteUpload:
         )
         assert r_missing.status == 404
 
+    async def test_rejects_unverifiable_object_size_even_when_size_bytes_supplied(self):
+        from unittest.mock import AsyncMock, MagicMock
+        for bad_size in (None, "204800", True, float("nan"), 12.5):
+            update_stmt = make_stmt()
+            env = make_env(db=MockDB([*_ensure_profile_stmts(), update_stmt]))
+            mock_bucket = MagicMock()
+            mock_bucket.head = AsyncMock(return_value=MockRow(size=bad_size))
+            env.MY_BUCKET = mock_bucket
+            r = await worker.api_complete_upload(
+                self._req({
+                    "purpose": "avatar",
+                    "r2_key": "avatars/uid-alice/highres.png",
+                    "content_type": "image/png",
+                    "size_bytes": 204800,
+                }),
+                env,
+            )
+            assert r.status == 400
+            update_stmt.bind.return_value.run.assert_not_awaited()
+
     async def test_completes_avatar_upload_and_records_profile(self):
         from unittest.mock import AsyncMock, MagicMock
         update_stmt = make_stmt()
@@ -877,8 +897,15 @@ class TestCompleteUpload:
         env_other.MY_BUCKET.get.assert_not_awaited()
 
         # Enrolled student succeeds via /media/ and /api/materials/:id/download with private no-store cache
-        env_enrolled = make_env(db=MockDB([make_stmt(first=mat_row), make_stmt(first=MockRow(id="enr-1"))]))
-        env_enrolled.MY_BUCKET = MagicMock(get=AsyncMock(side_effect=[None, pdf_obj]))
+        env_enrolled = make_env(
+            db=MockDB([
+                make_stmt(first=None),
+                make_stmt(first=MockRow(host_id="uid-alice")),
+                make_stmt(first=mat_row),
+                make_stmt(first=MockRow(id="enr-1")),
+            ])
+        )
+        env_enrolled.MY_BUCKET = MagicMock(get=AsyncMock(return_value=pdf_obj))
         r_enrolled = await worker._dispatch(
             MockRequest(
                 method="GET",
@@ -890,11 +917,12 @@ class TestCompleteUpload:
         assert r_enrolled.status == 200
         assert r_enrolled.headers["Cache-Control"] == "private, no-store"
         assert r_enrolled.body == b"%PDF-1.4"
+        env_enrolled.MY_BUCKET.get.assert_awaited_once_with("materials/act-1/slides.pdf")
 
         env_dl = make_env(
             db=MockDB([make_stmt(first=mat_row), make_stmt(first=mat_row), make_stmt(first=MockRow(id="enr-1"))])
         )
-        env_dl.MY_BUCKET = MagicMock(get=AsyncMock(side_effect=[None, pdf_obj]))
+        env_dl.MY_BUCKET = MagicMock(get=AsyncMock(return_value=pdf_obj))
         r_dl = await worker._dispatch(
             MockRequest(
                 method="GET",
@@ -905,6 +933,7 @@ class TestCompleteUpload:
         )
         assert r_dl.status == 200
         assert r_dl.body == b"%PDF-1.4"
+        env_dl.MY_BUCKET.get.assert_awaited_once_with("materials/act-1/slides.pdf")
 
         # Explicitly public material stays accessible anonymously
         pub_row = MockRow(
@@ -913,12 +942,104 @@ class TestCompleteUpload:
             requires_enrollment=0,
             is_downloadable=1,
             host_id="uid-alice",
+            file_r2_key="materials/act-1/slides.pdf",
         )
-        env_pub = make_env(db=MockDB([make_stmt(first=pub_row)]))
-        env_pub.MY_BUCKET = MagicMock(get=AsyncMock(side_effect=[None, pdf_obj]))
+        env_pub = make_env(db=MockDB([make_stmt(first=None), make_stmt(first=pub_row)]))
+        env_pub.MY_BUCKET = MagicMock(get=AsyncMock(return_value=pdf_obj))
         r_pub = await worker._dispatch(
             MockRequest(method="GET", url="https://learn.alphaonelabs.com/media/materials/act-1/slides.pdf"),
             env_pub,
         )
         assert r_pub.status == 200
         assert r_pub.body == b"%PDF-1.4"
+        env_pub.MY_BUCKET.get.assert_awaited_once_with("materials/act-1/slides.pdf")
+
+    async def test_double_media_prefix_and_prefixed_key_policy_cannot_bypass(self):
+        from unittest.mock import AsyncMock, MagicMock
+
+        pdf_obj = MockRow(body=b"%PDF-1.4", http_metadata=MockRow(contentType="application/pdf"))
+
+        # 1) /media/media/materials/... is rejected before touching bucket
+        env_double = make_env()
+        env_double.MY_BUCKET = MagicMock(get=AsyncMock(return_value=pdf_obj))
+        r_double = await worker._dispatch(
+            MockRequest(method="GET", url="https://learn.alphaonelabs.com/media/media/materials/act-1/slides.pdf"),
+            env_double,
+        )
+        assert r_double.status == 400
+        env_double.MY_BUCKET.get.assert_not_awaited()
+
+        # 2) api_download_material with stored prefixed key (media/materials/...) enforces auth and reads exact key
+        prefixed_row = MockRow(
+            id="mat-pref",
+            activity_id="act-1",
+            requires_enrollment=1,
+            is_downloadable=1,
+            host_id="uid-alice",
+            file_r2_key="media/materials/act-1/slides.pdf",
+        )
+        env_dl_anon = make_env(db=MockDB([make_stmt(first=prefixed_row), make_stmt(first=prefixed_row)]))
+        env_dl_anon.MY_BUCKET = MagicMock(get=AsyncMock(return_value=pdf_obj))
+        r_dl_anon = await worker._dispatch(
+            MockRequest(method="GET", url="https://learn.alphaonelabs.com/api/materials/mat-pref/download"),
+            env_dl_anon,
+        )
+        assert r_dl_anon.status == 401
+        env_dl_anon.MY_BUCKET.get.assert_not_awaited()
+
+        env_dl_enr = make_env(
+            db=MockDB([
+                make_stmt(first=prefixed_row),
+                make_stmt(first=prefixed_row),
+                make_stmt(first=MockRow(id="enr-1")),
+            ])
+        )
+        env_dl_enr.MY_BUCKET = MagicMock(get=AsyncMock(return_value=pdf_obj))
+        r_dl_enr = await worker._dispatch(
+            MockRequest(
+                method="GET",
+                url="https://learn.alphaonelabs.com/api/materials/mat-pref/download",
+                headers=_auth(uid="uid-bob", username="bob"),
+            ),
+            env_dl_enr,
+        )
+        assert r_dl_enr.status == 200
+        env_dl_enr.MY_BUCKET.get.assert_awaited_once_with("media/materials/act-1/slides.pdf")
+
+        # 3) Public row at prefixed key missing in bucket cannot authorize restricted object at unprefixed key
+        pub_prefixed = MockRow(
+            id="mat-pub-pref",
+            activity_id="act-1",
+            requires_enrollment=0,
+            is_downloadable=1,
+            host_id="uid-alice",
+            file_r2_key="media/materials/act-1/slides.pdf",
+        )
+        restricted_unprefixed = MockRow(
+            id="mat-rest-unpref",
+            activity_id="act-1",
+            requires_enrollment=1,
+            is_downloadable=1,
+            host_id="uid-alice",
+            file_r2_key="materials/act-1/slides.pdf",
+        )
+        env_mismatch = make_env(
+            db=MockDB([make_stmt(first=pub_prefixed), make_stmt(first=restricted_unprefixed)])
+        )
+        env_mismatch.MY_BUCKET = MagicMock(get=AsyncMock(side_effect=[None, pdf_obj]))
+        r_mismatch = await worker._dispatch(
+            MockRequest(method="GET", url="https://learn.alphaonelabs.com/media/materials/act-1/slides.pdf"),
+            env_mismatch,
+        )
+        assert r_mismatch.status == 401
+        env_mismatch.MY_BUCKET.get.assert_awaited_once_with("media/materials/act-1/slides.pdf")
+
+        # 4) Restricted row at prefixed key blocks anonymous access even if unprefixed key is public
+        env_pref_restricted = make_env(db=MockDB([make_stmt(first=prefixed_row)]))
+        env_pref_restricted.MY_BUCKET = MagicMock(get=AsyncMock(return_value=pdf_obj))
+        r_pref_restricted = await worker._dispatch(
+            MockRequest(method="GET", url="https://learn.alphaonelabs.com/media/materials/act-1/slides.pdf"),
+            env_pref_restricted,
+        )
+        assert r_pref_restricted.status == 401
+        env_pref_restricted.MY_BUCKET.get.assert_not_awaited()

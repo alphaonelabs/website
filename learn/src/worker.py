@@ -41,6 +41,7 @@ import hashlib
 import hmac as _hmac
 import inspect
 import json
+import math
 import os
 import re
 import time
@@ -5890,10 +5891,10 @@ async def api_create_donation_checkout(req, env):
         return err("Could not create donation checkout", 500)
 
 
-async def _authorize_material_access(env, req, media_rel: str):
-    """Enforce material enrollment/download policy before serving R2 material objects."""
+async def _authorize_material_access(env, req, r2_key: str):
+    """Enforce material enrollment/download policy for a specific R2 object key."""
     if not getattr(env, "DB", None):
-        return False, err("Material access verification unavailable", 503), "private, no-store"
+        return False, err("Material access verification unavailable", 503), "private, no-store", False
 
     auth_token = ""
     if req is not None:
@@ -5913,48 +5914,51 @@ async def _authorize_material_access(env, req, media_rel: str):
         mat_row = await env.DB.prepare(
             "SELECT m.id,m.activity_id,m.requires_enrollment,m.is_downloadable,a.host_id "
             "FROM activity_materials m JOIN activities a ON a.id=m.activity_id "
-            "WHERE m.file_r2_key IN (?, ?) ORDER BY m.updated_at DESC LIMIT 1"
-        ).bind(media_rel, "media/" + media_rel).first()
+            "WHERE m.file_r2_key=? ORDER BY m.updated_at DESC LIMIT 1"
+        ).bind(r2_key).first()
     except Exception as exc:
         await capture_exception(exc, req, env, "serve_r2_media.material_lookup")
-        return False, err("Could not verify material access", 500), "private, no-store"
+        return False, err("Could not verify material access", 500), "private, no-store", False
 
     if not mat_row:
-        parts = media_rel.split("/")
+        rel_key = r2_key
+        while rel_key.startswith("media/"):
+            rel_key = rel_key[len("media/"):]
+        parts = rel_key.split("/")
         act_ref = parts[1] if len(parts) == 3 else ""
         if not user:
-            return False, err("Authentication required", 401), "private, no-store"
+            return False, err("Authentication required", 401), "private, no-store", False
         if user.get("role") == "admin":
-            return True, None, "private, no-store"
+            return True, None, "private, no-store", False
         if act_ref:
             act_row = await env.DB.prepare(
                 "SELECT host_id FROM activities WHERE id=? LIMIT 1"
             ).bind(act_ref).first()
             if act_row and getattr(act_row, "host_id", None) == user["id"]:
-                return True, None, "private, no-store"
-        return False, err("Material not found", 404), "private, no-store"
+                return True, None, "private, no-store", False
+        return False, err("Material not found", 404), "private, no-store", False
 
     req_enr = int(getattr(mat_row, "requires_enrollment", 1) or 0)
     dl_ok = int(getattr(mat_row, "is_downloadable", 1) or 0)
     if req_enr == 0 and dl_ok != 0:
-        return True, None, "public, max-age=300"
+        return True, None, "public, max-age=300", True
 
     if not user:
-        return False, err("Authentication required to access this material", 401), "private, no-store"
+        return False, err("Authentication required to access this material", 401), "private, no-store", True
 
     is_privileged = (getattr(mat_row, "host_id", None) == user["id"]) or (user.get("role") == "admin")
     if is_privileged:
-        return True, None, "private, no-store"
+        return True, None, "private, no-store", True
 
     if dl_ok == 0:
-        return False, err("Download is disabled for this material", 403), "private, no-store"
+        return False, err("Download is disabled for this material", 403), "private, no-store", True
 
     enr = await env.DB.prepare(
         "SELECT id FROM enrollments WHERE activity_id=? AND user_id=? AND status='active' LIMIT 1"
     ).bind(mat_row.activity_id, user["id"]).first()
     if not enr:
-        return False, err("Enrollment required to access this material", 403), "private, no-store"
-    return True, None, "private, no-store"
+        return False, err("Enrollment required to access this material", 403), "private, no-store", True
+    return True, None, "private, no-store", True
 
 
 async def api_download_material(material_id: str, req, env):
@@ -5967,31 +5971,61 @@ async def api_download_material(material_id: str, req, env):
     if not row or not getattr(row, "file_r2_key", None):
         return err("Material not found", 404)
     r2_key = str(row.file_r2_key).lstrip("/")
-    return await serve_r2_media(f"/media/{r2_key}", env, req)
+    serve_path = f"/{r2_key}" if r2_key.startswith("media/") else f"/media/{r2_key}"
+    return await serve_r2_media(serve_path, env, req, exact_key=r2_key)
 
 
-async def serve_r2_media(path: str, env, req=None):
+async def serve_r2_media(path: str, env, req=None, exact_key: Optional[str] = None):
     bucket = getattr(env, "MY_BUCKET", None)
     if not bucket:
         return err("Media bucket is not configured", 500)
     key = path.lstrip("/")
-    if not key or ".." in key or "\\" in key or "\x00" in key:
+    if not key or ".." in key or "\\" in key or "\x00" in key or key.startswith("media/media/"):
         return err("Invalid media path", 400)
-    media_rel = key[len("media/"):] if key.startswith("media/") else key
+
+    if exact_key is not None:
+        ek = exact_key.lstrip("/")
+        if not ek or ".." in ek or "\\" in ek or "\x00" in ek or ek.startswith("media/media/"):
+            return err("Invalid media path", 400)
+        candidate_keys = [ek]
+    else:
+        candidate_keys = [key]
+        if key.startswith("media/"):
+            unprefixed = key[len("media/"):]
+            if unprefixed and unprefixed not in candidate_keys:
+                candidate_keys.append(unprefixed)
+
+    obj = None
     cache_control = "public, max-age=31536000, immutable"
-    if media_rel.startswith("materials/"):
-        allowed, auth_err, cache_control = await _authorize_material_access(env, req, media_rel)
-        if not allowed:
-            return auth_err
-    try:
-        obj = await bucket.get(key)
-        if not obj and key.startswith("media/"):
-            obj = await bucket.get(key[len("media/"):])
-    except Exception as exc:
-        await capture_exception(exc, where="serve_r2_media.get")
-        return err("Media unavailable", 500)
+    last_auth_err = None
+    for idx, candidate_key in enumerate(candidate_keys):
+        rel = candidate_key
+        while rel.startswith("media/"):
+            rel = rel[len("media/"):]
+        if rel.startswith("materials/"):
+            allowed, auth_err, candidate_cache, found_row = await _authorize_material_access(
+                env, req, candidate_key
+            )
+            if not allowed:
+                if found_row or idx == len(candidate_keys) - 1:
+                    return auth_err
+                last_auth_err = auth_err
+                continue
+            last_auth_err = None
+            cache_control = candidate_cache
+        try:
+            obj = await bucket.get(candidate_key)
+        except Exception as exc:
+            await capture_exception(exc, where="serve_r2_media.get")
+            return err("Media unavailable", 500)
+        if obj:
+            break
+
     if not obj:
+        if last_auth_err is not None:
+            return last_auth_err
         return err("Media not found", 404)
+
     headers = {
         "Cache-Control": cache_control,
         "X-Content-Type-Options": "nosniff",
@@ -9340,17 +9374,22 @@ async def api_complete_upload(req, env):
     if not obj:
         return err("Uploaded object not found in storage", 404)
     obj_size = getattr(obj, "size", None)
-    if isinstance(obj_size, (int, float)) and not isinstance(obj_size, bool):
-        if obj_size <= 0 or obj_size > policy["max_bytes"]:
-            return err(
-                f"Uploaded file exceeds maximum allowed size of {policy['max_bytes']} bytes",
-                400,
-            )
-        if size_bytes is not None and int(obj_size) != size_bytes:
-            return err("Uploaded file size does not match declared size_bytes", 400)
-        size_bytes = int(obj_size)
-    elif size_bytes is None:
+    if (
+        not isinstance(obj_size, (int, float))
+        or isinstance(obj_size, bool)
+        or not math.isfinite(obj_size)
+        or int(obj_size) != obj_size
+    ):
         return err("Could not verify uploaded object size", 400)
+    actual_size = int(obj_size)
+    if actual_size <= 0 or actual_size > policy["max_bytes"]:
+        return err(
+            f"Uploaded file exceeds maximum allowed size of {policy['max_bytes']} bytes",
+            400,
+        )
+    if size_bytes is not None and actual_size != size_bytes:
+        return err("Uploaded file size does not match declared size_bytes", 400)
+    size_bytes = actual_size
 
     r2_public_url = _env_str(env, "R2_PUBLIC_URL").rstrip("/")
     public_url = f"{r2_public_url}/{r2_key}" if r2_public_url else f"/media/{r2_key}"
