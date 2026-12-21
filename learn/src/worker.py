@@ -3457,25 +3457,38 @@ async def api_profile(req, env):
         ).bind(user["id"]).first()
         if not row:
             return err("Profile not found", 404)
+        role_plain = await decrypt_aes(getattr(row, "role", "") or "", enc)
         referral_code = await decrypt_aes(getattr(row, "referral_code", "") or "", enc)
-        return json_resp({"profile": {
-            "id": row.id,
-            "name": await decrypt_aes(row.name or "", enc),
-            "username": await decrypt_aes(row.username or "", enc),
-            "email": await decrypt_aes(row.email or "", enc),
-            "role": row.role,
-            "bio": await decrypt_aes(getattr(row, "bio", "") or "", enc),
-            "expertise": await decrypt_aes(getattr(row, "expertise", "") or "", enc),
-            "avatar_url": getattr(row, "avatar_url", "") or "",
-            "discord_username": await decrypt_aes(getattr(row, "discord_username", "") or "", enc),
-            "slack_username": await decrypt_aes(getattr(row, "slack_username", "") or "", enc),
-            "github_username": await decrypt_aes(getattr(row, "github_username", "") or "", enc),
-            "is_teacher": bool(getattr(row, "is_teacher", 0)),
-            "is_profile_public": bool(getattr(row, "is_profile_public", 0)),
-            "how_did_you_hear_about_us": await decrypt_aes(getattr(row, "how_did_you_hear_about_us", "") or "", enc),
-            "referral_code": referral_code if referral_code != "[decryption error]" else "",
-            "referral_earnings_cents": int(getattr(row, "referral_earnings_cents", 0) or 0),
-        }})
+        payload = {
+            "profile": {
+                "id": row.id,
+                "name": await decrypt_aes(row.name or "", enc),
+                "username": await decrypt_aes(row.username or "", enc),
+                "email": await decrypt_aes(row.email or "", enc),
+                "role": "" if role_plain == "[decryption error]" else role_plain,
+                "bio": await decrypt_aes(getattr(row, "bio", "") or "", enc),
+                "expertise": await decrypt_aes(getattr(row, "expertise", "") or "", enc),
+                "avatar_url": getattr(row, "avatar_url", "") or "",
+                "discord_username": await decrypt_aes(getattr(row, "discord_username", "") or "", enc),
+                "slack_username": await decrypt_aes(getattr(row, "slack_username", "") or "", enc),
+                "github_username": await decrypt_aes(getattr(row, "github_username", "") or "", enc),
+                "is_teacher": bool(getattr(row, "is_teacher", 0)),
+                "is_profile_public": bool(getattr(row, "is_profile_public", 0)),
+                "how_did_you_hear_about_us": await decrypt_aes(getattr(row, "how_did_you_hear_about_us", "") or "", enc),
+                "referral_code": referral_code if referral_code != "[decryption error]" else "",
+                "referral_earnings_cents": int(getattr(row, "referral_earnings_cents", 0) or 0),
+            }
+        }
+        return Response(
+            json.dumps(payload),
+            status=200,
+            headers={
+                "Content-Type": "application/json",
+                "Cache-Control": "private, no-store",
+                "Vary": "Authorization",
+                **_CORS,
+            },
+        )
 
     if req.method.upper() != "PATCH":
         return err("Method not allowed", 405)
