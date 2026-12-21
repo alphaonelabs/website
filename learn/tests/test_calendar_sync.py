@@ -1,12 +1,12 @@
 """
 Tests for Calendar Sync (.ics Export & iCal Subscription Feed):
-  * _escape_ical_text()
-  * _parse_iso_datetime()
-  * _fold_ical_line()
-  * _generate_vcalendar()
-  * api_activity_calendar_ics()
-  * api_user_calendar_ics()
-  * _dispatch routing for calendar endpoints
+- _escape_ical_text()
+- _parse_iso_datetime()
+- _fold_ical_line()
+- _generate_vcalendar()
+- api_activity_calendar_ics()
+- api_user_calendar_ics()
+- _dispatch routing for calendar endpoints
 """
 
 import base64
@@ -302,6 +302,8 @@ class TestUserCalendarFeed:
         assert resp.status == 200
         assert "text/calendar" in resp.headers["Content-Type"]
         assert 'filename="my_schedule.ics"' in resp.headers["Content-Disposition"]
+        assert resp.headers.get("Cache-Control") == "private, no-store"
+        assert resp.headers.get("Vary") == "Authorization"
         assert "X-WR-CALNAME:My Alpha One Labs Schedule" in resp.body
         # Enrolled session
         assert "SUMMARY:Web Development 101: Week 1 Live Lab" in resp.body
@@ -321,6 +323,8 @@ class TestUserCalendarFeed:
         )
         resp = await worker.api_user_calendar_ics(req, env)
         assert resp.status == 200
+        assert resp.headers.get("Cache-Control") == "private, no-store"
+        assert resp.headers.get("Vary") == "Authorization"
         assert "BEGIN:VCALENDAR" in resp.body
 
 

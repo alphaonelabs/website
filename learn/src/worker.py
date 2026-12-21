@@ -3082,7 +3082,8 @@ async def api_user_calendar_ics(req, env):
         headers={
             "Content-Type": "text/calendar; charset=utf-8",
             "Content-Disposition": 'inline; filename="my_schedule.ics"',
-            "Cache-Control": "private, max-age=180",
+            "Cache-Control": "private, no-store",
+            "Vary": "Authorization",
             **_CORS,
         },
     )
