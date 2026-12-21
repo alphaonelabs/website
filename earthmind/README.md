@@ -183,6 +183,10 @@ CORS headers are set for all responses.
 
 ---
 
+## Classroom Exercise
+
+Try the [local classroom air-quality walkthrough](examples/classroom-air-quality.md) to explore a synthetic PM2.5 time series.
+
 ## Running Tests
 
 ```bash
