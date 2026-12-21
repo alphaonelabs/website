@@ -88,14 +88,25 @@ def main() -> int:
     tokens = json.loads(TOKENS_PATH.read_text(encoding="utf-8"))
     root = first_block(css, ":root")
     light = root
-    dark_match = re.search(
-        r'\[data-a1-theme="dark"\]\s*\{([^{}]*)\}',
-        css,
-        flags=re.DOTALL,
-    )
-    dark = {**root, **declarations(dark_match.group(1))} if dark_match else root
+    selected_dark = first_block(css, '[data-a1-theme="dark"]')
+    system_dark = first_block(css, ':root:not([data-a1-theme="light"])')
+    dark = {**root, **selected_dark}
 
     mismatches = []
+    if not selected_dark:
+        mismatches.append("Missing selected dark theme declarations")
+    if not system_dark:
+        mismatches.append("Missing system dark theme declarations")
+    if selected_dark and system_dark:
+        system_variables = {**root, **system_dark}
+        for name in sorted(selected_dark.keys() | system_dark.keys()):
+            selected_value = resolve(dark.get(name, ""), dark)
+            system_value = resolve(system_variables.get(name, ""), system_variables)
+            if selected_value != system_value:
+                mismatches.append(
+                    f"Dark theme mismatch: --{name}={selected_value or '(missing)'} "
+                    f"when selected, {system_value or '(missing)'} in system dark mode"
+                )
 
     for css_suffix, token_key in COLOR_MAP.items():
         css_name = f"a1-{css_suffix}"
