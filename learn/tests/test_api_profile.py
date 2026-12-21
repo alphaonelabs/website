@@ -199,7 +199,7 @@ class TestDeleteAccount:
 
     async def test_correct_confirmation_returns_200(self):
         cart_rows = make_stmt(all_results=[])
-        cleanup_stmts = [make_stmt() for _ in range(13)]  # 13 cleanup DELETE statements
+        cleanup_stmts = [make_stmt() for _ in range(16)]  # 16 cleanup DELETE statements
         archive_stmt = make_stmt()
         final_update = make_stmt()
         env = make_env(db=MockDB([cart_rows, *cleanup_stmts, archive_stmt, final_update]))

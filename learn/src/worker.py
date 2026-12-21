@@ -732,6 +732,7 @@ def _check_auth_rate_limit(req, env, route: str):
 
 
 def _is_basic_auth_valid(req, env) -> bool:
+    """Validate HTTP Basic Auth header against configured admin credentials."""
     u = getattr(env, "ADMIN_BASIC_USER", None)
     if u is None or (hasattr(u, "_mock_name") and "ADMIN_BASIC_USER" not in getattr(env, "__dict__", {})):
         u = getattr(env, "ADMIN_USER", "")
@@ -1203,6 +1204,13 @@ _DDL = [
     "CREATE INDEX IF NOT EXISTS idx_peer_conn_sender    ON peer_connections(sender_id, status)",
     "CREATE INDEX IF NOT EXISTS idx_peer_conn_recipient ON peer_connections(recipient_id, status)",
     "CREATE INDEX IF NOT EXISTS idx_peer_conn_activity  ON peer_connections(activity_id)",
+    """CREATE TABLE IF NOT EXISTS peer_connection_attempts (
+        id         TEXT PRIMARY KEY,
+        sender_id  TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        FOREIGN KEY (sender_id) REFERENCES users(id) ON DELETE CASCADE
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_peer_conn_attempts_sender ON peer_connection_attempts(sender_id, created_at)",
 ]
 
 
@@ -1870,7 +1878,17 @@ async def api_register(req, env):
             pass
         return err("Registration failed — please try again", 500)
 
-    await send_verification_email(email, username, v_token, env, req)
+    try:
+        sent = await send_verification_email(email, username, v_token, env, req)
+        if not sent:
+            print(json.dumps({
+                "level": "warn",
+                "where": "api_register.send_verification_email",
+                "msg": "Verification email not delivered",
+                "user_id": uid,
+            }))
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_register.send_verification_email")
 
     return ok(
         None,
@@ -2469,6 +2487,7 @@ async def api_create_activity(req, env):
 
 
 async def api_delete_activity(activity_id: str, req, env):
+    """DELETE /api/activities/:id — delete a host-owned activity and its dependent rows atomically."""
     user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
     if not user:
         return err("Authentication required", 401)
@@ -3838,6 +3857,9 @@ async def api_delete_account(req, env):
             "DELETE FROM activity_carts WHERE user_id=?",
             "DELETE FROM activity_checkout_sessions WHERE user_id=?",
             "DELETE FROM feedback_messages WHERE user_id=?",
+            "DELETE FROM peer_connections WHERE sender_id=?",
+            "DELETE FROM peer_connections WHERE recipient_id=?",
+            "DELETE FROM peer_connection_attempts WHERE sender_id=?",
             "DELETE FROM user_profiles WHERE user_id=?",
         ]
         for sql in cleanup_sql:
@@ -9007,6 +9029,36 @@ async def _find_user_by_email(env, email: str):
     return None
 
 
+async def _is_peer_rate_limited(env, sender_id: str) -> bool:
+    """Return True if sender has reached the hourly study buddy request attempt limit."""
+    try:
+        cnt_row = await env.DB.prepare(
+            "SELECT COUNT(*) AS cnt FROM peer_connection_attempts"
+            " WHERE sender_id=? AND created_at > datetime('now', '-1 hour')"
+        ).bind(sender_id).first()
+        return bool(cnt_row and int(getattr(cnt_row, "cnt", 0) or 0) >= 10)
+    except Exception as exc:
+        if not _is_no_such_table_error(exc):
+            raise
+        await init_db(env)
+        return False
+
+
+async def _record_peer_attempt(env, sender_id: str) -> None:
+    """Record a study buddy request attempt independently of mutable connection rows."""
+    try:
+        await env.DB.prepare(
+            "INSERT INTO peer_connection_attempts (id, sender_id, created_at) VALUES (?, ?, datetime('now'))"
+        ).bind(new_id(), sender_id).run()
+    except Exception as exc:
+        if not _is_no_such_table_error(exc):
+            raise
+        await init_db(env)
+        await env.DB.prepare(
+            "INSERT INTO peer_connection_attempts (id, sender_id, created_at) VALUES (?, ?, datetime('now'))"
+        ).bind(new_id(), sender_id).run()
+
+
 async def api_send_peer_request(req, env):
     """Send a study buddy connection request by email or shared activity enrollment."""
     user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
@@ -9023,16 +9075,9 @@ async def api_send_peer_request(req, env):
         if not target_email or "@" not in target_email:
             return ok(None, neutral_msg)
 
-        try:
-            cnt_row = await env.DB.prepare(
-                "SELECT COUNT(*) AS cnt FROM peer_connections"
-                " WHERE sender_id=? AND (created_at > datetime('now', '-1 hour') OR updated_at > datetime('now', '-1 hour'))"
-            ).bind(user["id"]).first()
-            if cnt_row and int(getattr(cnt_row, "cnt", 0) or 0) >= 10:
-                return err("Rate limit exceeded. Maximum 10 connection requests per hour.", 429)
-        except Exception as exc:
-            if not _is_no_such_table_error(exc):
-                raise
+        if await _is_peer_rate_limited(env, user["id"]):
+            return err("Rate limit exceeded. Maximum 10 connection requests per hour.", 429)
+        await _record_peer_attempt(env, user["id"])
 
         target_user = await _find_user_by_email(env, target_email)
 
@@ -9112,16 +9157,8 @@ async def api_send_peer_request(req, env):
     if not recip_prof or not bool(getattr(recip_prof, "allow_buddy_requests", 0)):
         return err("This user is not accepting buddy requests", 403)
 
-    try:
-        cnt_row = await env.DB.prepare(
-            "SELECT COUNT(*) AS cnt FROM peer_connections"
-            " WHERE sender_id=? AND (created_at > datetime('now', '-1 hour') OR updated_at > datetime('now', '-1 hour'))"
-        ).bind(user["id"]).first()
-        if cnt_row and int(getattr(cnt_row, "cnt", 0) or 0) >= 10:
-            return err("Rate limit exceeded. Maximum 10 connection requests per hour.", 429)
-    except Exception as exc:
-        if not _is_no_such_table_error(exc):
-            raise
+    if await _is_peer_rate_limited(env, user["id"]):
+        return err("Rate limit exceeded. Maximum 10 connection requests per hour.", 429)
 
     existing = await env.DB.prepare(
         "SELECT id, status FROM peer_connections"
@@ -9137,6 +9174,7 @@ async def api_send_peer_request(req, env):
             await env.DB.prepare(
                 "UPDATE peer_connections SET status='pending', sender_id=?, recipient_id=?, activity_id=?, updated_at=datetime('now') WHERE id=?"
             ).bind(user["id"], recipient_id, activity_id, existing.id).run()
+            await _record_peer_attempt(env, user["id"])
             sender_name = await _resolve_display_name(env, user["id"])
             await _create_notification(
                 env, recipient_id, "peer_request",
@@ -9151,6 +9189,7 @@ async def api_send_peer_request(req, env):
         "INSERT INTO peer_connections (id, sender_id, recipient_id, activity_id, status, created_at, updated_at)"
         " VALUES (?, ?, ?, ?, 'pending', datetime('now'), datetime('now'))"
     ).bind(conn_id, user["id"], recipient_id, activity_id).run()
+    await _record_peer_attempt(env, user["id"])
 
     sender_name = await _resolve_display_name(env, user["id"])
     await _create_notification(

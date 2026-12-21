@@ -217,3 +217,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_peer_conn_canonical ON peer_connections(mi
 CREATE INDEX IF NOT EXISTS idx_peer_conn_sender    ON peer_connections(sender_id, status);
 CREATE INDEX IF NOT EXISTS idx_peer_conn_recipient ON peer_connections(recipient_id, status);
 CREATE INDEX IF NOT EXISTS idx_peer_conn_activity  ON peer_connections(activity_id);
+
+CREATE TABLE IF NOT EXISTS peer_connection_attempts (
+    id         TEXT PRIMARY KEY,
+    sender_id  TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    FOREIGN KEY (sender_id) REFERENCES users(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_peer_conn_attempts_sender ON peer_connection_attempts(sender_id, created_at);

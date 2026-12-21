@@ -111,6 +111,7 @@ class TestPeerConnections:
 
     async def test_send_request_success(self):
         token = _make_token(uid="usr-1")
+        attempt_stmt = make_stmt()
         env = make_env(db=MockDB([
             make_stmt(first=MockRow(id="act-1")),
             make_stmt(first=MockRow(id="enr-1")),
@@ -121,6 +122,7 @@ class TestPeerConnections:
             make_stmt(first=MockRow(cnt=0)),
             make_stmt(first=None),
             make_stmt(),
+            attempt_stmt,
             make_stmt(first=MockRow(name="Alice", username="alice")),
             make_stmt(),
             make_stmt(),
@@ -133,6 +135,37 @@ class TestPeerConnections:
         data = _parse(r)
         assert data["data"]["status"] == "pending"
         assert data["data"]["id"]
+        assert attempt_stmt.bind.call_args[0][1] == "usr-1"
+        attempt_stmt.bind.return_value.run.assert_awaited_once()
+
+    async def test_send_request_reopen_declined_updates_participants_and_records_attempt(self):
+        token = _make_token(uid="usr-2")
+        reopen_stmt = make_stmt()
+        attempt_stmt = make_stmt()
+        env = make_env(db=MockDB([
+            make_stmt(first=MockRow(id="act-1")),
+            make_stmt(first=MockRow(id="enr-2")),
+            make_stmt(first=None),
+            make_stmt(first=MockRow(id="enr-1")),
+            make_stmt(first=None),
+            make_stmt(first=MockRow(allow_buddy_requests=1)),
+            make_stmt(first=MockRow(cnt=0)),
+            make_stmt(first=MockRow(id="conn-1", status="declined")),
+            reopen_stmt,
+            attempt_stmt,
+            make_stmt(first=MockRow(name="Bob", username="bob")),
+            make_stmt(),
+            make_stmt(),
+        ]))
+        r = await worker.api_send_peer_request(
+            self._req("POST", "/api/peers/request", {"recipient_id": "usr-1", "activity_id": "act-1"}, token=token),
+            env,
+        )
+        assert r.status == 200
+        assert _parse(r)["data"]["status"] == "pending"
+        assert reopen_stmt.bind.call_args[0] == ("usr-2", "usr-1", "act-1", "conn-1")
+        assert attempt_stmt.bind.call_args[0][1] == "usr-2"
+        attempt_stmt.bind.return_value.run.assert_awaited_once()
 
     async def test_send_request_already_connected(self):
         token = _make_token(uid="usr-1")
@@ -338,15 +371,18 @@ class TestPeerConnections:
         target_user = MockRow(id="usr-2")
         target_prof = MockRow(allow_email_buddy_requests=1)
         sender_row = MockRow(name="Alice", username="alice")
+        attempt_stmt = make_stmt()
         insert_stmt = make_stmt()
         env = make_env(db=MockDB([
             make_stmt(first=MockRow(cnt=0)),    # rate limit check
+            attempt_stmt,                       # record attempt
             make_stmt(first=target_user),       # lookup target user
             make_stmt(first=target_prof),       # lookup target profile
             make_stmt(first=None),              # check existing connection
             insert_stmt,                        # insert peer connection
             make_stmt(first=sender_row),        # resolve sender display name
             make_stmt(),                        # create notification
+            make_stmt(),                        # notification insert
         ]))
         r = await worker.api_send_peer_request(
             self._req("POST", "/api/peers/request", {"email": "bob@example.com"}, token=token),
@@ -355,6 +391,9 @@ class TestPeerConnections:
         assert r.status == 200
         data = _parse(r)
         assert data["message"] == "We will send a request if that user exists"
+        assert data.get("data") is None
+        assert attempt_stmt.bind.call_args[0][1] == "usr-1"
+        attempt_stmt.bind.return_value.run.assert_awaited_once()
         insert_args = insert_stmt.bind.call_args[0]
         assert insert_args[1] == "usr-1"
         assert insert_args[2] == "usr-2"
@@ -366,6 +405,7 @@ class TestPeerConnections:
         target_prof = MockRow(allow_email_buddy_requests=0) # toggle off!
         env = make_env(db=MockDB([
             make_stmt(first=MockRow(cnt=0)),    # rate limit check
+            make_stmt(),                        # record attempt
             make_stmt(first=target_user),       # lookup target user
             make_stmt(first=target_prof),       # lookup target profile
         ]))
@@ -382,6 +422,7 @@ class TestPeerConnections:
         token = _make_token(uid="usr-1")
         env = make_env(db=MockDB([
             make_stmt(first=MockRow(cnt=0)),    # rate limit check
+            make_stmt(),                        # record attempt
             make_stmt(first=None),              # user lookup returns none
         ]))
         r = await worker.api_send_peer_request(
@@ -396,6 +437,7 @@ class TestPeerConnections:
         token = _make_token(uid="usr-1")
         env = make_env(db=MockDB([
             make_stmt(first=MockRow(cnt=0)),    # rate limit check
+            make_stmt(),                        # record attempt
             make_stmt(first=MockRow(id="usr-1")), # lookup returns self
         ]))
         r = await worker.api_send_peer_request(
