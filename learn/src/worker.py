@@ -34,6 +34,7 @@ Security model
 Static HTML pages (public/) are served via Workers Sites (KV binding).
 """
 
+import asyncio
 import base64
 import html as _html
 import datetime
@@ -8010,6 +8011,8 @@ class PresenceDO(DurableObject):
         self.sessions = {}
         # user_id -> {x, y, emoji, hand_raised, display_name}
         self.presence = {}
+        # session_id -> pending asyncio.Task flushing coalesced updates
+        self._flush_tasks = {}
 
         for ws in self.ctx.getWebSockets():
             try:
@@ -8175,7 +8178,15 @@ class PresenceDO(DurableObject):
             self._send_welcome(ws, sid, user_id)
             return
 
-        if not info.get("can_interact", True):
+        if not info.get("can_interact", True) or msg_type != "presence":
+            return
+
+        pending = info.setdefault("pending_update", {})
+        for key in ("x", "y", "emoji", "hand_raised", "display_name"):
+            if key in data:
+                pending[key] = data[key]
+
+        if not pending:
             return
 
         rate_limit = getattr(self.env, "PRESENCE_UPDATE_INTERVAL", 0.05)
@@ -8183,12 +8194,51 @@ class PresenceDO(DurableObject):
             rate_limit = float(rate_limit)
         except (ValueError, TypeError):
             rate_limit = 0.05
+
         now = time.time()
         last_update = info.get("last_update", 0.0)
-        if rate_limit > 0 and (now - last_update) < rate_limit:
+        elapsed = now - last_update
+        if rate_limit > 0 and elapsed < rate_limit:
+            delay = rate_limit - elapsed
+            existing_task = self._flush_tasks.get(sid)
+            if existing_task is None or existing_task.done():
+                self._flush_tasks[sid] = asyncio.create_task(
+                    self._flush_pending_presence(sid, delay)
+                )
             return
-        info["last_update"] = now
 
+        payload = dict(pending)
+        pending.clear()
+        flush_task = self._flush_tasks.pop(sid, None)
+        if flush_task and not flush_task.done():
+            flush_task.cancel()
+
+        if self._apply_presence_update(sid, info, payload):
+            info["last_update"] = now
+
+    async def _flush_pending_presence(self, sid, delay):
+        """Flush coalesced presence fields for a session after the rate-limit window."""
+        try:
+            await asyncio.sleep(max(0.0, delay))
+            info = self.sessions.get(sid)
+            if not info or not info.get("can_interact", True):
+                return
+            pending = info.get("pending_update")
+            if not pending:
+                return
+            payload = dict(pending)
+            pending.clear()
+            if self._apply_presence_update(sid, info, payload):
+                info["last_update"] = time.time()
+        except asyncio.CancelledError:
+            return
+        finally:
+            if self._flush_tasks.get(sid) is asyncio.current_task():
+                self._flush_tasks.pop(sid, None)
+
+    def _apply_presence_update(self, sid, info, data):
+        """Apply presence delta fields, persist attachments, and broadcast if changed."""
+        user_id = info["user_id"]
         current = self.presence.get(user_id)
         if current is None:
             current = {
@@ -8199,9 +8249,6 @@ class PresenceDO(DurableObject):
                 "display_name": info["display_name"],
             }
             self.presence[user_id] = current
-
-        if msg_type != "presence":
-            return
 
         delta = {"type": "delta", "user_id": user_id}
         changed = False
@@ -8245,11 +8292,12 @@ class PresenceDO(DurableObject):
                 changed = True
 
         if not changed:
-            return
+            return False
 
         self.presence[user_id] = current
         self._persist_user_attachments(user_id)
         self._broadcast(json.dumps(delta), exclude_session_id=sid)
+        return True
 
     async def on_webSocketClose(self, ws, _code, _reason, _was_clean):
         session = self._session_for_ws(ws)
@@ -8258,6 +8306,12 @@ class PresenceDO(DurableObject):
 
         sid, info = session
         user_id = info["user_id"]
+        flush_task = self._flush_tasks.pop(sid, None)
+        if flush_task and not flush_task.done():
+            flush_task.cancel()
+        pending = info.get("pending_update")
+        if pending:
+            pending.clear()
         self.sessions.pop(sid, None)
         if not info.get("can_interact", True):
             return

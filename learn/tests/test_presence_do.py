@@ -6,6 +6,7 @@ All WebSocket interactions use unittest.mock.MagicMock so no real runtime
 primitives are needed.
 """
 
+import asyncio
 import json
 import pytest
 from unittest.mock import MagicMock, AsyncMock
@@ -456,7 +457,7 @@ class TestPresenceDOMessage:
         assert do.presence["alice"]["x"] == pytest.approx(0.5)
 
     async def test_presence_update_rate_limited(self, monkeypatch):
-        do, sid, ws = await self._setup_user()
+        do, _sid, ws = await self._setup_user()
         do.env.PRESENCE_UPDATE_INTERVAL = 0.05
         current_time = [1000.0]
         monkeypatch.setattr(worker.time, "time", lambda: current_time[0])
@@ -465,7 +466,7 @@ class TestPresenceDOMessage:
         await do.on_webSocketMessage(ws, json.dumps({"type": "presence", "x": 0.2}))
         assert do.presence["alice"]["x"] == pytest.approx(0.2)
 
-        # Rapid second update (<50ms) is throttled/dropped
+        # Rapid second update (<50ms) is throttled immediately
         current_time[0] += 0.01  # 10ms later
         await do.on_webSocketMessage(ws, json.dumps({"type": "presence", "x": 0.9}))
         assert do.presence["alice"]["x"] == pytest.approx(0.2)
@@ -474,6 +475,50 @@ class TestPresenceDOMessage:
         current_time[0] += 0.06  # 60ms later
         await do.on_webSocketMessage(ws, json.dumps({"type": "presence", "x": 0.9}))
         assert do.presence["alice"]["x"] == pytest.approx(0.9)
+
+    async def test_throttled_updates_coalesce_and_flush_without_followup(self):
+        """Throttled partial fields coalesce and flush after the interval with no extra message."""
+        do = _make_presence_do()
+        do.env.PRESENCE_UPDATE_INTERVAL = 0.02
+
+        await do.on_fetch(_make_auth_request(user_id="alice", display_name="Alice"))
+        alice_sid = next(s for s, i in do.sessions.items() if i["user_id"] == "alice")
+        alice_ws = do.sessions[alice_sid]["ws"]
+        alice_ws.deserializeAttachment.return_value = json.dumps({
+            "session_id": alice_sid, "user_id": "alice", "display_name": "Alice",
+            "x": 0.5, "y": 0.5, "emoji": "", "hand_raised": False,
+        })
+
+        await do.on_fetch(_make_auth_request(user_id="bob", display_name="Bob"))
+        bob_sid = next(s for s, i in do.sessions.items() if i["user_id"] == "bob")
+        bob_ws = do.sessions[bob_sid]["ws"]
+        bob_ws.send.reset_mock()
+
+        # First discrete update applies immediately
+        await do.on_webSocketMessage(alice_ws, json.dumps({"type": "presence", "emoji": "👍"}))
+        # Rapid subsequent partial updates within the rate-limit window are coalesced
+        await do.on_webSocketMessage(alice_ws, json.dumps({"type": "presence", "x": 0.8}))
+        await do.on_webSocketMessage(alice_ws, json.dumps({"type": "presence", "hand_raised": True}))
+
+        # Not applied immediately while throttled
+        assert do.presence["alice"]["emoji"] == "👍"
+        assert do.presence["alice"]["x"] == pytest.approx(0.5)
+        assert do.presence["alice"]["hand_raised"] is False
+
+        # Wait past the rate-limit interval with no third/followup message
+        await asyncio.sleep(0.06)
+
+        assert do.presence["alice"]["emoji"] == "👍"
+        assert do.presence["alice"]["x"] == pytest.approx(0.8)
+        assert do.presence["alice"]["hand_raised"] is True
+
+        bob_deltas = [
+            json.loads(c[0][0]) for c in bob_ws.send.call_args_list
+            if json.loads(c[0][0]).get("type") == "delta"
+        ]
+        assert len(bob_deltas) == 2
+        assert bob_deltas[0] == {"type": "delta", "user_id": "alice", "emoji": "👍"}
+        assert bob_deltas[1] == {"type": "delta", "user_id": "alice", "x": 0.8, "hand_raised": True}
 
 
 # ===========================================================================
