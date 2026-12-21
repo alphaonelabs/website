@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  activityDestination,
   normalize,
   roomFor,
   selectForCampus,
@@ -57,6 +58,17 @@ describe("activity normalization and slugs", () => {
     });
   });
 
+  it("truncates a long description at a word boundary", () => {
+    const completeWords = "word ".repeat(43).trimEnd();
+    const result = normalize({
+      id: "1",
+      title: "Course",
+      description: completeWords + " unfinished",
+    });
+
+    expect(result?.description).toBe(completeWords + "\u2026");
+  });
+
   it("applies defaults for missing optional API fields", () => {
     expect(normalize({ id: "1", title: "Course" })).toMatchObject({
       status: "published",
@@ -81,6 +93,25 @@ describe("activity normalization and slugs", () => {
     expect(slugFor("***")).toBe("lobby");
     expect(roomFor(activity({ id: "***", slug: "" }))).toBe("lobby");
   });
+});
+
+describe("activityDestination", () => {
+  it("encodes the activity ID and only links to the activity for a self-paced course", () => {
+    const { links } = activityDestination(activity({ id: "course/one" }));
+    expect(links.map(({ url }) => new URL(url).pathname)).toEqual(["/activity/course%2Fone"]);
+  });
+
+  it.each([{ format: "live" }, { type: "study_group" }])(
+    "links to the live classroom when the activity has %j",
+    (overrides) => {
+      const { links } = activityDestination(activity({ slug: "Room One", ...overrides }));
+      expect(links).toHaveLength(2);
+      const classroom = new URL(links[1].url);
+      expect(classroom.pathname).toBe("/classroom_poc");
+      expect(classroom.searchParams.get("autojoin")).toBe("1");
+      expect(classroom.searchParams.get("room")).toBe("room-one");
+    },
+  );
 });
 
 describe("selectForCampus", () => {
