@@ -8278,8 +8278,7 @@ def _decode_jpeg_dc_rgb(data: bytes):
                         j += 2
                         continue
                     if 0xD0 <= nxt <= 0xD7:
-                        j += 2
-                        continue
+                        return None
                     break
                 raw_scan.append(b)
                 j += 1
@@ -8434,6 +8433,9 @@ def _decode_png_rgb(data: bytes):
         return None
     stride = w * bpp
     expected_raw_len = h * (stride + 1)
+    # Reject oversized raw buffers before zlib inflation so Workers stay well under 128 MiB
+    if expected_raw_len + 2 * stride > 32 * 1024 * 1024:
+        return None
     try:
         decomp = zlib.decompressobj()
         raw = decomp.decompress(bytes(idat), expected_raw_len + 1)
@@ -8443,37 +8445,6 @@ def _decode_png_rgb(data: bytes):
         return None
     if len(raw) != expected_raw_len or not decomp.eof:
         return None
-    recon = bytearray(h * stride)
-    for y in range(h):
-        f = raw[y * (stride + 1)]
-        row_in = y * (stride + 1) + 1
-        row_out = y * stride
-        if f == 0:
-            recon[row_out : row_out + stride] = raw[row_in : row_in + stride]
-        elif f == 1:
-            for i in range(stride):
-                a = recon[row_out + i - bpp] if i >= bpp else 0
-                recon[row_out + i] = (raw[row_in + i] + a) & 0xFF
-        elif f == 2:
-            for i in range(stride):
-                b = recon[row_out - stride + i] if y > 0 else 0
-                recon[row_out + i] = (raw[row_in + i] + b) & 0xFF
-        elif f == 3:
-            for i in range(stride):
-                a = recon[row_out + i - bpp] if i >= bpp else 0
-                b = recon[row_out - stride + i] if y > 0 else 0
-                recon[row_out + i] = (raw[row_in + i] + ((a + b) >> 1)) & 0xFF
-        elif f == 4:
-            for i in range(stride):
-                a = recon[row_out + i - bpp] if i >= bpp else 0
-                b = recon[row_out - stride + i] if y > 0 else 0
-                c = recon[row_out - stride + i - bpp] if (y > 0 and i >= bpp) else 0
-                p = a + b - c
-                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
-                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
-                recon[row_out + i] = (raw[row_in + i] + pr) & 0xFF
-        else:
-            return None
     step = max(1, w // 240)
     dw = (w + step - 1) // step
     dh = (h + step - 1) // step
@@ -8484,45 +8455,74 @@ def _decode_png_rgb(data: bytes):
         if (color_type == 2 and trns and len(trns) >= 6)
         else None
     )
+    prev_row = bytearray(stride)
+    curr_row = bytearray(stride)
     out_i = 0
-    for sy in range(0, h, step):
-        row_base = sy * stride
-        for sx in range(0, w, step):
-            p = row_base + sx * bpp
-            if color_type == 2:
-                r, g, b = recon[p], recon[p + 1], recon[p + 2]
-                if trns_rgb is not None and (r, g, b) == trns_rgb:
-                    rgb[out_i] = rgb[out_i + 1] = rgb[out_i + 2] = 8
-                else:
-                    rgb[out_i], rgb[out_i + 1], rgb[out_i + 2] = r, g, b
-            elif color_type == 6:
-                a = recon[p + 3]
-                rgb[out_i] = (recon[p] * a + 8 * (255 - a)) // 255
-                rgb[out_i + 1] = (recon[p + 1] * a + 8 * (255 - a)) // 255
-                rgb[out_i + 2] = (recon[p + 2] * a + 8 * (255 - a)) // 255
-            elif color_type == 0:
-                v = recon[p]
-                if trns_gray is not None and v == trns_gray:
-                    v = 8
-                rgb[out_i] = rgb[out_i + 1] = rgb[out_i + 2] = v
-            elif color_type == 4:
-                a = recon[p + 1]
-                v = (recon[p] * a + 8 * (255 - a)) // 255
-                rgb[out_i] = rgb[out_i + 1] = rgb[out_i + 2] = v
-            elif color_type == 3 and palette:
-                pi = recon[p]
-                idx = pi * 3
-                if idx + 2 < len(palette):
-                    a = trns[pi] if (trns and pi < len(trns)) else 255
-                    if a == 255:
-                        rgb[out_i] = palette[idx]
-                        rgb[out_i + 1] = palette[idx + 1]
-                        rgb[out_i + 2] = palette[idx + 2]
+    for y in range(h):
+        f = raw[y * (stride + 1)]
+        row_in = y * (stride + 1) + 1
+        if f == 0:
+            curr_row[:] = raw[row_in : row_in + stride]
+        elif f == 1:
+            for i in range(stride):
+                a = curr_row[i - bpp] if i >= bpp else 0
+                curr_row[i] = (raw[row_in + i] + a) & 0xFF
+        elif f == 2:
+            for i in range(stride):
+                curr_row[i] = (raw[row_in + i] + prev_row[i]) & 0xFF
+        elif f == 3:
+            for i in range(stride):
+                a = curr_row[i - bpp] if i >= bpp else 0
+                curr_row[i] = (raw[row_in + i] + ((a + prev_row[i]) >> 1)) & 0xFF
+        elif f == 4:
+            for i in range(stride):
+                a = curr_row[i - bpp] if i >= bpp else 0
+                b = prev_row[i]
+                c = prev_row[i - bpp] if i >= bpp else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                curr_row[i] = (raw[row_in + i] + pr) & 0xFF
+        else:
+            return None
+        if y % step == 0:
+            for sx in range(0, w, step):
+                p = sx * bpp
+                if color_type == 2:
+                    r, g, b = curr_row[p], curr_row[p + 1], curr_row[p + 2]
+                    if trns_rgb is not None and (r, g, b) == trns_rgb:
+                        rgb[out_i] = rgb[out_i + 1] = rgb[out_i + 2] = 8
                     else:
-                        rgb[out_i] = (palette[idx] * a + 8 * (255 - a)) // 255
-                        rgb[out_i + 1] = (palette[idx + 1] * a + 8 * (255 - a)) // 255
-                        rgb[out_i + 2] = (palette[idx + 2] * a + 8 * (255 - a)) // 255
-            out_i += 3
+                        rgb[out_i], rgb[out_i + 1], rgb[out_i + 2] = r, g, b
+                elif color_type == 6:
+                    a = curr_row[p + 3]
+                    rgb[out_i] = (curr_row[p] * a + 8 * (255 - a)) // 255
+                    rgb[out_i + 1] = (curr_row[p + 1] * a + 8 * (255 - a)) // 255
+                    rgb[out_i + 2] = (curr_row[p + 2] * a + 8 * (255 - a)) // 255
+                elif color_type == 0:
+                    v = curr_row[p]
+                    if trns_gray is not None and v == trns_gray:
+                        v = 8
+                    rgb[out_i] = rgb[out_i + 1] = rgb[out_i + 2] = v
+                elif color_type == 4:
+                    a = curr_row[p + 1]
+                    v = (curr_row[p] * a + 8 * (255 - a)) // 255
+                    rgb[out_i] = rgb[out_i + 1] = rgb[out_i + 2] = v
+                elif color_type == 3 and palette:
+                    pi = curr_row[p]
+                    idx = pi * 3
+                    if idx + 2 < len(palette):
+                        a = trns[pi] if (trns and pi < len(trns)) else 255
+                        if a == 255:
+                            rgb[out_i] = palette[idx]
+                            rgb[out_i + 1] = palette[idx + 1]
+                            rgb[out_i + 2] = palette[idx + 2]
+                        else:
+                            rgb[out_i] = (palette[idx] * a + 8 * (255 - a)) // 255
+                            rgb[out_i + 1] = (palette[idx + 1] * a + 8 * (255 - a)) // 255
+                            rgb[out_i + 2] = (palette[idx + 2] * a + 8 * (255 - a)) // 255
+                out_i += 3
+        prev_row, curr_row = curr_row, prev_row
     return dw, dh, rgb
 
 
@@ -8669,12 +8669,27 @@ def _build_activity_og_png(req, payload: Dict[str, Any], bg_rgb=None, prebaked_b
 
     def wrap_px(font_key: str, text: str, max_px: int, max_lines: int, tracking: int = 0) -> list:
         words = (text or "").split()
-        if not words:
+        if not words or max_lines <= 0:
             return []
+        tokens = []
+        for word in words:
+            if measure_text(font_key, word, tracking) <= max_px:
+                tokens.append(word)
+                continue
+            chunk = ""
+            for ch in word:
+                nxt = chunk + ch
+                if chunk and measure_text(font_key, nxt, tracking) > max_px:
+                    tokens.append(chunk)
+                    chunk = ch
+                else:
+                    chunk = nxt
+            if chunk:
+                tokens.append(chunk)
         lines = []
         current = ""
-        for idx, word in enumerate(words):
-            candidate = f"{current} {word}".strip() if current else word
+        for idx, token in enumerate(tokens):
+            candidate = f"{current} {token}".strip() if current else token
             if measure_text(font_key, candidate, tracking) <= max_px or not current:
                 current = candidate
             else:
@@ -8685,8 +8700,8 @@ def _build_activity_og_png(req, payload: Dict[str, Any], bg_rgb=None, prebaked_b
                     if not lines[-1].endswith("…"):
                         lines[-1] += "…"
                     return lines
-                current = word
-            if idx == len(words) - 1 and current:
+                current = token
+            if idx == len(tokens) - 1 and current:
                 lines.append(current)
         return lines[:max_lines]
 

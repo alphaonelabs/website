@@ -311,7 +311,43 @@ class TestActivityOgBannerSvg:
         assert resp.body[25] == 2
 
     async def test_png_banner_embeds_r2_jpeg_and_png_backdrops(self):
+        import struct
+        import zlib
         from unittest.mock import MagicMock
+
+        def _extract_rgb_pixel(png_bytes: bytes, px: int, py: int):
+            pos = 8
+            w = h = color_type = 0
+            palette = None
+            idat = bytearray()
+            while pos + 8 <= len(png_bytes):
+                length = struct.unpack(">I", png_bytes[pos : pos + 4])[0]
+                ctype = png_bytes[pos + 4 : pos + 8]
+                chunk = png_bytes[pos + 8 : pos + 8 + length]
+                pos += 12 + length
+                if ctype == b"IHDR":
+                    w, h, _, color_type, _, _, _ = struct.unpack(">IIBBBBB", chunk[:13])
+                elif ctype == b"PLTE":
+                    palette = chunk
+                elif ctype == b"IDAT":
+                    idat.extend(chunk)
+                elif ctype == b"IEND":
+                    break
+            raw = zlib.decompress(bytes(idat))
+            bpp = 3 if color_type == 2 else 1
+            stride = w * bpp
+            row = raw[py * (stride + 1) + 1 : py * (stride + 1) + 1 + stride]
+            if color_type == 2:
+                return tuple(row[px * 3 : px * 3 + 3])
+            pi = row[px]
+            return tuple(palette[pi * 3 : pi * 3 + 3])
+
+        resp_default = await worker._dispatch(
+            MockRequest(method="GET", url="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.png"),
+            make_env(db=await _activity_db(image_url=""), enc_key=_ENC_KEY),
+        )
+        assert resp_default.status == 200
+        default_bg_px = _extract_rgb_pixel(resp_default.body, 1050, 300)
 
         jpg_path = _PUBLIC_DIR / "images" / "features" / "study_groups.jpg"
         jpg_bytes = jpg_path.read_bytes()
@@ -332,10 +368,11 @@ class TestActivityOgBannerSvg:
         assert resp_jpg.body.startswith(b"\x89PNG\r\n\x1a\n")
         # IHDR color_type at offset 25 is 2 (RGB) when backdrop is composited
         assert resp_jpg.body[25] == 2
+        assert resp_jpg.body != resp_default.body
+        jpg_bg_px = _extract_rgb_pixel(resp_jpg.body, 1050, 300)
+        assert jpg_bg_px != default_bg_px
 
         # Also test PNG cover image in R2
-        import struct
-        import zlib
         ihdr = struct.pack(">IIBBBBB", 4, 4, 8, 2, 0, 0, 0)
         raw = b"".join(b"\x00" + b"\x40\x80\xc0" * 4 for _ in range(4))
         def _c(t, d):
@@ -354,6 +391,13 @@ class TestActivityOgBannerSvg:
         assert resp_png.status == 200
         assert resp_png.body.startswith(b"\x89PNG\r\n\x1a\n")
         assert resp_png.body[25] == 2
+        assert resp_png.body != resp_default.body
+        assert resp_png.body != resp_jpg.body
+        png_bg_px = _extract_rgb_pixel(resp_png.body, 1050, 300)
+        # Cover is solid (0x40, 0x80, 0xC0); scrim preserves strong B > G > R channel order
+        assert png_bg_px[2] > png_bg_px[1] > png_bg_px[0]
+        assert png_bg_px != default_bg_px
+        assert png_bg_px != jpg_bg_px
 
     async def test_png_banner_head_returns_200_headers_only(self):
         db = await _activity_db(image_url="")
@@ -515,6 +559,72 @@ class TestActivityOgBannerSvg:
             make_env(db=await _activity_db(image_url="/media/courses/bad.jpg"), enc_key=_ENC_KEY),
         )
         assert head_resp.status == 200
+
+        # 6. Oversized 4096x4096 RGBA PNG is rejected by buffer budget before inflation
+        oversized_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _chunk(b"IHDR", struct.pack(">IIBBBBB", 4096, 4096, 8, 6, 0, 0, 0))
+            + _chunk(b"IDAT", b"\x78\x9c\x03\x00\x00\x00\x00\x01")
+            + _chunk(b"IEND", b"")
+        )
+        assert worker._decode_png_rgb(oversized_png) is None
+
+        # 7. JPEG with restart marker (0xFFD0) inside scan is rejected cleanly
+        rst_jpg = (
+            b"\xff\xd8"
+            b"\xff\xc0\x00\x0b\x08\x00\x08\x00\x08\x01\x01\x11\x00"
+            b"\xff\xc4\x00\x14\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+            b"\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x00\xff\xd0\x00\xff\xd9"
+        )
+        assert worker._decode_jpeg_dc_rgb(rst_jpg) is None
+
+    async def test_png_banner_wraps_overlong_words_within_bounds(self):
+        import struct
+        import zlib
+
+        req = MockRequest(method="GET", url="https://learn.alphaonelabs.com/activity/python-for-beginners/og-image.png")
+        payload = {
+            "activity": {
+                "id": "act-py-1",
+                "slug": "python-for-beginners",
+                "title": "W" * 60,
+                "description": "W" * 80,
+                "type": "course",
+                "format": "live",
+                "price_cents": 4900,
+                "price_currency": "USD",
+                "image_url": "",
+                "host_name": "Alice Chen",
+            }
+        }
+        png_bytes = worker._build_activity_og_png(req, payload, prebaked_bg=False)
+        pos = 8
+        w = h = color_type = 0
+        idat = bytearray()
+        while pos + 8 <= len(png_bytes):
+            length = struct.unpack(">I", png_bytes[pos : pos + 4])[0]
+            ctype = png_bytes[pos + 4 : pos + 8]
+            chunk = png_bytes[pos + 8 : pos + 8 + length]
+            pos += 12 + length
+            if ctype == b"IHDR":
+                w, h, _, color_type, _, _, _ = struct.unpack(">IIBBBBB", chunk[:13])
+            elif ctype == b"IDAT":
+                idat.extend(chunk)
+            elif ctype == b"IEND":
+                break
+        assert color_type == 3
+        raw = zlib.decompress(bytes(idat))
+        stride = w + 1
+        # Text area x <= 64 + 680 = 744; x >= 760 across title/desc band must remain palette index 0 (bg)
+        for py in range(170, 440):
+            row = raw[py * stride + 1 : (py + 1) * stride]
+            assert all(b == 0 for b in row[760:1000])
+        # Title switches to 3 lines of d52 (y=172..328) inside x=64..744
+        assert any(
+            b != 0
+            for py in range(172, 340)
+            for b in raw[py * stride + 1 + 64 : py * stride + 1 + 744]
+        )
 
     def test_page_view_skips_og_image_svg_and_png(self):
         env = make_env()
