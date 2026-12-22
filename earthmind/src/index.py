@@ -165,7 +165,10 @@ async def _query_readings(request, env, parsed) -> Response:
     parameter = _first(params, "parameter")
     source = _first(params, "source")
     location = _first(params, "location")
-    limit = min(int(_first(params, "limit") or 100), 1000)
+    try:
+        limit = _bounded_int(params, "limit", 100, 1000)
+    except ValueError as exc:
+        return _error(str(exc))
     since = _first(params, "since")
 
     conditions = []
@@ -201,8 +204,11 @@ async def _query_readings(request, env, parsed) -> Response:
 async def _get_anomalies(request, env, parsed) -> Response:
     params = parse_qs(parsed.query)
     parameter = _first(params, "parameter")
-    limit = min(int(_first(params, "limit") or 200), 1000)
-    zscore_threshold = float(_first(params, "zscore_threshold") or 2.5)
+    try:
+        limit = _bounded_int(params, "limit", 200, 1000)
+        zscore_threshold = _query_float(params, "zscore_threshold", 2.5)
+    except ValueError as exc:
+        return _error(str(exc))
 
     if not parameter:
         return _error("'parameter' query param is required")
@@ -233,7 +239,10 @@ async def _get_anomalies(request, env, parsed) -> Response:
 async def _get_trends(request, env, parsed) -> Response:
     params = parse_qs(parsed.query)
     parameter = _first(params, "parameter")
-    limit = min(int(_first(params, "limit") or 200), 1000)
+    try:
+        limit = _bounded_int(params, "limit", 200, 1000)
+    except ValueError as exc:
+        return _error(str(exc))
 
     if not parameter:
         return _error("'parameter' query param is required")
@@ -544,6 +553,26 @@ def _serve_dashboard() -> Response:
 def _first(params: dict, key: str):
     vals = params.get(key, [])
     return vals[0] if vals else None
+
+
+def _bounded_int(params: dict, key: str, default: int, maximum: int) -> int:
+    raw = _first(params, key)
+    if raw in (None, ""):
+        return default
+    try:
+        return min(max(int(raw), 1), maximum)
+    except (TypeError, ValueError):
+        raise ValueError(f"'{key}' must be a whole number")
+
+
+def _query_float(params: dict, key: str, default: float) -> float:
+    raw = _first(params, key)
+    if raw in (None, ""):
+        return default
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"'{key}' must be a number")
 
 
 def _rows_to_list(result) -> list[dict]:
