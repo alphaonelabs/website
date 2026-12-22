@@ -310,6 +310,49 @@ class TestUserCalendarFeed:
         assert "SUMMARY:[Teaching] Advanced Python: Office Hours" in resp.body
         assert "LOCATION:Discord Stage" in resp.body
 
+    async def test_activity_without_sessions_adds_no_event(self):
+        """An unscheduled activity must not become an event at the time of the fetch."""
+        user_tok = _make_user_token(uid="student-42")
+        rows = [
+            MockRow(
+                session_id=None,
+                session_title=None,
+                session_desc=None,
+                start_time=None,
+                end_time=None,
+                session_loc=None,
+                session_created=None,
+                activity_id="act-new",
+                activity_slug="new-course",
+                activity_title="New Course",
+                activity_desc=_enc("Sessions not planned yet"),
+                user_role="participant",
+            ),
+            MockRow(
+                session_id="ses-1",
+                session_title="Week 1 Live Lab",
+                session_desc=_enc("Lab assignments walkthrough"),
+                start_time="2026-10-22 17:00:00",
+                end_time="2026-10-22 18:30:00",
+                session_loc=_enc("Room 101 / Zoom"),
+                session_created="2026-10-01 12:00:00",
+                activity_id="act-web",
+                activity_slug="web-dev-101",
+                activity_title="Web Development 101",
+                activity_desc=_enc("Full stack web development"),
+                user_role="participant",
+            ),
+        ]
+        db = MockDB([make_stmt(all_results=rows)])
+        env = make_env(db=db, enc_key=SECRET, jwt_secret=JWT)
+        req = MockRequest(method="GET", url=f"http://localhost/api/calendar/user.ics?token={user_tok}")
+        resp = await worker.api_user_calendar_ics(req, env)
+
+        assert resp.status == 200
+        assert resp.body.count("BEGIN:VEVENT") == 1
+        assert "New Course" not in resp.body
+        assert "DTSTART:20261022T170000Z" in resp.body
+
     async def test_authorized_via_bearer_header(self):
         user_tok = _make_user_token(uid="student-42")
         db = MockDB([make_stmt(all_results=[])])

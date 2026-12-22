@@ -3010,26 +3010,10 @@ async def api_user_calendar_ics(req, env):
     seen_uids = set()
 
     for r in rows.results or []:
+        # An activity with no sessions has nothing to schedule yet. A placeholder
+        # event would start at the time of each fetch, so a subscribed calendar
+        # showed it moving to "now" on every refresh.
         if not r.session_id:
-            uid = f"activity-{r.activity_id}@alphaonelabs.com"
-            if uid not in seen_uids:
-                seen_uids.add(uid)
-                act_desc = ""
-                if r.activity_desc and enc:
-                    try:
-                        act_desc = await decrypt_aes(r.activity_desc, enc)
-                    except Exception:
-                        act_desc = r.activity_desc
-                events.append({
-                    "uid": uid,
-                    "summary": f"{r.activity_title} ({r.user_role.capitalize()})",
-                    "description": act_desc,
-                    "location": "Online / Alpha One Labs",
-                    "start_time": None,
-                    "end_time": None,
-                    "created_at": None,
-                    "url": f"{origin}/activity/{r.activity_slug or r.activity_id}",
-                })
             continue
 
         uid = f"session-{r.session_id}@alphaonelabs.com"
