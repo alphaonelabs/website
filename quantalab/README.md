@@ -96,6 +96,10 @@ Wrangler will output a `*.workers.dev` URL for your deployment.
 
 ### POST `/api/mentor`
 
+`history` contains up to ten previous user/assistant turns. The current question
+is sent separately in `message`; the client snapshots history before adding that
+question to its local conversation.
+
 **Request body:**
 ```json
 {
@@ -116,6 +120,10 @@ Wrangler will output a `*.workers.dev` URL for your deployment.
 ---
 
 ## 🧪 Running Tests
+
+Keep Node.js installed for the chat-history regressions: they execute the real
+browser script with DOM/network doubles and check its request with the Python
+mentor module. They do not require Cloudflare credentials or live inference.
 
 ```bash
 pip install -r requirements.txt
