@@ -34,6 +34,11 @@
     .dark { color-scheme: dark; }
     :root { color-scheme: light; }
     
+    #activity-pagination[hidden] { display: none; }
+    #activity-results-heading { scroll-margin-top: 5rem; }
+    #activity-results-heading:focus-visible,
+    #activity-pagination button:focus-visible,
+    #tag-cloud button:focus-visible { outline: 3px solid var(--a1-focus, #d4af37); outline-offset: 2px; }
     .badge { display: inline-flex; align-items: center; gap: .35rem; padding: 3px 8px; border: 1px solid var(--a1-border-strong); border-radius: 2px; font-size: 11px; font-weight: 800; letter-spacing: .06em; text-transform: uppercase; }
 
     /* View modes */
@@ -102,14 +107,15 @@
     <main class="flex-1 a1s-wrap pb-14">
 
       <!-- Tag cloud -->
-      <div id="tag-cloud" class="flex flex-wrap gap-2 mb-6"></div>
+      <div id="tag-cloud" role="group" aria-label="Filter by topic" class="flex flex-wrap gap-2 mb-6"></div>
 
       <!-- Activity grid -->
+      <h2 id="activity-results-heading" class="a1s-h2 mb-2" tabindex="-1">Activity results</h2>
+      <p id="activity-result-status" class="text-sm a1s-muted mt-0 mb-4" role="status">Showing the first page of activities.</p>
       <div id="activity-grid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5 mb-8">
         {% activity_cards limit=12 %}
       </div>
       <nav id="activity-pagination" class="a1s-pager mt-8" aria-label="Activity list pagination">
-        <div class="text-sm a1s-muted">Showing the first page of activities</div>
         <div class="flex flex-wrap justify-center gap-2">
           <span class="a1s-pager__btn" aria-current="page">1</span>
           <a href="#activity-grid" onclick="if (window.setActivityPage) { setActivityPage(2); return false; }" class="a1s-pager__btn">Next</a>
@@ -118,7 +124,6 @@
 
       <div id="no-results" class="hidden a1s-panel text-center py-14 px-6">
         <span class="a1s-pcb mx-auto mb-5" style="width:min(320px,80%)" aria-hidden="true"><svg viewBox="0 0 760 120" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><rect x="340" y="20" width="84" height="80" stroke-width="3.5"/><path d="M0 34 L202 34 L218 50 L326 50"/><path d="M438 50 L462 50 L478 34 L668 34 L682 48"/><circle cx="686" cy="52" r="5.5"/><path d="M0 66 L214 66 L230 82 L326 82"/><path d="M438 82 L474 82 L490 66 L624 66 L638 80"/><circle cx="642" cy="84" r="5.5"/></svg></span>
-        <p class="a1s-h2 mb-2">No activities found</p>
         <p class="a1s-muted text-sm m-0">Try a different search or clear the filters.</p>
       </div>
     </main>
@@ -473,34 +478,22 @@
     }
 
     // ==================== BROWSER VIEW FUNCTIONS ====================
-    function ensurePaginationEl(grid) {
-      let pager = document.getElementById('activity-pagination');
-      if (!pager) {
-        pager = document.createElement('nav');
-        pager.id = 'activity-pagination';
-        pager.className = 'mt-8 flex flex-col sm:flex-row items-center justify-between gap-4';
-        pager.setAttribute('aria-label', 'Activity list pagination');
-        grid.parentNode.insertBefore(pager, grid.nextSibling);
-      }
-      return pager;
-    }
-
     function setActivityPage(page) {
       currentPage = Math.max(1, Number(page || 1));
+      document.getElementById('activity-results-heading').focus();
       renderGrid();
-      document.getElementById('activity-grid')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
 
     window.setActivityPage = setActivityPage;
 
-    function renderPagination(total, totalPages, startIndex, visibleCount, grid) {
-      const pager = ensurePaginationEl(grid);
-      if (!total) {
-        pager.innerHTML = '';
+    function renderPagination(totalPages) {
+      const pager = document.getElementById('activity-pagination');
+      const focusedButton = pager.contains(document.activeElement) ? document.activeElement : null;
+      pager.hidden = totalPages <= 1;
+      if (pager.hidden) {
+        if (focusedButton) document.getElementById('activity-results-heading').focus();
         return;
       }
-      const startItem = startIndex + 1;
-      const endItem = startIndex + visibleCount;
       const pageSet = new Set([1, totalPages, currentPage - 1, currentPage, currentPage + 1].filter(page => page >= 1 && page <= totalPages));
       const pages = Array.from(pageSet).sort((a, b) => a - b);
       let lastPage = 0;
@@ -514,19 +507,20 @@
       const navButton = (page, label, icon, disabled) =>
         `<button type="button" onclick="setActivityPage(${page})" class="a1s-pager__btn" ${disabled ? 'disabled' : ''} aria-label="${label}"><i class="${icon}" aria-hidden="true"></i><span class="hidden sm:inline">${label}</span></button>`;
 
-      pager.className = 'a1s-pager mt-10';
       pager.innerHTML = `
-        <div>
-          <p class="a1s-eyebrow m-0">Activity catalog</p>
-          <p class="text-sm a1s-muted m-0 mt-1">Showing <strong class="text-gray-900 dark:text-white">${startItem}-${endItem}</strong> of <strong class="text-gray-900 dark:text-white">${total}</strong> activities</p>
-        </div>
-        <div class="flex flex-wrap items-center justify-center gap-2">
+        <div class="ml-auto flex flex-wrap items-center justify-center gap-2">
           ${navButton(1, 'First', 'fas fa-angles-left', currentPage <= 1)}
           ${navButton(currentPage - 1, 'Previous', 'fas fa-chevron-left', currentPage <= 1)}
           ${buttons}
           ${navButton(currentPage + 1, 'Next', 'fas fa-chevron-right', currentPage >= totalPages)}
           ${navButton(totalPages, 'Last', 'fas fa-angles-right', currentPage >= totalPages)}
         </div>`;
+
+      if (focusedButton) {
+        const buttons = Array.from(pager.querySelectorAll('button:not(:disabled)'));
+        const sameButton = buttons.find(button => button.ariaLabel === focusedButton.ariaLabel);
+        (sameButton || pager.querySelector('[aria-current="page"]')).focus({ preventScroll: true });
+      }
     }
 
     function renderGrid() {
@@ -548,27 +542,52 @@
       if (currentPage > totalPages) currentPage = totalPages;
       const startIndex = (currentPage - 1) * activitiesPerPage;
       const pageItems = filtered.slice(startIndex, startIndex + activitiesPerPage);
-      if (!filtered.length) { 
-        grid.innerHTML = ''; 
-        none.classList.remove('hidden');
-        renderPagination(0, 1, 0, 0, grid);
-      } else { 
-        none.classList.add('hidden'); 
-        grid.innerHTML = pageItems.map(renderActivityCard).join('');
-        renderPagination(filtered.length, totalPages, startIndex, pageItems.length, grid);
-      }
+      const status = document.getElementById('activity-result-status');
+      const range = pageItems.length === 1
+        ? startIndex + 1
+        : `${startIndex + 1} to ${startIndex + pageItems.length}`;
+      const message = filtered.length
+        ? `Showing ${range} of ${filtered.length} ${filtered.length === 1 ? 'activity' : 'activities'}.`
+        : 'No activities found.';
+
+      none.classList.toggle('hidden', filtered.length > 0);
+      grid.innerHTML = pageItems.map(renderActivityCard).join('');
+      if (status.textContent !== message) status.textContent = message;
+      renderPagination(totalPages);
     }
 
     function buildTagCloud(activities) {
-      const freq = {};
-      activities.forEach(a => (a.tags || []).forEach(t => freq[t] = (freq[t] || 0) + 1));
-      const sorted = Object.entries(freq).sort((a,b) => b[1]-a[1]).slice(0, 8);
+      const counts = new Map();
+      activities.forEach(activity => (activity.tags || []).forEach(tag => {
+        counts.set(tag, (counts.get(tag) || 0) + 1);
+      }));
+      const sorted = [...counts].sort((a, b) => b[1] - a[1]).slice(0, 8);
+      if (counts.has(activeTag) && !sorted.some(([name]) => name === activeTag)) {
+        sorted.push([activeTag, counts.get(activeTag)]);
+      }
+
       const cloud = document.getElementById('tag-cloud');
-      cloud.innerHTML = sorted.map(([name, cnt]) => `
-        <button onclick="toggleTag('${esc(name)}')" id="tag-${esc(name)}"
-          class="tag-pill a1s-chip">
-          ${esc(name)} <span class="a1s-chip__n">${cnt}</span>
-        </button>`).join('');
+      const focusedTag = cloud.contains(document.activeElement) ? document.activeElement.dataset.tag : null;
+      const buttons = sorted.map(([name, count]) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'tag-pill a1s-chip';
+        button.dataset.tag = name;
+        button.setAttribute('aria-pressed', String(name === activeTag));
+        button.append(`${name} `);
+        const countLabel = document.createElement('span');
+        countLabel.className = 'a1s-chip__n';
+        countLabel.setAttribute('aria-hidden', 'true');
+        countLabel.textContent = count;
+        button.append(countLabel);
+        button.addEventListener('click', () => toggleTag(name));
+        return button;
+      });
+      cloud.replaceChildren(...buttons);
+      if (focusedTag !== null) {
+        const replacement = buttons.find(button => button.dataset.tag === focusedTag);
+        (replacement || document.getElementById('search')).focus({ preventScroll: true });
+      }
     }
 
     function mergeActivities(activities) {
@@ -600,15 +619,10 @@
     }
 
     function toggleTag(name) {
-      if (activeTag === name) {
-        activeTag = null;
-        document.querySelectorAll('.tag-pill').forEach(el => el.classList.remove('active'));
-      } else {
-        activeTag = name;
-        document.querySelectorAll('.tag-pill').forEach(el => el.classList.remove('active'));
-        const el = document.getElementById(`tag-${name}`);
-        if (el) el.classList.add('active');
-      }
+      activeTag = activeTag === name ? null : name;
+      document.querySelectorAll('#tag-cloud button').forEach(button => {
+        button.setAttribute('aria-pressed', String(button.dataset.tag === activeTag));
+      });
       currentPage = 1;
       renderGrid();
     }
@@ -638,6 +652,7 @@
       }
       try {
         const res  = await fetch(`${API}/api/activities?status=catalog`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         allActivities = data.activities || [];
         mergeActivities([]);
@@ -646,8 +661,8 @@
         renderGrid();
       } catch (e) {
         console.error('Failed to load activities:', e);
-        document.getElementById('activity-grid').innerHTML =
-          `<p class="col-span-full a1s-panel text-center py-16 m-0">Failed to load activities.</p>`;
+        document.getElementById('activity-result-status').textContent = 'Failed to load activities.';
+        renderPagination(1);
       }
     }
 
