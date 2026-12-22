@@ -1,4 +1,4 @@
--- Migration 0016: Add peer_connections and peer_connection_attempts tables for study buddy network
+-- Migration 0017: Add peer_connections and peer_connection_attempts tables for study buddy network
 
 CREATE TABLE IF NOT EXISTS peer_connections (
     id            TEXT PRIMARY KEY,

@@ -1,4 +1,4 @@
--- Migration 0017: Add study buddy request preference columns to user_profiles
+-- Migration 0018: Add study buddy request preference columns to user_profiles
 -- Defaults to 0 (opt-in).
 
 ALTER TABLE user_profiles ADD COLUMN allow_buddy_requests INTEGER NOT NULL DEFAULT 0;
