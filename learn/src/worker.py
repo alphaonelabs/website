@@ -4621,16 +4621,22 @@ async def api_add_quiz_questions(req, env, quiz_id: str):
     if not items:
         return err("At least one question is required", 400)
 
-    # Validate all questions
+    # Validate display orders before inserting any questions in the batch.
+    display_orders = []
     for idx, q in enumerate(items):
         if not isinstance(q, dict) or not str(q.get("prompt") or "").strip():
             return err(f"Question prompt is required for question {idx + 1}", 400)
+        raw_order = q.get("display_order")
+        try:
+            display_orders.append(idx if raw_order is None else int(raw_order))
+        except (ValueError, TypeError, OverflowError):
+            return err(f"display_order must be an integer for question {idx + 1}", 400)
 
     enc = env.ENCRYPTION_KEY
 
     async def run():
         created_questions = []
-        for idx, q in enumerate(items):
+        for q, order in zip(items, display_orders):
             prompt = str(q.get("prompt") or "").strip()
             q_type = str(q.get("question_type") or "multiple_choice").strip()
             opts = q.get("options") or q.get("options_json")
@@ -4650,7 +4656,6 @@ async def api_add_quiz_questions(req, env, quiz_id: str):
                 enc_ans = ""
 
             qid = new_id()
-            order = int(q.get("display_order") if q.get("display_order") is not None else idx)
             await env.DB.prepare(
                 "INSERT INTO quiz_questions (id, quiz_id, prompt, question_type, options_json, correct_answer_encrypted, display_order, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))"
