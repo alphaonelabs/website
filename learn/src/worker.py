@@ -5303,6 +5303,8 @@ def _is_test_success_story_record(record: Dict[str, Any]) -> bool:
 # matching public/base.html) and the theme sync with the cross-site a1-theme cookie.
 _SSR_BRAND_HEAD = (
     '<link rel="stylesheet" href="https://design.alphaonelabs.com/brand.css">'
+    '<link rel="stylesheet" href="/css/back-to-top.css">'
+    '<script src="/js/back-to-top.js" defer></script>'
     '<style>body{font-family:var(--a1-font-body,Inter,system-ui,sans-serif)}'
     'h1,h2{font-family:var(--a1-font-display,"Barlow Condensed","Arial Narrow",Impact,sans-serif);font-weight:800;letter-spacing:-.005em}'
     ':focus-visible{outline:3px solid #d4af37;outline-offset:2px}html.dark :focus-visible{outline-color:#e1b746}'
