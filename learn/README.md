@@ -54,10 +54,10 @@ database_name = "education_db"
 database_id = "YOUR_DATABASE_ID"
 ```
 
-- Apply Schema:
+- Apply the migrations locally (including the Google OAuth schema):
 
 ```bash
-wrangler d1 execute education_db --file=schema.sql
+wrangler d1 migrations apply education_db --local
 ```
 
 ### Setup Environment Variables
@@ -66,13 +66,25 @@ This project requires environment variables for encryption and authentication.
 
 - For Local Development
 
-Create a `.dev.vars` file in the project root:
+Copy the safe example, then replace the placeholders:
 
 ```
-ENCRYPTION_KEY=your-dev-encryption-key
-JWT_SECRET=your-dev-jwt-secret
-SENTRY_DSN=your-sentry-dsn
+cp .dev.vars.example .dev.vars
 ```
+
+Generate separate high-entropy values for `ENCRYPTION_KEY` and `JWT_SECRET`
+with `openssl rand -hex 32` (run it twice). Preserve the existing
+`ENCRYPTION_KEY` whenever the D1 database contains encrypted data; replacing it
+will make that data and its blind-index lookups unreadable. `.dev.vars` is
+ignored by Git. Keep real credentials out of `.dev.vars.example` and commits.
+
+Google sign-in uses an OAuth 2.0 authorization-code flow with PKCE. Create a
+Google OAuth client of type **Web application** and register
+`http://localhost:8787/api/auth/google/callback` as an authorized redirect URI.
+Add your Google account as a test user while the OAuth consent screen is in
+testing mode. For production, register
+`https://<your-learn-domain>/api/auth/google/callback` as an authorized redirect
+URI in Google Cloud Console and set `GOOGLE_REDIRECT_URI` to the exact same URL.
 
 - For Production
 Use Wrangler secrets:
@@ -81,6 +93,16 @@ Use Wrangler secrets:
 wrangler secret put ENCRYPTION_KEY
 wrangler secret put JWT_SECRET
 wrangler secret put SENTRY_DSN
+wrangler secret put GOOGLE_CLIENT_ID
+wrangler secret put GOOGLE_CLIENT_SECRET
+wrangler secret put GOOGLE_REDIRECT_URI
+```
+
+Apply the D1 migration to the production database before enabling the new
+callback:
+
+```bash
+wrangler d1 migrations apply education_db --remote
 ```
 
 Or upload all values from an env file after verifying the active Cloudflare account:
@@ -125,27 +147,23 @@ wrangler dev
 Backend server starts at:
 
 ```bash
-http://127.0.0.1:8787
+http://localhost:8787
 ```
 
 ### Run Frontend
 
-- Open directly
+The homepage and several other pages contain Worker-rendered template tags. Run
+the Worker to preview them; opening `public/index.html` directly or using
+`npx serve public` displays those tags without rendering them.
 
 ```bash
-public/index.html
+wrangler dev
 ```
 
-- Use a local server
+Open the local Worker URL:
 
 ```bash
-npx serve public
-```
-
-Frontend Server will start at:
-
-```bash
-http://localhost:3000
+http://localhost:8787
 ```
 ## API Endpoints
 
@@ -155,6 +173,8 @@ http://localhost:3000
 |----------|----------|-------------|
 | POST | /api/register | Register a new user |
 | POST | /api/login | Authenticate and return token |
+| GET | /api/auth/google | Start Google signup/login |
+| GET | /api/auth/google/callback | Validate Google response and sign in |
 
 ### Activities
 
@@ -170,3 +190,9 @@ http://localhost:3000
 | Method | Endpoint | Description |
 |----------|----------|-------------|
 | GET | /api/dashboard | User dashboard |
+
+Google sign-in must start on the configured callback origin. Existing sessions are
+kept; returned sign-ins require a browser transaction that expires after 10 minutes.
+Third-party Google emails without a Workspace `hd` claim cannot automatically
+link an existing account; use the existing password login instead. Previously
+linked accounts continue to sign in by Google subject.
