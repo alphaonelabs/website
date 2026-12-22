@@ -96,6 +96,36 @@ wrangler deploy
 
 ---
 
+## Import public PM2.5 observations for a classroom
+
+Use the OpenAQ helper to seed a **local** EarthMind database with hourly PM2.5
+observations from a stationary sensor. The script prepares a SQL file for review.
+Running the same SQL file again skips observations already loaded for that sensor
+and UTC hour.
+
+1. In [OpenAQ Explorer](https://explore.openaq.org/), find a stationary location
+   and a PM2.5 sensor reporting in µg/m³. Look up the location's [license and
+   attribution](https://docs.openaq.org/about/citation) for the dates you want to use.
+2. Set [OPENAQ_API_KEY](https://docs.openaq.org/using-the-api/api-key) in your shell
+   environment. Run the commands below from this folder after initializing the local
+   database. Replace the example IDs and dates with your selection.
+
+   ```sh
+   python scripts/import_openaq.py --location 2178 --sensor 3920 --from 2024-09-18 --to 2024-09-20 --output openaq.sql
+   npx wrangler d1 execute earthmind --local --file openaq.sql
+   ```
+
+3. Check the loaded rows at
+   http://localhost:8787/api/data?source=openaq-sensor-3920&parameter=pm2_5
+   or open the EarthMind map.
+
+Both dates use UTC. The start date is included and the end date is excluded.
+Each file covers up to seven days. Keep the source links in the generated file
+and credit OpenAQ and the original data provider when sharing results. Consult the
+location's license terms before redistributing data.
+
+---
+
 ## API Reference
 
 All endpoints return JSON (or GeoJSON for `/api/geo`).
