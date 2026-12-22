@@ -1,5 +1,5 @@
 const CACHE_PREFIX = "learn-app-shell";
-const CACHE_VERSION = "v1";
+const CACHE_VERSION = "v2";
 const SHELL_CACHE = `${CACHE_PREFIX}-${CACHE_VERSION}`;
 const NAVIGATION_CACHE = `${CACHE_PREFIX}-navigation-${CACHE_VERSION}`;
 const OFFLINE_URL = "/offline.html";
@@ -56,7 +56,13 @@ function isProtectedOrApiRequest(request, url) {
 function isCacheableResponse(response) {
   if (!response || !response.ok || response.type !== "basic") return false;
   const cacheControl = response.headers.get("Cache-Control") || "";
-  return !/\bno-store\b/i.test(cacheControl);
+  return !/(?:^|,)\s*(?:no-store|private)\b/i.test(cacheControl);
+}
+
+function isPublicNavigationResponse(response) {
+  return isCacheableResponse(response) &&
+    !response.redirected &&
+    /(?:^|,)\s*public\s*(?:,|$)/i.test(response.headers.get("Cache-Control") || "");
 }
 
 async function cacheFirst(request) {
@@ -96,8 +102,12 @@ async function networkFirstNavigation(request) {
 
   try {
     const response = await fetch(request);
-    if (cache && isCacheableResponse(response)) {
+    if (cache && response.ok) {
       try {
+        if (!isPublicNavigationResponse(response)) {
+          await cache.delete(request);
+          return response;
+        }
         await cache.put(request, response.clone());
         const entries = await cache.keys();
         if (entries.length > MAX_NAVIGATION_ENTRIES) {
@@ -113,17 +123,20 @@ async function networkFirstNavigation(request) {
     }
     return response;
   } catch (error) {
-    if (cache) {
-      try {
-        const cached = await cache.match(request);
-        if (cached) return cached;
-        const fallback = await caches.open(SHELL_CACHE);
-        return fallback.match(OFFLINE_URL);
-      } catch (cacheError) {
-        console.warn("Learn offline navigation cache read failed", cacheError);
-      }
+    try {
+      const cached = await cache?.match(request);
+      if (cached) return cached;
+    } catch (cacheError) {
+      console.warn("Learn offline navigation cache read failed", cacheError);
     }
-    return Response.error();
+
+    try {
+      const fallback = await caches.open(SHELL_CACHE);
+      return (await fallback.match(OFFLINE_URL)) || Response.error();
+    } catch (cacheError) {
+      console.warn("Learn offline page cache read failed", cacheError);
+      return Response.error();
+    }
   }
 }
 
@@ -156,7 +169,8 @@ self.addEventListener("activate", (event) => {
             .filter(
               (cacheName) =>
                 cacheName.startsWith(`${CACHE_PREFIX}-`) &&
-                cacheName !== SHELL_CACHE,
+                cacheName !== SHELL_CACHE &&
+                cacheName !== NAVIGATION_CACHE,
             )
             .map((cacheName) => caches.delete(cacheName)),
         ),

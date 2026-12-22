@@ -20,6 +20,8 @@ function createWorkerHarness() {
   let networkAvailable = true;
   let cacheAvailable = true;
   let cacheWritesAvailable = true;
+  let navigationCacheAvailable = true;
+  let responseHeaders = { "Cache-Control": "public, max-age=60" };
 
   function makeResponse(body = "ok", status = 200, headers = {}) {
     return {
@@ -60,7 +62,9 @@ function createWorkerHarness() {
     },
     caches: {
       open: async (name) => {
-        if (!cacheAvailable) throw new Error("cache unavailable");
+        if (!cacheAvailable || (!navigationCacheAvailable && name.includes("-navigation-"))) {
+          throw new Error("cache unavailable");
+        }
         return {
         async match(request) {
           return getStore(name).get(cacheKey(request));
@@ -87,7 +91,7 @@ function createWorkerHarness() {
       const url = typeof request === "string" ? request : request.url;
       fetchCalls.push(url);
       if (!networkAvailable) throw new Error("offline");
-      return makeResponse(url);
+      return makeResponse(url, 200, responseHeaders);
     },
     Promise,
     Set,
@@ -106,6 +110,12 @@ function createWorkerHarness() {
     },
     setCacheAvailable(value) {
       cacheAvailable = value;
+    },
+    setNavigationCacheAvailable(value) {
+      navigationCacheAvailable = value;
+    },
+    setResponseHeaders(headers) {
+      responseHeaders = headers;
     },
     setCacheWritesAvailable(value) {
       cacheWritesAvailable = value;
@@ -139,7 +149,7 @@ test("install caches the explicit shell assets", async () => {
   });
   await waited;
 
-  const shell = harness.stores.get("learn-app-shell-v1");
+  const shell = harness.stores.get("learn-app-shell-v2");
   assert.ok(shell.has("https://learn.example.test/offline.html"));
   assert.ok(shell.has("https://learn.example.test/css/a1-site.css?v=2"));
   assert.ok(shell.has("https://learn.example.test/images/logo.svg"));
@@ -153,6 +163,8 @@ test("the shared layout registers the Learn-scoped worker", () => {
 test("activation deletes old Learn shell caches", async () => {
   const harness = createWorkerHarness();
   harness.stores.set("learn-app-shell-old", new Map());
+  harness.stores.set("learn-app-shell-navigation-v1", new Map());
+  harness.stores.set("learn-app-shell-navigation-v2", new Map());
   harness.stores.set("other-cache", new Map());
   let waited;
 
@@ -163,7 +175,8 @@ test("activation deletes old Learn shell caches", async () => {
   });
   await waited;
 
-  assert.deepEqual(harness.deletedCaches, ["learn-app-shell-old"]);
+  assert.deepEqual(harness.deletedCaches, ["learn-app-shell-old", "learn-app-shell-navigation-v1"]);
+  assert.ok(harness.stores.has("learn-app-shell-navigation-v2"));
   assert.ok(harness.stores.has("other-cache"));
 });
 
@@ -256,9 +269,9 @@ test("offline public navigation returns the cached page", async () => {
   const shell = new Map();
   shell.set("https://learn.example.test/offline.html", harness.makeResponse("offline"));
   shell.set("https://learn.example.test/about", harness.makeResponse("cached about"));
-  harness.stores.set("learn-app-shell-navigation-v1", shell);
-  harness.stores.set("learn-app-shell-v1", new Map());
-  harness.stores.get("learn-app-shell-v1").set(
+  harness.stores.set("learn-app-shell-navigation-v2", shell);
+  harness.stores.set("learn-app-shell-v2", new Map());
+  harness.stores.get("learn-app-shell-v2").set(
     "https://learn.example.test/offline.html",
     harness.makeResponse("offline"),
   );
@@ -313,7 +326,7 @@ test("uncached offline navigation returns the offline fallback", async () => {
   const harness = createWorkerHarness();
   const shell = new Map();
   shell.set("https://learn.example.test/offline.html", harness.makeResponse("offline"));
-  harness.stores.set("learn-app-shell-v1", shell);
+  harness.stores.set("learn-app-shell-v2", shell);
   harness.setNetworkAvailable(false);
   let response;
 
@@ -326,3 +339,56 @@ test("uncached offline navigation returns the offline fallback", async () => {
 
   assert.equal((await response).body, "offline");
 });
+
+
+test("a failed navigation cache open still allows the installed offline page", async () => {
+  const harness = createWorkerHarness();
+  let waited;
+  harness.listeners.install({ waitUntil: (promise) => (waited = promise) });
+  await waited;
+  harness.setNetworkAvailable(false);
+  harness.setNavigationCacheAvailable(false);
+
+  let response;
+  harness.listeners.fetch({
+    request: eventRequest("/about", { mode: "navigate" }),
+    respondWith: (promise) => (response = promise),
+  });
+  assert.equal((await response).body, "/offline.html");
+});
+
+test("missing offline fallback produces a network error response", async () => {
+  const harness = createWorkerHarness();
+  harness.setNetworkAvailable(false);
+  let response;
+  harness.listeners.fetch({
+    request: eventRequest("/about", { mode: "navigate" }),
+    respondWith: (promise) => (response = promise),
+  });
+  assert.equal((await response).status, 0);
+});
+
+for (const cacheControl of ["private, max-age=60", "public, no-store", "max-age=60", ""]) {
+  test("navigation does not retain pages without public caching: " + cacheControl, async () => {
+    const harness = createWorkerHarness();
+    let waited;
+    harness.listeners.install({ waitUntil: (promise) => (waited = promise) });
+    await waited;
+
+    const navigate = () => {
+      let response;
+      harness.listeners.fetch({
+        request: eventRequest("/about", { mode: "navigate" }),
+        respondWith: (promise) => (response = promise),
+      });
+      return response;
+    };
+
+    await navigate();
+    assert.equal(harness.stores.get("learn-app-shell-navigation-v2").size, 1);
+    harness.setResponseHeaders({ "Cache-Control": cacheControl });
+    assert.equal((await navigate()).body, "https://learn.example.test/about");
+    harness.setNetworkAvailable(false);
+    assert.equal((await navigate()).body, "/offline.html");
+  });
+}
