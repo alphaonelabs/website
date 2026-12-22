@@ -17,10 +17,6 @@ Blockly.Blocks['robot_move_forward'] = {
     this.setTooltip('Move the robot forward by the given number of steps');
   }
 };
-Blockly.JavaScript['robot_move_forward'] = function (block) {
-  const steps = block.getFieldValue('STEPS');
-  return 'RobotAPI.moveForward(' + steps + ');\n';
-};
 
 /* ── robot_move_backward ─────────────────────────────────────────────── */
 Blockly.Blocks['robot_move_backward'] = {
@@ -34,10 +30,6 @@ Blockly.Blocks['robot_move_backward'] = {
     this.setColour(210);
     this.setTooltip('Move the robot backward by the given number of steps');
   }
-};
-Blockly.JavaScript['robot_move_backward'] = function (block) {
-  const steps = block.getFieldValue('STEPS');
-  return 'RobotAPI.moveBackward(' + steps + ');\n';
 };
 
 /* ── robot_turn_left ─────────────────────────────────────────────────── */
@@ -53,10 +45,6 @@ Blockly.Blocks['robot_turn_left'] = {
     this.setTooltip('Turn the robot left by the given number of degrees');
   }
 };
-Blockly.JavaScript['robot_turn_left'] = function (block) {
-  const degrees = block.getFieldValue('DEGREES');
-  return 'RobotAPI.turnLeft(' + degrees + ');\n';
-};
 
 /* ── robot_turn_right ────────────────────────────────────────────────── */
 Blockly.Blocks['robot_turn_right'] = {
@@ -70,10 +58,6 @@ Blockly.Blocks['robot_turn_right'] = {
     this.setColour(120);
     this.setTooltip('Turn the robot right by the given number of degrees');
   }
-};
-Blockly.JavaScript['robot_turn_right'] = function (block) {
-  const degrees = block.getFieldValue('DEGREES');
-  return 'RobotAPI.turnRight(' + degrees + ');\n';
 };
 
 /* ── robot_wait ──────────────────────────────────────────────────────── */
@@ -89,10 +73,6 @@ Blockly.Blocks['robot_wait'] = {
     this.setTooltip('Pause the robot for the given number of milliseconds');
   }
 };
-Blockly.JavaScript['robot_wait'] = function (block) {
-  const ms = block.getFieldValue('MS');
-  return 'await RobotAPI.wait(' + ms + ');\n';
-};
 
 /* ── robot_scan ──────────────────────────────────────────────────────── */
 Blockly.Blocks['robot_scan'] = {
@@ -105,6 +85,34 @@ Blockly.Blocks['robot_scan'] = {
     this.setTooltip('Perform a LiDAR scan and log the nearest obstacle distance');
   }
 };
-Blockly.JavaScript['robot_scan'] = function (block) {
-  return 'RobotAPI.scan();\n';
-};
+
+const robotCommands = new Map([
+  ['robot_move_forward', { method: 'moveForward', field: 'STEPS' }],
+  ['robot_move_backward', { method: 'moveBackward', field: 'STEPS' }],
+  ['robot_turn_left', { method: 'turnLeft', field: 'DEGREES' }],
+  ['robot_turn_right', { method: 'turnRight', field: 'DEGREES' }],
+  ['robot_wait', { method: 'wait', field: 'MS' }],
+  ['robot_scan', { method: 'scan' }],
+]);
+
+for (const [type, { method, field }] of robotCommands) {
+  javascript.javascriptGenerator.forBlock[type] = function (block) {
+    const value = field ? Number(block.getFieldValue(field)) : '';
+    const prefix = method === 'wait' ? 'await ' : '';
+    return prefix + 'RobotAPI.' + method + '(' + value + ');\n';
+  };
+}
+
+function readRobotProgram(workspace) {
+  const commands = [];
+  for (const top of workspace.getTopBlocks(true)) {
+    for (let block = top; block; block = block.getNextBlock()) {
+      if (!block.isEnabled()) continue;
+      const command = robotCommands.get(block.type);
+      if (!command) throw new Error('Unknown robot block: ' + block.type);
+      const value = command.field ? Number(block.getFieldValue(command.field)) : undefined;
+      commands.push({ method: command.method, value });
+    }
+  }
+  return commands;
+}

@@ -9,10 +9,10 @@
   <script src="https://design.alphaonelabs.com/chrome.js" defer></script>
 
   <!-- Blockly -->
-  <script src="https://unpkg.com/blockly/blockly_compressed.js"></script>
-  <script src="https://unpkg.com/blockly/blocks_compressed.js"></script>
-  <script src="https://unpkg.com/blockly/javascript_compressed.js"></script>
-  <script src="https://unpkg.com/blockly/msg/en.js"></script>
+  <script src="https://unpkg.com/blockly@13.5.1/blockly_compressed.js"></script>
+  <script src="https://unpkg.com/blockly@13.5.1/blocks_compressed.js"></script>
+  <script src="https://unpkg.com/blockly@13.5.1/javascript_compressed.js"></script>
+  <script src="https://unpkg.com/blockly@13.5.1/msg/en.js"></script>
 
   <style>
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -135,8 +135,8 @@
 </head>
 <body>
   <div class="page-wrap">
-    <a1-header site="BotLab" site-href="/botlab/" sticky>
-      <a slot="actions" class="a1-slot-btn" href="/botlab/">← Back to BotLab</a>
+    <a1-header site="BotLab" site-href="/" sticky>
+      <a slot="actions" class="a1-slot-btn" href="/">← Back to BotLab</a>
     </a1-header>
 
     <main class="editor-layout">
@@ -204,6 +204,7 @@
     // ── Initialise Blockly workspace ──────────────────────────────────
     const workspace = Blockly.inject('blocklyDiv', {
       toolbox: document.getElementById('toolbox'),
+      media: 'https://unpkg.com/blockly@13.5.1/media/',
       scrollbars: true,
       trashcan: true,
       theme: Blockly.Themes.Classic,
@@ -215,13 +216,16 @@
     });
 
     // ── Run button ────────────────────────────────────────────────────
-    document.getElementById('runBtn').addEventListener('click', function () {
-      const code = Blockly.JavaScript.workspaceToCode(workspace);
-      const logEl = document.getElementById('command-log');
+    const runButton = document.getElementById('runBtn');
+    let activeRun;
 
-      // Echo generated code to log
-      const placeholder = logEl.querySelector('.log-placeholder');
-      if (placeholder) placeholder.remove();
+    runButton.addEventListener('click', async function () {
+      if (activeRun) return;
+      const run = new AbortController();
+      activeRun = run;
+      runButton.disabled = true;
+      const logEl = document.getElementById('command-log');
+      logEl.querySelector('.log-placeholder')?.remove();
 
       const separator = document.createElement('div');
       separator.className = 'log-line';
@@ -229,33 +233,31 @@
       separator.style.borderTop = '1px solid var(--a1-border)';
       separator.style.marginTop = '6px';
       separator.style.paddingTop = '6px';
-      separator.textContent = '▶ Running program…';
+      separator.textContent = 'Running program...';
       logEl.appendChild(separator);
 
-      // Execute — wrap in async IIFE to support await RobotAPI.wait(...)
       try {
-        (new Function('return (async () => {\n' + code + '\n})()'))()
-          .catch(function (err) {
-            const errLine = document.createElement('div');
-            errLine.className = 'log-line';
-            errLine.style.color = 'var(--a1-error, #e55)';
-            errLine.textContent = '✖ Error: ' + err.message;
-            logEl.appendChild(errLine);
-            logEl.scrollTop = logEl.scrollHeight;
-          });
-      } catch (err) {
-        const errLine = document.createElement('div');
-        errLine.className = 'log-line';
-        errLine.style.color = 'var(--a1-error, #e55)';
-        errLine.textContent = '✖ Error: ' + err.message;
-        logEl.appendChild(errLine);
+        for (const { method, value } of readRobotProgram(workspace)) {
+          if (run.signal.aborted) break;
+          await RobotAPI[method](value, run.signal);
+        }
+      } catch (error) {
+        if (!run.signal.aborted) {
+          const line = document.createElement('div');
+          line.className = 'log-line';
+          line.style.color = 'var(--a1-error, #e55)';
+          line.textContent = 'Error: ' + error.message;
+          logEl.appendChild(line);
+        }
+      } finally {
+        activeRun = null;
+        runButton.disabled = false;
         logEl.scrollTop = logEl.scrollHeight;
       }
     });
 
-    // ── Copy button ───────────────────────────────────────────────────
     document.getElementById('copyBtn').addEventListener('click', function () {
-      const code = Blockly.JavaScript.workspaceToCode(workspace);
+      const code = javascript.javascriptGenerator.workspaceToCode(workspace);
       if (!navigator.clipboard) return;
       navigator.clipboard.writeText(code).then(function () {
         const btn = document.getElementById('copyBtn');
@@ -267,6 +269,7 @@
 
     // ── Reset button ──────────────────────────────────────────────────
     document.getElementById('resetBtn').addEventListener('click', function () {
+      activeRun?.abort();
       RobotAPI.reset();
     });
   </script>

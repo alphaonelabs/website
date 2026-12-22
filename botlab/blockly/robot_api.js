@@ -18,14 +18,19 @@ const RobotAPI = (() => {
     logEl.scrollTop = logEl.scrollHeight;
   }
 
+  function move(steps) {
+    const radians = state.heading * Math.PI / 180;
+    state.x += Math.sin(radians) * steps;
+    state.y += Math.cos(radians) * steps;
+    return Number(state.x.toFixed(2)) + ', ' + Number(state.y.toFixed(2));
+  }
+
   return {
     moveForward(steps = 10) {
-      state.y += steps;
-      log('\u{1F916} Move forward ' + steps + ' steps  [pos: ' + state.x + ', ' + state.y + ']');
+      log('\u{1F916} Move forward ' + steps + ' steps  [pos: ' + move(steps) + ']');
     },
     moveBackward(steps = 10) {
-      state.y -= steps;
-      log('\u{1F916} Move backward ' + steps + ' steps  [pos: ' + state.x + ', ' + state.y + ']');
+      log('\u{1F916} Move backward ' + steps + ' steps  [pos: ' + move(-steps) + ']');
     },
     turnLeft(deg = 90) {
       state.heading = (state.heading - deg + 360) % 360;
@@ -35,9 +40,19 @@ const RobotAPI = (() => {
       state.heading = (state.heading + deg) % 360;
       log('\u{21BB} Turn right ' + deg + '\u00B0  [heading: ' + state.heading + '\u00B0]');
     },
-    wait(ms = 500) {
+    wait(ms = 500, signal) {
+      if (signal?.aborted) return Promise.resolve();
       log('\u{23F1} Wait ' + ms + 'ms...');
-      return new Promise(resolve => setTimeout(resolve, ms));
+      return new Promise(resolve => {
+        const timer = setTimeout(finish, ms);
+        signal?.addEventListener('abort', finish, { once: true });
+
+        function finish() {
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', finish);
+          resolve();
+        }
+      });
     },
     scan() {
       const dist = (Math.random() * 9 + 0.5).toFixed(2);
