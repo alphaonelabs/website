@@ -6,7 +6,9 @@ unknown API paths (404), and static-file serving.
 """
 
 import json
+import xml.etree.ElementTree as ET
 from unittest.mock import AsyncMock
+from urllib.parse import urlparse
 
 import pytest
 
@@ -350,3 +352,228 @@ class TestStudyGroupRedirection:
         r = await worker._dispatch(req, env)
         assert r.status == 302
         assert r.headers.get("Location") == "http://localhost/activity/my-awesome-group"
+
+
+# ---------------------------------------------------------------------------
+# SEO: /sitemap.xml and /robots.txt
+# ---------------------------------------------------------------------------
+
+_SITEMAP_NS = {"sm": "http://www.sitemaps.org/schemas/sitemap/0.9"}
+
+
+def _parse_sitemap_paths(xml_body, expected_scheme, expected_netloc):
+    root = ET.fromstring(xml_body)
+    assert root.tag == "{http://www.sitemaps.org/schemas/sitemap/0.9}urlset"
+    paths = {}
+    for url_el in root.findall("sm:url", _SITEMAP_NS):
+        loc = url_el.findtext("sm:loc", default="", namespaces=_SITEMAP_NS)
+        lastmod = url_el.findtext("sm:lastmod", default="", namespaces=_SITEMAP_NS)
+        changefreq = url_el.findtext("sm:changefreq", default="", namespaces=_SITEMAP_NS)
+        parsed = urlparse(loc)
+        assert parsed.scheme == expected_scheme
+        assert parsed.netloc == expected_netloc
+        assert lastmod
+        assert changefreq
+        paths[parsed.path] = (lastmod, changefreq)
+    return paths
+
+
+class TestSeoSitemapAndRobots:
+    async def test_sitemap_xml_includes_active_activity_slugs_and_static_pages(self):
+        rows = [
+            MockRow(
+                id="act-1",
+                slug="python-beginners",
+                status="published",
+                invite_only=0,
+                created_at="2026-04-05 12:30:00",
+            ),
+            MockRow(
+                id="act-2",
+                slug="ml-waitlist",
+                status="waitlist",
+                invite_only=0,
+                created_at="2026-05-01T09:15:00Z",
+            ),
+            MockRow(
+                id="act-3",
+                slug="",
+                status="published",
+                invite_only=0,
+                created_at="2026-05-02",
+            ),
+            MockRow(
+                id="act-draft",
+                slug="hidden-draft",
+                status="draft",
+                invite_only=0,
+                created_at="2026-05-03",
+            ),
+            MockRow(
+                id="act-archived",
+                slug="old-archived",
+                status="archived",
+                invite_only=0,
+                created_at="2026-05-03",
+            ),
+            MockRow(
+                id="act-invite",
+                slug="invite-only-club",
+                status="published",
+                invite_only=1,
+                created_at="2026-05-03",
+            ),
+            MockRow(
+                id="act-deleted-host",
+                slug="deleted-host-course",
+                status="published",
+                invite_only=0,
+                host_role="deleted",
+                created_at="2026-05-03",
+            ),
+        ]
+        env = make_env(db=MockDB([make_stmt(all_results=rows)]))
+        req = MockRequest(method="GET", url="https://learn.alphaonelabs.com/sitemap.xml")
+        r = await worker._dispatch(req, env)
+
+        assert r.status == 200
+        assert "application/xml" in r.headers.get("Content-Type", "")
+
+        paths = _parse_sitemap_paths(r.body, "https", "learn.alphaonelabs.com")
+
+        assert paths["/"] == (worker._SITEMAP_STATIC_LASTMOD, "daily")
+        assert paths["/activity"] == (worker._SITEMAP_STATIC_LASTMOD, "daily")
+        assert paths["/blog"] == (worker._SITEMAP_STATIC_LASTMOD, "daily")
+        assert paths["/forum"] == (worker._SITEMAP_STATIC_LASTMOD, "daily")
+
+        assert paths["/activity/python-beginners"] == ("2026-04-05", "weekly")
+        assert paths["/activity/ml-waitlist"] == ("2026-05-01", "weekly")
+        assert paths["/activity/act-3"] == ("2026-05-02", "weekly")
+
+        assert "/activity/hidden-draft" not in paths
+        assert "/activity/old-archived" not in paths
+        assert "/activity/invite-only-club" not in paths
+        assert "/activity/deleted-host-course" not in paths
+        assert "/dashboard" not in paths
+        assert "/profile" not in paths
+
+    async def test_sitemap_xml_escapes_special_slug_characters(self):
+        rows = [
+            MockRow(
+                id="act-special",
+                slug="c++ & python",
+                status="published",
+                invite_only=0,
+                created_at="",
+            ),
+        ]
+        env = make_env(db=MockDB([make_stmt(all_results=rows)]))
+        req = MockRequest(method="GET", url="http://localhost/sitemap.xml")
+        r = await worker._dispatch(req, env)
+
+        assert r.status == 200
+        paths = _parse_sitemap_paths(r.body, "http", "localhost")
+        assert paths["/activity/c%2B%2B%20%26%20python"] == (worker._SITEMAP_STATIC_LASTMOD, "weekly")
+
+    async def test_sitemap_xml_degrades_gracefully_without_activities_table(self):
+        stmt = make_stmt()
+        stmt.all = AsyncMock(side_effect=Exception("no such table: activities"))
+        env = make_env(db=MockDB([stmt]))
+        req = MockRequest(method="GET", url="http://localhost/sitemap.xml")
+        r = await worker._dispatch(req, env)
+
+        assert r.status == 200
+        paths = _parse_sitemap_paths(r.body, "http", "localhost")
+        assert "/" in paths
+
+    async def test_robots_txt_points_to_sitemap_and_disallows_private_routes(self):
+        env = make_env(admin_url="/secret-admin")
+        req = MockRequest(method="GET", url="https://learn.alphaonelabs.com/robots.txt")
+        r = await worker._dispatch(req, env)
+
+        assert r.status == 200
+        assert "text/plain" in r.headers.get("Content-Type", "")
+        lines = set(r.body.splitlines())
+        assert "User-agent: *" in lines
+        assert "Allow: /" in lines
+        assert "Disallow: /api/" in lines
+        assert "Disallow: /secret-admin" in lines
+        for private_route in (
+            "/dashboard",
+            "/profile",
+            "/messages",
+            "/notifications",
+            "/notification-preferences",
+            "/cart",
+            "/checkout-success",
+            "/calendar",
+            "/progress",
+            "/quizzes",
+            "/surveys",
+        ):
+            assert f"Disallow: {private_route}" in lines
+        sitemap_lines = [line for line in lines if line.startswith("Sitemap: ")]
+        assert len(sitemap_lines) == 1
+        sitemap_url = urlparse(sitemap_lines[0].split("Sitemap: ", 1)[1])
+        assert sitemap_url.scheme == "https"
+        assert sitemap_url.netloc == "learn.alphaonelabs.com"
+        assert sitemap_url.path == "/sitemap.xml"
+
+    async def test_head_requests_for_sitemap_and_robots(self):
+        env_sitemap = make_env(db=MockDB([make_stmt(all_results=[])]))
+        r_sitemap = await worker._dispatch(
+            MockRequest(method="HEAD", url="https://learn.alphaonelabs.com/sitemap.xml"),
+            env_sitemap,
+        )
+        assert r_sitemap.status == 200
+        assert "application/xml" in r_sitemap.headers.get("Content-Type", "")
+
+        env_robots = make_env()
+        r_robots = await worker._dispatch(
+            MockRequest(method="HEAD", url="https://learn.alphaonelabs.com/robots.txt"),
+            env_robots,
+        )
+        assert r_robots.status == 200
+        assert "text/plain" in r_robots.headers.get("Content-Type", "")
+
+    async def test_sitemap_xml_deduplicates_and_falls_back_on_invalid_created_at(self):
+        rows = [
+            MockRow(
+                id="act-1",
+                slug="python-beginners",
+                status="published",
+                invite_only=0,
+                created_at="not-a-date",
+            ),
+            MockRow(
+                id="act-2",
+                slug="python-beginners",
+                status="published",
+                invite_only=0,
+                created_at="2026-06-01",
+            ),
+        ]
+        env = make_env(db=MockDB([make_stmt(all_results=rows)]))
+        req = MockRequest(method="GET", url="http://localhost/sitemap.xml")
+        r = await worker._dispatch(req, env)
+
+        assert r.status == 200
+        paths = _parse_sitemap_paths(r.body, "http", "localhost")
+        assert paths["/activity/python-beginners"] == (worker._SITEMAP_STATIC_LASTMOD, "weekly")
+
+    async def test_on_fetch_serves_sitemap_without_page_view_insert(self):
+        rows = [
+            MockRow(id="act-1", slug="intro-to-rust", status="published", invite_only=0, created_at="2026-06-01"),
+        ]
+        env = make_env(db=MockDB([make_stmt(all_results=rows)]))
+        req = MockRequest(
+            method="GET",
+            url="https://learn.alphaonelabs.com/sitemap.xml",
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        r = await worker.on_fetch(req, env)
+
+        assert r.status == 200
+        assert env.DB._idx == 1
+        paths = _parse_sitemap_paths(r.body, "https", "learn.alphaonelabs.com")
+        assert "/activity/intro-to-rust" in paths

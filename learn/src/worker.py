@@ -5085,6 +5085,151 @@ STATIC_CLEAN_ROUTES = {
     "/messages": "/messages.html",
 }
 
+_SITEMAP_STATIC_PAGES = (
+    ("/", "daily"),
+    ("/activity", "daily"),
+    ("/classes-map", "daily"),
+    ("/requests", "daily"),
+    ("/waiting-rooms", "daily"),
+    ("/study-groups", "daily"),
+    ("/forum", "daily"),
+    ("/blog", "daily"),
+    ("/memes", "daily"),
+    ("/users", "daily"),
+    ("/referral-leaderboard", "daily"),
+    ("/challenges", "weekly"),
+    ("/grade-links", "weekly"),
+    ("/success-stories", "weekly"),
+    ("/feature-votes", "weekly"),
+    ("/contributors", "weekly"),
+    ("/gsoc", "weekly"),
+    ("/status", "daily"),
+    ("/about", "monthly"),
+    ("/affiliations", "monthly"),
+    ("/donate", "monthly"),
+    ("/feedback", "monthly"),
+    ("/calculator", "monthly"),
+    ("/whiteboard", "monthly"),
+    ("/terms", "monthly"),
+    ("/privacy", "monthly"),
+    ("/cookies", "monthly"),
+)
+
+
+def _xml_escape(value: Any) -> str:
+    return _html.escape(str(value or ""), quote=True).replace("&#x27;", "&apos;")
+
+
+def _sitemap_lastmod(raw_value: Any, fallback_date: str) -> str:
+    raw = str(raw_value or "").strip()
+    match = re.match(r"^(\d{4}-\d{2}-\d{2})", raw)
+    return match.group(1) if match else fallback_date
+
+
+def _sitemap_url_entry(loc: str, lastmod: str, changefreq: str) -> str:
+    return (
+        "  <url>\n"
+        f"    <loc>{_xml_escape(loc)}</loc>\n"
+        f"    <lastmod>{_xml_escape(lastmod)}</lastmod>\n"
+        f"    <changefreq>{_xml_escape(changefreq)}</changefreq>\n"
+        "  </url>"
+    )
+
+
+async def serve_sitemap_xml(request, env):
+    """GET /sitemap.xml — dynamic XML sitemap for public pages and activities."""
+    base_url = _frontend_url(env, request).rstrip("/")
+    today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+
+    entries = []
+    seen_locs = set()
+    for page_path, changefreq in _SITEMAP_STATIC_PAGES:
+        loc = f"{base_url}{page_path}"
+        if loc in seen_locs:
+            continue
+        seen_locs.add(loc)
+        entries.append(_sitemap_url_entry(loc, today, changefreq))
+
+    rows = []
+    try:
+        res = await env.DB.prepare(
+            "SELECT id, slug, status, invite_only, created_at"
+            " FROM activities"
+            " WHERE COALESCE(status, 'published') IN ('published', 'waitlist')"
+            " AND COALESCE(invite_only, 0) = 0"
+            " ORDER BY created_at DESC"
+        ).all()
+        rows = list(res.results or [])
+    except Exception as exc:
+        if not _is_no_such_table_error(exc):
+            raise
+
+    for row in rows:
+        row_status = (getattr(row, "status", None) or "published").strip().lower()
+        if row_status not in ("published", "waitlist"):
+            continue
+        if int(getattr(row, "invite_only", 0) or 0):
+            continue
+        ref = (getattr(row, "slug", None) or "").strip() or (getattr(row, "id", None) or "").strip()
+        if not ref:
+            continue
+        loc = f"{base_url}/activity/{quote(ref, safe='-_~.')}"
+        if loc in seen_locs:
+            continue
+        seen_locs.add(loc)
+        lastmod = _sitemap_lastmod(getattr(row, "created_at", None), today)
+        entries.append(_sitemap_url_entry(loc, lastmod, "weekly"))
+
+    xml_body = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+        + "\n".join(entries)
+        + "\n</urlset>\n"
+    )
+    return Response(
+        xml_body,
+        status=200,
+        headers={
+            "Content-Type": "application/xml; charset=utf-8",
+            "Cache-Control": "public, max-age=300, s-maxage=600",
+            **_CORS,
+        },
+    )
+
+
+async def serve_robots_txt(request, env):
+    """GET /robots.txt — crawler policy pointing to dynamic sitemap.xml."""
+    base_url = _frontend_url(env, request).rstrip("/")
+    admin_path = _clean_path(getattr(env, "ADMIN_URL", ""))
+    lines = [
+        "User-agent: *",
+        "Allow: /",
+        "Disallow: /api/",
+    ]
+    if admin_path and admin_path != "/":
+        lines.append(f"Disallow: {admin_path}")
+    for private_path in (
+        "/dashboard",
+        "/profile",
+        "/messages",
+        "/notifications",
+        "/notification-preferences",
+        "/cart",
+        "/checkout-success",
+    ):
+        lines.append(f"Disallow: {private_path}")
+    lines.append("")
+    lines.append(f"Sitemap: {base_url}/sitemap.xml")
+    return Response(
+        "\n".join(lines) + "\n",
+        status=200,
+        headers={
+            "Content-Type": "text/plain; charset=utf-8",
+            "Cache-Control": "public, max-age=3600, s-maxage=3600",
+            **_CORS,
+        },
+    )
+
 
 LANGUAGE_URL_PREFIXES = {"en", "es", "fr", "de", "zh"}
 LEGACY_LANGUAGE_ROUTE_ALIASES = {
@@ -9934,6 +10079,12 @@ async def _dispatch(request, env):
 
     if method == "OPTIONS":
         return Response("", status=204, headers=_CORS)
+
+    if method == "GET" and path == "/sitemap.xml":
+        return await serve_sitemap_xml(request, env)
+
+    if method == "GET" and path == "/robots.txt":
+        return await serve_robots_txt(request, env)
 
     language_target = _language_prefixed_target(path)
     if method == "GET" and language_target is not None:
