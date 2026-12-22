@@ -1,35 +1,32 @@
-# Alpha One Labs - Google Summer of Code 2026
+# Alpha One Labs - Google Summer of Code 2027
 
-Welcome to the Alpha One Labs Google Summer of Code (GSoC) 2026 page! This repository hosts our GSoC information page, designed to help students learn about and participate in our open-source projects.
+Welcome to the Alpha One Labs Google Summer of Code (GSoC) 2027 page! This repository hosts our GSoC information page, designed to help students learn about and participate in our open-source projects.
 
 ## 🌐 Live Page
 
-Visit our GSoC page at: [https://alphaonelabs.github.io/gsoc/](https://alphaonelabs.github.io/gsoc/)
+Visit our GSoC page at: [https://gsoc.alphaonelabs.com/](https://gsoc.alphaonelabs.com/)
 
 ## 📖 About
 
-This is a static GitHub Pages site that provides comprehensive information about Alpha One Labs' participation in Google Summer of Code 2026, including:
+This is a static site hosted on Cloudflare Workers that provides comprehensive information about Alpha One Labs' participation in Google Summer of Code 2027, including:
 
 - **Top Contributors Leaderboard**: Recognizing our most active contributors
 - **Essential Tips**: Key strategies for GSoC success
 - **Getting Started Guide**: Step-by-step instructions for new contributors
-- **Timeline**: Important dates and milestones for GSoC 2026
+- **Timeline**: Important dates and milestones for GSoC 2027
 - **FAQs**: Common questions and answers
 
 ## 🚀 Quick Start
 
 The site is built with vanilla HTML and Tailwind CSS (loaded via CDN), making it lightweight and easy to maintain.
 
-### GitHub Pages Setup
+### Deployment
 
-This repository is configured to automatically deploy to GitHub Pages when changes are pushed to the `main` or `master` branch. The deployment is handled by a GitHub Actions workflow (`.github/workflows/deploy.yml`).
-
-**To enable GitHub Pages:**
-
-1. Go to your repository settings
-2. Navigate to "Pages" in the left sidebar
-3. Under "Build and deployment", select "GitHub Actions" as the source
-4. The site will be automatically deployed when you push to the main branch
+The site deploys to Cloudflare Workers as static assets. The configuration is in
+[wrangler.toml](wrangler.toml). The [Deploy sites workflow](../.github/workflows/deploy-sites.yml)
+deploys changes to this directory on the main branch. The
+[GSoC leaderboard workflow](../.github/workflows/gsoc-leaderboard.yml) rebuilds
+the ideas and leaderboard, then deploys the site every six hours and on manual runs.
 
 ### Local Development
 
@@ -62,6 +59,18 @@ npx http-server
 # Then visit http://localhost:8000
 ```
 
+### Updating Project Ideas
+
+Edit the [current ideas](ideas/2027.md) in Markdown. When adding a new year,
+update `CURRENT` and `ARCHIVE` in
+[scripts/build_ideas.py](scripts/build_ideas.py). From the `gsoc`
+directory, rebuild `ideas.html` with:
+
+```bash
+python -m pip install markdown
+python scripts/build_ideas.py
+```
+
 ## 🧪 Testing
 
 Run the leaderboard scoring unit tests from the `gsoc` directory:
@@ -77,7 +86,7 @@ The tests use no network calls.
 - **HTML5**: Semantic markup
 - **Tailwind CSS**: Utility-first CSS framework (loaded via CDN)
 - **Font Awesome**: Icon library
-- **GitHub Pages**: Static site hosting
+- **Cloudflare Workers**: Static asset hosting
 
 ## 📝 Contributing
 
@@ -85,7 +94,7 @@ We welcome contributions! If you'd like to improve this page:
 
 1. Fork this repository
 2. Create a new branch (`git checkout -b feature/improvement`)
-3. Make your changes to `index.html`
+3. Make your changes to the relevant source files
 4. Test your changes locally
 5. Commit your changes (`git commit -am 'Add some improvement'`)
 6. Push to the branch (`git push origin feature/improvement`)
@@ -96,7 +105,7 @@ For major changes to the GSoC page content or structure, please open an issue fi
 ## 🔗 Related Links
 
 - [Alpha One Labs Educational Website](https://github.com/alphaonelabs/website) - Our main project repository
-- [GSoC 2026 Official Website](https://summerofcode.withgoogle.com/) - Google Summer of Code program information
+- [GSoC 2027 Official Website](https://summerofcode.withgoogle.com/) - Google Summer of Code program information
 - [Join our Slack Community](https://t.co/Uskb6jkZKz) - Connect with mentors and contributors
 
 ## 📄 License
