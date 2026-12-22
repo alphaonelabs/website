@@ -397,6 +397,63 @@ class TestQuizRetrieval:
         assert quiz["passing_score"] == 80
 
 
+class TestQuizZeroPassingScore:
+    """A passing score of 0 is valid and must not be reported as the default 70."""
+
+    def _quiz_row(self, passing_score):
+        return MockRow(
+            id="q-1",
+            activity_id="act-1",
+            activity_title="Python 101",
+            host_id="host-1",
+            title="Practice Quiz",
+            description="",
+            time_limit_minutes=0,
+            passing_score=passing_score,
+            question_count=0,
+            created_at="2026-10-22 10:00:00",
+            updated_at=None,
+        )
+
+    async def test_get_quiz_keeps_zero_passing_score(self):
+        env = make_env(db=MockDB([
+            make_stmt(first=self._quiz_row(0)),
+            make_stmt(all_results=[]),
+        ]))
+        req = MockRequest(method="GET", url="http://localhost/api/quizzes/q-1")
+        r = await worker.api_get_quiz(req, env, "q-1")
+        assert r.status == 200
+        assert _parse(r)["quiz"]["passing_score"] == 0
+
+    async def test_list_activity_quizzes_keeps_zero_passing_score(self):
+        act_row = MockRow(id="act-1", title="Python 101", host_id="host-1")
+        env = make_env(db=MockDB([
+            make_stmt(first=act_row),
+            make_stmt(all_results=[self._quiz_row(0)]),
+        ]))
+        req = MockRequest(method="GET", url="http://localhost/api/activities/act-1/quizzes")
+        r = await worker.api_list_activity_quizzes(req, env, "act-1")
+        assert r.status == 200
+        assert _parse(r)["quizzes"][0]["passing_score"] == 0
+
+    async def test_list_quizzes_keeps_zero_passing_score(self):
+        env = make_env(db=MockDB([make_stmt(all_results=[self._quiz_row(0)])]))
+        req = MockRequest(method="GET", url="http://localhost/api/quizzes")
+        r = await worker.api_list_quizzes(req, env)
+        assert r.status == 200
+        assert _parse(r)["quizzes"][0]["passing_score"] == 0
+
+    async def test_missing_passing_score_still_defaults_to_70(self):
+        env = make_env(db=MockDB([
+            make_stmt(first=self._quiz_row(None)),
+            make_stmt(all_results=[]),
+        ]))
+        req = MockRequest(method="GET", url="http://localhost/api/quizzes/q-1")
+        r = await worker.api_get_quiz(req, env, "q-1")
+        assert r.status == 200
+        assert _parse(r)["quiz"]["passing_score"] == 70
+
+
 # ---------------------------------------------------------------------------
 # Router End-to-End via _dispatch
 # ---------------------------------------------------------------------------
