@@ -3,6 +3,7 @@ node_modules/
 .wrangler/
 dist/
 *.tgz
+/public/js/a1-chrome.js
 
 # Python
 __pycache__/

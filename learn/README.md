@@ -139,6 +139,7 @@ public/index.html
 - Use a local server
 
 ```bash
+cp ../design-system/chrome.js public/js/a1-chrome.js
 npx serve public
 ```
 
