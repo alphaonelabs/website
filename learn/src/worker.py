@@ -2858,7 +2858,9 @@ async def api_activity_calendar_ics(activity_ref: str, req, env):
     jwt_secret = getattr(env, "JWT_SECRET", "")
 
     params = parse_qs(urlparse(req.url).query)
-    token = (params.get("token") or [None])[0] or req.headers.get("Authorization")
+    raw_token = (params.get("token") or [None])[0]
+    auth_header = req.headers.get("Authorization")
+    token = raw_token or auth_header
     user = verify_token(token or "", jwt_secret) if token and jwt_secret else None
 
     act = await env.DB.prepare(
@@ -2876,7 +2878,12 @@ async def api_activity_calendar_ics(activity_ref: str, req, env):
         return Response(
             "Activity not found\r\n",
             status=404,
-            headers={"Content-Type": "text/plain; charset=utf-8", **_CORS},
+            headers={
+                "Content-Type": "text/plain; charset=utf-8",
+                "Cache-Control": "no-store",
+                "Vary": "Authorization",
+                **_CORS,
+            },
         )
 
     act_id = act.id
@@ -2962,17 +2969,28 @@ async def api_activity_calendar_ics(activity_ref: str, req, env):
     clean_slug = re.sub(r"[^A-Za-z0-9_-]", "_", getattr(act, "slug", "") or act_id)
     filename = f"activity-{clean_slug}.ics"
 
+    has_auth_context = bool(raw_token or auth_header or user)
+    if has_full_access or has_auth_context:
+        cache_headers = {
+            "Cache-Control": "private, no-store",
+            "Vary": "Authorization",
+        }
+    else:
+        cache_headers = {
+            "Cache-Control": "public, max-age=60",
+            "Vary": "Authorization",
+        }
+
     return Response(
         vcal_text,
         status=200,
         headers={
             "Content-Type": "text/calendar; charset=utf-8",
             "Content-Disposition": f'attachment; filename="{filename}"',
-            "Cache-Control": "public, max-age=60",
+            **cache_headers,
             **_CORS,
         },
     )
-
 
 async def api_user_calendar_ics(req, env):
     """GET /api/calendar/user.ics?token=... — iCal subscription feed for student/host schedule."""

@@ -1,12 +1,12 @@
 """
 Tests for Calendar Sync (.ics Export & iCal Subscription Feed):
-  * _escape_ical_text()
-  * _parse_iso_datetime()
-  * _fold_ical_line()
-  * _generate_vcalendar()
-  * api_activity_calendar_ics()
-  * api_user_calendar_ics()
-  * _dispatch routing for calendar endpoints
+- _escape_ical_text()
+- _parse_iso_datetime()
+- _fold_ical_line()
+- _generate_vcalendar()
+- api_activity_calendar_ics()
+- api_user_calendar_ics()
+- _dispatch routing for calendar endpoints
 """
 
 import base64
@@ -32,6 +32,32 @@ def _make_user_token(uid="user-1", username="student_user", role="member"):
 
 def _make_host_token(uid="host-1", username="instructor_alice", role="host"):
     return worker.create_token(uid, username, role, JWT)
+
+
+def _make_activity_row(host_uid="host-1"):
+    return MockRow(
+        id="act-1",
+        slug="python-workshop",
+        title="Python Workshop",
+        description=_enc("Learn Python fast"),
+        host_id=host_uid,
+        host_name_enc=_enc("Alice"),
+        host_uid=host_uid,
+        created_at="2026-10-01 10:00:00",
+    )
+
+
+def _make_session_row():
+    return MockRow(
+        id="ses-1",
+        activity_id="act-1",
+        title="Session 1",
+        description=_enc("Private curriculum notes"),
+        start_time="2026-10-20 18:00:00",
+        end_time="2026-10-20 19:30:00",
+        location=_enc("https://meet.google.com/abc-defg-hij"),
+        created_at="2026-10-02 10:00:00",
+    )
 
 
 # ===========================================================================
@@ -140,28 +166,12 @@ class TestActivityCalendarIcs:
         resp = await worker.api_activity_calendar_ics("missing", req, env)
         assert resp.status == 404
         assert "Activity not found" in resp.body
+        assert resp.headers.get("Cache-Control") == "no-store"
+        assert resp.headers.get("Vary") == "Authorization"
 
     async def test_activity_with_sessions_anonymous(self):
-        act_row = MockRow(
-            id="act-1",
-            slug="python-workshop",
-            title="Python Workshop",
-            description=_enc("Learn Python fast"),
-            host_id="host-1",
-            host_name_enc=_enc("Alice"),
-            host_uid="host-1",
-            created_at="2026-10-01 10:00:00",
-        )
-        ses_row = MockRow(
-            id="ses-1",
-            activity_id="act-1",
-            title="Session 1",
-            description=_enc("Private curriculum notes"),
-            start_time="2026-10-20 18:00:00",
-            end_time="2026-10-20 19:30:00",
-            location=_enc("https://meet.google.com/abc-defg-hij"),
-            created_at="2026-10-02 10:00:00",
-        )
+        act_row = _make_activity_row(host_uid="host-1")
+        ses_row = _make_session_row()
         db = MockDB([
             make_stmt(first=act_row),  # find by slug
             make_stmt(all_results=[ses_row]),  # find sessions
@@ -173,6 +183,8 @@ class TestActivityCalendarIcs:
         assert resp.status == 200
         assert "text/calendar" in resp.headers["Content-Type"]
         assert 'filename="activity-python-workshop.ics"' in resp.headers["Content-Disposition"]
+        assert resp.headers.get("Cache-Control") == "public, max-age=60"
+        assert resp.headers.get("Vary") == "Authorization"
         assert "BEGIN:VCALENDAR" in resp.body
         assert "SUMMARY:Python Workshop: Session 1" in resp.body
         # Non-enrolled anonymous user: meeting link must be locked
@@ -181,16 +193,7 @@ class TestActivityCalendarIcs:
 
     async def test_activity_with_sessions_enrolled_user(self):
         user_tok = _make_user_token(uid="user-1")
-        act_row = MockRow(
-            id="act-1",
-            slug="python-workshop",
-            title="Python Workshop",
-            description=_enc("Learn Python fast"),
-            host_id="host-99",
-            host_name_enc=_enc("Instructor Bob"),
-            host_uid="host-99",
-            created_at="2026-10-01 10:00:00",
-        )
+        act_row = _make_activity_row(host_uid="host-99")
         enrollment_row = MockRow(id="enr-1")
         ses_row = MockRow(
             id="ses-1",
@@ -215,6 +218,8 @@ class TestActivityCalendarIcs:
         resp = await worker.api_activity_calendar_ics("python-workshop", req, env)
 
         assert resp.status == 200
+        assert resp.headers.get("Cache-Control") == "private, no-store"
+        assert resp.headers.get("Vary") == "Authorization"
         # Enrolled member gets decrypted location and notes
         assert "https://meet.google.com/private-link" in resp.body
         assert "Private curriculum notes" in resp.body
@@ -242,6 +247,68 @@ class TestActivityCalendarIcs:
         assert "BEGIN:VEVENT" in resp.body
         assert "SUMMARY:Self-Paced AI Course" in resp.body
         assert "UID:activity-act-self-paced@alphaonelabs.com" in resp.body
+
+    async def test_activity_calendar_ics_auth_header_no_access_cache_headers(self):
+        user_tok = _make_user_token(uid="user-2")
+        act_row = _make_activity_row(host_uid="host-99")
+        ses_row = _make_session_row()
+        db = MockDB([
+            make_stmt(first=act_row),
+            make_stmt(first=None),  # not enrolled
+            make_stmt(all_results=[ses_row]),
+        ])
+        env = make_env(db=db, enc_key=SECRET, jwt_secret=JWT)
+        req = MockRequest(
+            method="GET",
+            url="http://localhost/api/activities/python-workshop/calendar.ics",
+            headers={"Authorization": f"Bearer {user_tok}"},
+        )
+        resp = await worker.api_activity_calendar_ics("python-workshop", req, env)
+
+        assert resp.status == 200
+        assert resp.headers.get("Cache-Control") == "private, no-store"
+        assert resp.headers.get("Vary") == "Authorization"
+        assert "Join activity to unlock meeting location/link" in resp.body
+
+    async def test_activity_calendar_ics_query_token_no_access_cache_headers(self):
+        user_tok = _make_user_token(uid="user-3")
+        act_row = _make_activity_row(host_uid="host-99")
+        ses_row = _make_session_row()
+        db = MockDB([
+            make_stmt(first=act_row),
+            make_stmt(first=None),  # not enrolled
+            make_stmt(all_results=[ses_row]),
+        ])
+        env = make_env(db=db, enc_key=SECRET, jwt_secret=JWT)
+        req = MockRequest(
+            method="GET",
+            url=f"http://localhost/api/activities/python-workshop/calendar.ics?token={user_tok}",
+        )
+        resp = await worker.api_activity_calendar_ics("python-workshop", req, env)
+
+        assert resp.status == 200
+        assert resp.headers.get("Cache-Control") == "private, no-store"
+        assert resp.headers.get("Vary") == "Authorization"
+        assert "Join activity to unlock meeting location/link" in resp.body
+
+    async def test_activity_calendar_ics_invalid_query_token_cache_headers(self):
+        act_row = _make_activity_row(host_uid="host-99")
+        ses_row = _make_session_row()
+        db = MockDB([
+            make_stmt(first=act_row),
+            make_stmt(all_results=[ses_row]),
+        ])
+        env = make_env(db=db, enc_key=SECRET, jwt_secret=JWT)
+        req = MockRequest(
+            method="GET",
+            url="http://localhost/api/activities/python-workshop/calendar.ics?token=invalid.token",
+        )
+        resp = await worker.api_activity_calendar_ics("python-workshop", req, env)
+
+        assert resp.status == 200
+        assert resp.headers.get("Cache-Control") == "private, no-store"
+        assert resp.headers.get("Vary") == "Authorization"
+        assert "Join activity to unlock meeting location/link" in resp.body
 
 
 # ===========================================================================
