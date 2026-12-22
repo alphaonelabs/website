@@ -2543,7 +2543,7 @@ async def api_get_activity(activity_ref: str, req, env):
             "SELECT id,role,status FROM enrollments"
             " WHERE activity_id=? AND user_id=?"
         ).bind(act_id, user["id"]).first()
-        is_enrolled = enrollment is not None
+        is_enrolled = enrollment is not None and enrollment.status == "active"
         completion = await env.DB.prepare(
             "SELECT id,kind,completed_at FROM activity_completions"
             " WHERE activity_id=? AND user_id=? ORDER BY completed_at DESC LIMIT 1"

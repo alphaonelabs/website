@@ -409,6 +409,26 @@ class TestApiGetActivity:
         assert data["is_enrolled"] is True
         assert data["enrollment"]["role"] == "participant"
 
+    async def test_cancelled_enrollment_is_not_active(self):
+        token = _make_host_token(uid="member-1", role="member")
+        act = self._activity_row(host_uid="host-1")
+        enrollment = MockRow(id="enr-2", role="participant", status="cancelled")
+        count = self._count_row()
+
+        env = make_env(db=MockDB([
+            make_stmt(first=act),
+            make_stmt(first=enrollment),
+            make_stmt(all_results=[]),
+            make_stmt(all_results=[]),
+            make_stmt(first=count),
+        ]))
+
+        r = await worker.api_get_activity("act-1", self._req(token=token), env)
+        assert r.status == 200
+        data = _parse(r)
+        assert data["is_enrolled"] is False
+
+
     async def test_activity_fields_complete(self):
         act = self._activity_row()
         count = self._count_row(cnt=7)
