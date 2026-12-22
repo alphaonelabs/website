@@ -151,15 +151,17 @@ http://localhost:3000
 ### Service worker and offline shell
 
 Learn registers `public/service-worker.js` at the Learn origin with `/` scope.
-The worker uses versioned `learn-app-shell-v1` and
-`learn-app-shell-navigation-v1` caches. The shell cache contains a small,
+The worker uses versioned `learn-app-shell-*` and
+`learn-app-shell-navigation-*` caches. The shell cache contains a small,
 explicit set of same-origin static assets and the offline fallback page.
-Static shell assets use cache-first behavior. Allowlisted public navigations use
-network-first behavior and are cached only after a successful same-origin
-response; navigation entries retain their query parameters and are bounded to
-20 entries. If the network and navigation cache both miss, `offline.html` is
-returned. API, admin, media, referral, and authenticated requests are excluded
-from the generic caches.
+Static shell assets use cache-first behavior. Allowlisted navigations use
+network-first behavior. The navigation cache stores successful, non-redirected
+same-origin responses with an explicit `Cache-Control: public` directive and
+honors `private` and `no-store`. It retains query parameters and holds up to 20
+entries. If the network fails and the navigation cache misses or cannot be
+read, the worker tries the installed `offline.html` page. API, admin, media, and
+referral requests and requests with an `Authorization` header bypass these
+caches.
 
 Installation is atomic for the explicit shell assets: a failed fetch or cache
 write rejects installation, so an incomplete new worker does not activate over
