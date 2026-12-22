@@ -138,3 +138,40 @@ def test_keeps_existing_output_file(monkeypatch, cli):
     fake_api(monkeypatch, STATION, [hourly("2024-09-18T02:00:00Z", 8.2)])
     assert import_openaq.main(args) == 1
     assert output.read_text(encoding="utf-8") == "existing data"
+
+
+
+@pytest.mark.parametrize("stage", ["write", "close"])
+def test_failed_output_can_be_retried(monkeypatch, cli, capsys, stage):
+    args, output = cli
+    fake_api(monkeypatch, STATION, [hourly("2024-09-18T02:00:00Z", 8.2)])
+    real_open = Path.open
+
+    class FailingOutput:
+        def __enter__(self):
+            self.stream = real_open(output, "x", encoding="utf-8")
+            return self
+
+        def write(self, sql):
+            if stage == "write":
+                self.stream.write(sql[:20])
+                raise OSError("simulated write failure")
+            return self.stream.write(sql)
+
+        def __exit__(self, *_):
+            self.stream.close()
+            if stage == "close":
+                raise OSError("simulated close failure")
+
+    def failing_open(path, *args, **kwargs):
+        if path == output:
+            return FailingOutput()
+        return real_open(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", failing_open)
+        assert import_openaq.main(args) == 1
+    assert f"simulated {stage} failure" in capsys.readouterr().err
+    assert not output.exists()
+    assert import_openaq.main(args) == 0
+    assert "INSERT INTO readings" in output.read_text(encoding="utf-8")

@@ -110,6 +110,19 @@ def prepare_import(location_id, sensor_id, start, end, api_key):
     return "\n".join(statements) + "\n", len(readings)
 
 
+def write_import(path, sql):
+    output = path.open("x", encoding="utf-8")
+    try:
+        with output:
+            output.write(sql)
+    except OSError:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--location", required=True, type=positive_id, help="OpenAQ location ID")
@@ -126,8 +139,7 @@ def main(argv=None):
 
     try:
         sql, count = prepare_import(args.location, args.sensor, args.start, args.end, api_key)
-        with args.output.open("x", encoding="utf-8") as output:
-            output.write(sql)
+        write_import(args.output, sql)
     except HTTPError as error:
         detail = " Check the API key." if error.code in {401, 403} else ""
         if error.code == 429:
