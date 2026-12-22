@@ -258,7 +258,7 @@ void fetchActivities().then(({ activities, source }) => {
     };
   }
 
-  const communityItems = selectCommunityItems(activities);
+  const communityItems = source === "live" ? selectCommunityItems(activities) : [];
   const communityLinks: LinkKioskPlacement[] = communityItems.map((activity, index) => ({
     dest: activityDestination(activity),
     slot: campus.communitySlots[index],
