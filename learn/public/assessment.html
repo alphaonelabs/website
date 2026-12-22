@@ -1,0 +1,261 @@
+{% extends "base.html" %}
+{% block title %}Assessment - Alpha One Labs{% endblock %}
+{% block meta_description %}View an assessment, download resources and submit your work.{% endblock %}
+{% block body_class %}min-h-screen flex flex-col bg-white text-gray-900 dark:bg-black dark:text-gray-100{% endblock %}
+{% block content %}
+<main class="flex-1 w-full">
+  <div class="max-w-3xl mx-auto px-4 md:px-6 py-10">
+    <a id="back-link" href="/dashboard" class="inline-flex items-center text-sm font-semibold text-teal-700 dark:text-teal-300 hover:underline mb-6">
+      <i class="fas fa-arrow-left mr-2"></i>Back
+    </a>
+    <div id="page-error" class="hidden mb-6 p-4 rounded-lg border border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-900/30 text-red-700 dark:text-red-300 text-sm" role="alert"></div>
+    <div id="app"><div class="animate-pulse h-40 rounded-xl bg-gray-100 dark:bg-gray-800"></div></div>
+  </div>
+</main>
+
+<script>
+(function () {
+  const token = localStorage.getItem('edu_token');
+  const id = new URLSearchParams(location.search).get('id');
+  const app = document.getElementById('app');
+  const errBox = document.getElementById('page-error');
+  const INPUT = 'w-full rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-900 px-3 py-2 text-sm';
+  const BTN = 'bg-teal-600 hover:bg-teal-700 text-white font-medium py-2 px-5 rounded disabled:opacity-60';
+  let a = null, subs = [], questions = [];
+
+  function esc(v) {
+    return String(v === undefined || v === null ? '' : v)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+  function showError(m) { errBox.textContent = m; errBox.classList.remove('hidden'); }
+  function clearError() { errBox.classList.add('hidden'); }
+  function parseUtc(s) {
+    if (!s) return null;
+    const d = new Date(String(s).replace(' ', 'T') + (/[zZ]|[+-]\d\d:?\d\d$/.test(String(s)) ? '' : 'Z'));
+    return isNaN(d.getTime()) ? null : d;
+  }
+  function when(s) { const d = parseUtc(s); return d ? d.toLocaleString() : (s || ''); }
+
+  async function api(path, opts) {
+    opts = opts || {};
+    const headers = { Authorization: 'Bearer ' + token };
+    if (opts.body) headers['Content-Type'] = 'application/json';
+    const res = await fetch(path, Object.assign({}, opts, { headers: headers }));
+    let body = {};
+    try { body = await res.json(); } catch (e) { /* no json */ }
+    if (!res.ok) throw new Error(body.error || 'Request failed (' + res.status + ')');
+    return body;
+  }
+
+  async function download(url, name) {
+    const res = await fetch(url, { headers: { Authorization: 'Bearer ' + token } });
+    if (!res.ok) {
+      let m = 'Download failed';
+      try { m = (await res.json()).error || m; } catch (e) { /* ignore */ }
+      throw new Error(m);
+    }
+    const href = URL.createObjectURL(await res.blob());
+    const link = document.createElement('a');
+    link.href = href; link.download = name;
+    document.body.appendChild(link); link.click(); link.remove();
+    setTimeout(function () { URL.revokeObjectURL(href); }, 1000);
+  }
+
+  function readAsDataUrl(file) {
+    return new Promise(function (resolve, reject) {
+      const r = new FileReader();
+      r.onload = function () { resolve(String(r.result)); };
+      r.onerror = function () { reject(new Error('Could not read the file')); };
+      r.readAsDataURL(file);
+    });
+  }
+
+  // ---------- rendering ----------
+  function submissionHtml(s) {
+    let status;
+    if (s.status === 'submitted') {
+      status = '<span class="text-amber-600 dark:text-amber-400 font-semibold">Awaiting grade</span>';
+    } else if (s.status === 'returned') {
+      status = '<span class="text-purple-600 dark:text-purple-400 font-semibold">Returned for revision</span>';
+    } else {
+      status = (s.passed
+        ? '<span class="text-green-600 dark:text-green-400 font-semibold">Passed</span>'
+        : '<span class="text-red-600 dark:text-red-400 font-semibold">Not passed</span>') +
+        ' &middot; ' + s.score + '/' + s.max_score + ' (' + s.percent + '%)';
+    }
+    return '<li class="rounded-lg border border-gray-200 dark:border-gray-700 p-3 text-sm">' +
+      '<div class="flex flex-wrap justify-between gap-2"><span class="font-semibold">Attempt ' + s.attempt_no +
+      (s.is_resubmission ? ' <span class="text-xs text-gray-500">(resubmission)</span>' : '') +
+      (s.is_late ? ' <span class="text-xs text-red-600">(late)</span>' : '') + '</span>' +
+      '<span class="text-gray-500 dark:text-gray-400">' + esc(when(s.submitted_at)) + '</span></div>' +
+      '<div class="mt-1">' + status + '</div>' +
+      (s.has_file ? '<button type="button" data-act="dl-sub" data-sid="' + esc(s.id) + '" data-name="' + esc(s.file_name) +
+        '" class="mt-1 text-teal-700 dark:text-teal-300 hover:underline"><i class="fas fa-download mr-1"></i>' + esc(s.file_name) + '</button>' : '') +
+      (s.feedback ? '<p class="mt-2 whitespace-pre-wrap text-gray-700 dark:text-gray-300"><strong>Feedback:</strong> ' + esc(s.feedback) + '</p>' : '') +
+      '</li>';
+  }
+
+  function formHtml() {
+    if (a.kind === 'quiz') {
+      if (!questions.length) return '<p class="text-sm text-gray-500">This quiz has no questions yet.</p>';
+      return '<form id="submit-form" class="space-y-5" novalidate>' + questions.map(function (q, i) {
+        const name = 'q-' + esc(q.id);
+        const labelId = 'ql-' + esc(q.id);
+        const opts = (q.options || []).map(function (o) {
+          return '<label class="flex items-center gap-2 text-sm py-0.5"><input type="radio" name="' + name + '" value="' + esc(o) + '">' + esc(o) + '</label>';
+        }).join('');
+        return '<fieldset><legend id="' + labelId + '" class="font-medium mb-2">' + (i + 1) + '. ' + esc(q.prompt) + '</legend>' +
+          (opts || '<input type="text" name="' + name + '" aria-labelledby="' + labelId + '" class="' + INPUT + '" placeholder="Your answer">') + '</fieldset>';
+      }).join('') + '<p id="form-status" class="text-sm text-red-600 dark:text-red-400" role="status" aria-live="polite"></p>' +
+        '<button type="submit" class="' + BTN + '">Submit answers</button></form>';
+    }
+    const types = a.allowed_file_types || [];
+    return '<form id="submit-form" class="space-y-4" novalidate>' +
+      '<div><label class="block text-sm font-medium mb-1" for="f-file">Your solution (' + esc(types.join(', ')) + ', max 8 MB)</label>' +
+      '<input id="f-file" type="file" accept="' + types.map(function (t) { return '.' + t; }).join(',') + '" class="text-sm"></div>' +
+      '<div><label class="block text-sm font-medium mb-1" for="f-notes">Notes for your instructor (optional)</label>' +
+      '<textarea id="f-notes" rows="3" maxlength="2000" class="' + INPUT + '"></textarea></div>' +
+      '<p id="form-status" class="text-sm text-red-600 dark:text-red-400" role="status" aria-live="polite"></p>' +
+      '<button type="submit" class="' + BTN + '">Submit</button></form>';
+  }
+
+  function render() {
+    const passed = subs.some(function (s) { return s.status === 'graded' && s.passed; });
+    const pending = subs.some(function (s) { return s.status === 'submitted'; });
+    const used = subs.filter(function (s) { return s.status !== 'returned'; }).length;  // returned work is free to revise
+    const left = a.max_attempts === 0 ? Infinity : a.max_attempts - used;
+    const returned = subs.length > 0 && subs[0].status === 'returned';                // newest first
+    const due = parseUtc(a.due_at);
+    const overdue = due && Date.now() > due.getTime();
+
+    let panel;
+    if (passed) {
+      panel = '<p class="text-green-700 dark:text-green-400 font-semibold">You passed this assessment.</p>';
+    } else if (pending) {
+      panel = '<p class="text-amber-700 dark:text-amber-400">Your submission is waiting to be graded. You will get a notification when it is done.</p>';
+    } else if (!returned && left <= 0) {
+      panel = '<p class="text-red-600 dark:text-red-400">You have used all attempts. Contact your instructor.</p>';
+    } else {
+      panel = (returned
+        ? '<p class="mb-3 text-sm text-purple-700 dark:text-purple-300">Your instructor returned your last submission. Read the feedback below and submit a corrected version. This does not use up an attempt.</p>'
+        : '') +
+        (overdue ? '<p class="mb-3 text-sm text-red-600 dark:text-red-400">The deadline has passed. Late work is accepted but flagged as late.</p>' : '') +
+        formHtml();
+    }
+
+    const files = (a.resources || []).map(function (r) {
+      const kb = Math.max(1, Math.round((r.size_bytes || 0) / 1024)) + ' KB';
+      return '<li><button type="button" data-act="dl-res" data-rid="' + esc(r.id) + '" data-name="' + esc(r.file_name) +
+        '" class="text-teal-700 dark:text-teal-300 hover:underline text-left"><i class="fas fa-download mr-1.5"></i>' +
+        esc(r.file_name) + ' <span class="text-xs text-gray-400">(' + kb + ')</span></button></li>';
+    }).join('');
+
+    app.innerHTML =
+      '<h1 class="text-3xl font-extrabold mb-1">' + esc(a.title) + '</h1>' +
+      '<p class="text-xs text-gray-500 dark:text-gray-400 mb-4">' + (a.is_mandatory ? 'Mandatory' : 'Optional') +
+        ' &middot; Pass mark ' + a.pass_mark + '%' +
+        (a.max_score ? ' &middot; Max ' + a.max_score + ' marks' : '') +
+        ' &middot; ' + (a.max_attempts === 0 ? 'Unlimited attempts' : used + ' of ' + a.max_attempts + ' attempts used') +
+        ' &middot; Due: ' + (a.due_at ? esc(when(a.due_at)) : 'No deadline') + '</p>' +
+      (a.description ? '<p class="whitespace-pre-wrap text-sm mb-4">' + esc(a.description) + '</p>' : '') +
+      (files ? '<h2 class="font-bold mb-2">Resources</h2><ul class="space-y-1 mb-6 text-sm">' + files + '</ul>' : '') +
+      '<section class="rounded-xl border border-gray-200 dark:border-gray-700 p-5 mb-6">' + panel + '</section>' +
+      '<h2 class="font-bold mb-2">Your submissions</h2><ul class="space-y-2">' +
+      (subs.map(submissionHtml).join('') || '<li class="text-sm text-gray-500">Nothing submitted yet.</li>') + '</ul>';
+  }
+
+  // ---------- data ----------
+ async function load() {
+  const body = await api('/api/assessments/' + encodeURIComponent(id));
+  a = body.assessment;
+  if (body.can_manage) {   // hosts and admins review work in the grading dashboard
+    location.replace('/grading?activity=' + encodeURIComponent(a.activity_id) + '&assessment=' + encodeURIComponent(a.id));
+    return;
+  }
+  document.getElementById('back-link').href = '/assessments?activity=' + encodeURIComponent(a.activity_id);
+  subs = (await api('/api/assessments/' + encodeURIComponent(id) + '/submissions')).submissions || [];
+  questions = a.kind === 'quiz' && a.quiz_id
+    ? ((await api('/api/quizzes/' + encodeURIComponent(a.quiz_id) + '/questions')).questions || [])
+    : [];
+  render();
+}
+
+  // ---------- events ----------
+  
+app.addEventListener('click', async function (e) {
+  const b = e.target.closest('[data-act]');
+  if (!b) return;
+  clearError();
+  try {
+    if (b.dataset.act === 'reload') {
+      location.reload();
+      return;
+    } else if (b.dataset.act === 'dl-res') {
+      await download('/api/assessments/' + encodeURIComponent(id) + '/resources/' + encodeURIComponent(b.dataset.rid), b.dataset.name);
+    } else if (b.dataset.act === 'dl-sub') {
+      await download('/api/assessments/' + encodeURIComponent(id) + '/submissions/' + encodeURIComponent(b.dataset.sid) + '/file', b.dataset.name);
+    }
+  } catch (err) { showError(err.message); }
+});
+
+app.addEventListener('submit', async function (e) {
+  e.preventDefault();
+  clearError();
+  const status = document.getElementById('form-status');
+  const btn = e.target.querySelector('button[type="submit"]');
+  let body;
+  try {
+    if (a.kind === 'quiz') {
+      const answers = {};
+      questions.forEach(function (q) {
+        const field = e.target.querySelector('input[type="radio"][name="q-' + q.id + '"]:checked') ||
+                      e.target.querySelector('input[type="text"][name="q-' + q.id + '"]');
+        answers[q.id] = field ? field.value : '';
+      });
+      if (Object.keys(answers).every(function (k) { return !answers[k]; })) {
+        status.textContent = 'Answer at least one question.';
+        return;
+      }
+      body = { answers: answers };
+    } else {
+      const f = document.getElementById('f-file').files[0];
+      if (!f) { status.textContent = 'Choose a file first.'; return; }
+      if (f.size > 8 * 1024 * 1024) { status.textContent = 'File must be 8 MB or smaller.'; return; }
+      body = { file_name: f.name, file_data: await readAsDataUrl(f), notes: document.getElementById('f-notes').value };
+    }
+
+    btn.disabled = true;
+    status.textContent = 'Submitting…';
+    await api('/api/assessments/' + encodeURIComponent(id) + '/submissions', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    });
+  } catch (err) {
+    status.textContent = err.message;
+    btn.disabled = false;
+    return;
+  }
+
+  try {
+    await load();
+  } catch (err) {
+    app.innerHTML = '<div class="rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-900/20 p-5 text-sm">' +
+      '<p class="font-semibold mb-2">Your submission was received.</p>' +
+      '<p class="mb-3">We could not refresh this page (' + esc(err.message) + '). Reload to see its status.</p>' +
+      '<button type="button" data-act="reload" class="' + BTN + '">Reload</button></div>';
+  }
+});
+
+  // ---------- init ----------
+  (async function init() {
+    if (!token) {
+      sessionStorage.setItem('post_login_redirect', '/assessment' + location.search);
+      location.href = '/login';
+      return;
+    }
+    if (!id) { showError('No assessment was specified.'); app.textContent = ''; return; }
+    try { await load(); } catch (err) { showError(err.message); app.textContent = ''; }
+  })();
+})();
+</script>
+{% endblock %}
