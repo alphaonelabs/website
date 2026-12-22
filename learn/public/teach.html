@@ -171,6 +171,7 @@
                             <input id="a-tags" type="text" placeholder="Python, Beginners, Data Science" 
                                 class="w-full px-4 py-2.5 border border-gray-300 dark:border-gray-600 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500 dark:bg-gray-700 dark:text-white text-sm" />
                         </div>
+                        <div id="a-type-config" class="space-y-4"></div>
 
                         <div id="act-err" class="hidden p-3 bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-800 rounded-lg text-red-700 dark:text-red-300 text-sm"></div>
                         <div id="act-ok" class="hidden p-3 bg-gray-50 dark:bg-gray-900/30 border border-gray-200 dark:border-gray-800 rounded-lg text-gray-700 dark:text-gray-300 text-sm"></div>
@@ -266,6 +267,7 @@
 
         </div>
     </main>
+    <script src="/js/activity-types.js"></script>
 <script>
       const API = '';
 const token = localStorage.getItem('edu_token');
@@ -427,6 +429,17 @@ function renderActivityList() {
     }).join('');
 }
 
+// Type-specific fields
+const typeSelect = document.getElementById('a-type');
+const typeBox = document.getElementById('a-type-config');
+function showTypeFields() {
+    return ActivityTypes.renderInputs(typeBox, typeSelect.value).catch(err => showMsg('act-err', err.message, true));
+}
+typeSelect.addEventListener('change', showTypeFields);
+ActivityTypes.load().then(types => {
+    typeSelect.replaceChildren(...Object.entries(types).map(([value, t]) => new Option(t.label, value)));
+    return showTypeFields();
+}).catch(err => showMsg('act-err', err.message, true));
 // Form: Create Activity
 document.getElementById('form-activity').addEventListener('submit', async e => {
     e.preventDefault();
@@ -453,7 +466,8 @@ document.getElementById('form-activity').addEventListener('submit', async e => {
                 type: document.getElementById('a-type').value,
                 format: document.getElementById('a-format').value,
                 schedule_type: document.getElementById('a-schedule').value,
-                tags
+                tags,
+                type_config: ActivityTypes.collect(typeBox)
             })
         });
 
@@ -462,6 +476,7 @@ document.getElementById('form-activity').addEventListener('submit', async e => {
 
         showMsg('act-ok', `Activity created: ${data.data.title}`, false);
         e.target.reset();
+        await showTypeFields();;
         await loadHostedActivities();
     } catch (err) {
         showMsg('act-err', err.message, true);
