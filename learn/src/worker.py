@@ -5000,6 +5000,7 @@ BLOG_RECORD_MODELS = {"web.BlogPost"}
 
 STATIC_CLEAN_ROUTES = {
     "/activity": "/activity.html",
+    "/practice-labs": "/practice-labs.html",
     "/edit-activity": "/edit-activity.html",
     "/classes-map": "/classes-map.html",
     "/requests": "/requests.html",
