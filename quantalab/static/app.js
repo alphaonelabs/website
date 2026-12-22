@@ -1260,7 +1260,7 @@ function drawRateGauge(cx, cy, rate) {
 // ── AI Mentor Chat ────────────────────────────────────────────────────────
 
 async function sendMessage(text) {
-  if (!text.trim()) return;
+  if (sendBtn.disabled || !text.trim()) return;
   chatInput.value = '';
   appendMessage('user', text);
 
