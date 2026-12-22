@@ -147,6 +147,41 @@ Frontend Server will start at:
 ```bash
 http://localhost:3000
 ```
+
+### Service worker and offline shell
+
+Learn registers `public/service-worker.js` at the Learn origin with `/` scope.
+The worker uses versioned `learn-app-shell-*` and
+`learn-app-shell-navigation-*` caches. The shell cache contains a small,
+explicit set of same-origin static assets and the offline fallback page.
+Static shell assets use cache-first behavior. Allowlisted navigations use
+network-first behavior. The navigation cache stores successful, non-redirected
+same-origin responses with an explicit `Cache-Control: public` directive and
+honors `private` and `no-store`. It retains query parameters and holds up to 20
+entries. If the network fails and the navigation cache misses or cannot be
+read, the worker tries the installed `offline.html` page. API, admin, media, and
+referral requests and requests with an `Authorization` header bypass these
+caches.
+
+Installation is atomic for the explicit shell assets: a failed fetch or cache
+write rejects installation, so an incomplete new worker does not activate over
+the previous working version. Cache read/write failures during normal fetches
+are logged and do not discard a successful network response. The worker removes
+older `learn-app-shell-*` caches during activation. Browser update failures are
+logged and do not block normal online page loading. The manifest and install
+icons are maintained separately by issue #1130 and PR #1197.
+
+For local manual validation, serve `public/` over a local HTTP server (service
+workers do not run from `file://` URLs), open a public page in a browser, and
+use DevTools Application > Service Workers and Network > Offline to verify
+cached navigation and the fallback page. The repository currently has no
+browser-test framework; the focused service-worker lifecycle test can be run
+with:
+
+```bash
+node --test learn/tests/test_service_worker.mjs
+```
+
 ## API Endpoints
 
 ### Authentication
