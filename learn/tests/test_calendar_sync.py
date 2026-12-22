@@ -302,6 +302,8 @@ class TestUserCalendarFeed:
         assert resp.status == 200
         assert "text/calendar" in resp.headers["Content-Type"]
         assert 'filename="my_schedule.ics"' in resp.headers["Content-Disposition"]
+        assert resp.headers.get("Cache-Control") == "private, no-store"
+        assert resp.headers.get("Vary") == "Authorization"
         assert "X-WR-CALNAME:My Alpha One Labs Schedule" in resp.body
         # Enrolled session
         assert "SUMMARY:Web Development 101: Week 1 Live Lab" in resp.body
@@ -321,6 +323,8 @@ class TestUserCalendarFeed:
         )
         resp = await worker.api_user_calendar_ics(req, env)
         assert resp.status == 200
+        assert resp.headers.get("Cache-Control") == "private, no-store"
+        assert resp.headers.get("Vary") == "Authorization"
         assert "BEGIN:VCALENDAR" in resp.body
 
 
