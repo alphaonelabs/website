@@ -189,8 +189,10 @@ window.addEventListener("storage", (event) => {
 
 // ── Real activities from learn.alphaonelabs.com ──────────────────────────
 void fetchActivities().then(({ activities, source }) => {
-  const { hall, study, hallHiddenCount } = selectForCampus(activities);
+  const { hall, study, hallHiddenCount: cappedHallCount } = selectForCampus(activities);
   const hallLayout = layoutRows(hall, campus.hallRows);
+  const selectedHallCount = hall.reduce((count, group) => count + group.items.length, 0);
+  const hallHiddenCount = cappedHallCount + selectedHallCount - hallLayout.kiosks.length;
   const studyLayout = layoutRows(study.length ? [{ label: "Live study groups", items: study }] : [], campus.studyRows);
 
   const teachLinks: LinkKioskPlacement[] = [
@@ -260,7 +262,7 @@ void fetchActivities().then(({ activities, source }) => {
 
   const communityItems = source === "live" ? selectCommunityItems(activities) : [];
   const communityLinks: LinkKioskPlacement[] = communityItems.map((activity, index) => ({
-    dest: activityDestination(activity),
+    dest: { ...activityDestination(activity), id: `community:activity:${activity.id}` },
     slot: campus.communitySlots[index],
     eyebrow: "COMMUNITY · STUDY GROUP",
     footer: activity.hostName ? `By ${activity.hostName}`.slice(0, 26) : "Learn community",
