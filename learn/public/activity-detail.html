@@ -134,7 +134,7 @@
               <a id="act-classroom-link" href="/classroom_poc" class="a1-btn a1-btn--dark">
                 <i class="fas fa-door-open" aria-hidden="true"></i>Enter virtual classroom
               </a>
-              <a href="/whiteboard" class="a1-btn">
+              <a id="act-whiteboard-link" href="/whiteboard" class="a1-btn">
                 <i class="fas fa-chalkboard" aria-hidden="true"></i>Whiteboard
               </a>
             </div>
@@ -176,8 +176,8 @@
                 <h2>Prerequisites</h2>
                 <p id="act-prerequisites" class="whitespace-pre-wrap"></p>
               </div>
-              <div id="type-details"></div>
-              <div id="course-quizzes"></div>
+              <div id="act-type-details"></div>
+              <div id="act-video"></div>
               <div id="act-tags" class="flex flex-wrap gap-2"></div>
             </div>
           </div>
@@ -334,12 +334,18 @@
       img.onerror = function () { this.onerror = null; this.src = '/images/logo.png'; };
     });
 
+    const courseRoomId = a.slug || a.id || 'general';
+    const courseTitle = a.title || 'Course Classroom';
     const classroomLink = document.getElementById('act-classroom-link');
     if (classroomLink) {
-      classroomLink.href = '/classroom_poc?autojoin=1&room=' + encodeURIComponent(a.slug || a.id || 'lobby');
+      classroomLink.href = '/classroom_poc?autojoin=1&room=' + encodeURIComponent(courseRoomId) + '&title=' + encodeURIComponent(courseTitle) + (data.is_host ? '&role=instructor' : '');
       classroomLink.addEventListener('click', () => {
         sessionStorage.setItem('classroom_return_url', window.location.pathname + window.location.search);
       });
+    }
+    const whiteboardLink = document.getElementById('act-whiteboard-link');
+    if (whiteboardLink) {
+      whiteboardLink.href = '/whiteboard?room=' + encodeURIComponent(courseRoomId);
     }
 
     const isLive = a.format === 'live';
@@ -382,8 +388,12 @@
       : '';
 
     document.getElementById('act-tags').innerHTML = (a.tags || []).map(t => '<span class="a1-tag">' + esc(t) + '</span>').join('');
-    ActivityTypes.renderDetail(document.getElementById('type-details'), a).catch(console.error);
-    ActivityTypes.renderQuizzes(document.getElementById('course-quizzes'), a).catch(console.error);
+    ActivityTypes.renderDetail(
+      document.getElementById('act-type-details'),
+      a
+    ).catch(err => console.error('Could not show activity details:', err));
+
+    renderSessions(data);
     renderSessions(data);
     renderAction(data);
     loadActivityContacts(data);
@@ -423,8 +433,8 @@
       return;
     }
     sessCard.classList.remove('hidden');
-    const icsUrl = `/api/activities/${encodeURIComponent(data.activity.slug || data.activity.id)}/calendar.ics` + (token ? `?token=${encodeURIComponent(token)}` : '');
 
+    const icsUrl = `/api/activities/${encodeURIComponent(data.slug || data.id)}/calendar.ics` + (token ? `?token=${encodeURIComponent(token)}` : '');
     const icsBtn = document.getElementById('btn-export-ics');
     if (icsBtn) {
       icsBtn.href = icsUrl;
@@ -433,8 +443,8 @@
     const firstSession = data.sessions[0];
     const gcalBtn = document.getElementById('btn-google-calendar');
     if (gcalBtn && firstSession) {
-      const gcalTitle = `${data.activity.title || 'Activity'} - ${firstSession.title || 'Session'}`;
-      const gcalDetails = `${data.activity.description ? data.activity.description.slice(0, 300) : ''}\n\nView on Alpha One Labs: ${window.location.origin}/activity/${encodeURIComponent(data.activity.slug || data.activity.id)}`;
+      const gcalTitle = `${data.title || 'Activity'} - ${firstSession.title || 'Session'}`;
+      const gcalDetails = `${data.description ? data.description.slice(0, 300) : ''}\n\nView on Alpha One Labs: ${window.location.origin}/activity/${encodeURIComponent(data.slug || data.id)}`;
       const gcalLoc = firstSession.location || 'Alpha One Labs';
       gcalBtn.href = formatGoogleCalendarUrl(gcalTitle, firstSession.start_time, firstSession.end_time, gcalDetails, gcalLoc);
     }
@@ -442,10 +452,10 @@
     ul.innerHTML = data.sessions.map(s => {
       const locked = !data.is_enrolled && !data.is_host;
       const sessionGcalUrl = s.start_time ? formatGoogleCalendarUrl(
-        `${data.activity.title || 'Activity'} - ${s.title || 'Session'}`,
+        `${data.title || 'Activity'} - ${s.title || 'Session'}`,
         s.start_time,
         s.end_time,
-        `${s.description || (data.activity.description ? data.activity.description.slice(0, 200) : '')}\n\n${window.location.origin}/activity/${encodeURIComponent(data.activity.slug || data.activity.id)}`,
+        `${s.description || (data.description ? data.description.slice(0, 200) : '')}\n\n${window.location.origin}/activity/${encodeURIComponent(data.slug || data.id)}`,
         locked ? '' : (s.location || '')
       ) : '';
 
@@ -578,7 +588,7 @@
       document.getElementById('member-card').classList.remove('hidden');
       const enr = data.enrollment || {};
       document.getElementById('enr-details').innerHTML = '<span class="a1-tag">' + esc(enr.status || 'active') + '</span><span>You have full access to session details.</span>';
-      action.innerHTML = '<div class="ad-actions"><span class="a1-tag a1-tag--gold"><i class="fas fa-check" aria-hidden="true"></i>Joined</span>' + (data.is_completed ? '<span class="a1-tag">Completed</span>' : '<button onclick="markComplete()" class="a1-btn"><i class="fas fa-check" aria-hidden="true"></i>' + (a.type === 'video' ? 'Mark watched' : 'Mark complete') + '</button>') + '</div>';
+      action.innerHTML = '<div class="ad-actions"><span class="a1-tag a1-tag--gold"><i class="fas fa-check" aria-hidden="true"></i>Joined</span>' + (data.is_completed ? '<span class="a1-tag">Completed</span>' : '<button onclick="markComplete()" class="a1-btn"><i class="fas fa-check" aria-hidden="true"></i>Mark complete</button>') + '</div>';
       welcome.textContent = 'You are participating in this activity. Session locations and details are visible above.';
       return;
     }

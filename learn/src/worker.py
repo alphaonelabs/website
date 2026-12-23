@@ -2444,6 +2444,23 @@ async def _read_type_config(row, enc: str, full_access: bool) -> dict:
     return {f["key"]: stored[f["key"]] for f in schema["fields"]
             if f["key"] in stored and (full_access or not f["private"])}
 
+async def _with_type_config_column(env, run):
+    """Run a write; if activities.type_config is missing, add it and retry once."""
+    try:
+        return await run()
+    except Exception as exc:
+        message = str(exc)
+        if "type_config" not in message or "column" not in message:
+            raise
+        try:
+            await env.DB.prepare(
+                "ALTER TABLE activities ADD COLUMN type_config TEXT"
+            ).run()
+        except Exception as alter_exc:
+            if "duplicate column" not in str(alter_exc).lower():
+                raise
+        return await run()
+
 
 async def api_create_activity(req, env):
     user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
@@ -2486,9 +2503,15 @@ async def api_create_activity(req, env):
         if type_config:
             columns.append("type_config")
             values.append(await encrypt_aes(json.dumps(type_config), enc))
-        await env.DB.prepare(
-            f"INSERT INTO activities ({','.join(columns)}) VALUES ({','.join('?' * len(columns))})"
-        ).bind(*values).run()
+        sql = (
+            f"INSERT INTO activities ({','.join(columns)}) "
+            f"VALUES ({','.join('?' * len(columns))})"
+        )
+
+        await _with_type_config_column(
+            env,
+            lambda: env.DB.prepare(sql).bind(*values).run()
+        )
     except Exception as e:
         await capture_exception(e, req, env, "api_create_activity.insert_activity")
         return err("Failed to create activity — please try again", 500)
@@ -2861,7 +2884,10 @@ async def api_update_activity(activity_ref: str, req, env):
             )
 
     try:
-        await env.DB.batch(stmts)  # one transaction: the edit and the tag changes apply together
+        await _with_type_config_column(
+          env,
+          lambda: env.DB.batch(stmts)
+        )
     except Exception as exc:
         await capture_exception(exc, req, env, "api_update_activity.save")
         return err("Could not update activity — please try again", 500)
