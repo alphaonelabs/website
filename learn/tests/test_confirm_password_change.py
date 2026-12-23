@@ -105,6 +105,7 @@ class TestRateLimit:
     async def test_a_request_without_a_client_ip_is_refused(self):
         db = RecordingDB()
         req = MockRequest(method="POST", url="http://localhost/api/confirm-password-change", body='{"token": "abc"}')
+        req.headers.pop("CF-Connecting-IP", None)
         r = await worker.api_confirm_password_change(req, make_env(db=db))
         assert r.status == 429
         assert db.prepared == []
