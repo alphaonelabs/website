@@ -1,5 +1,11 @@
 wrangler.toml
 .assetsignore
+package.json
+package-lock.json
+node_modules
+landing.jsx
+tailwind.input.css
+tailwind.config.js
 .gitignore
 .github
 README.md

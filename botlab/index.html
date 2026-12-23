@@ -235,10 +235,8 @@
 
   <a1-footer source="botlab"></a1-footer>
 
-  <!-- Rebuild landing.js from landing.jsx:
-       npx esbuild landing.jsx --outfile=landing.js --jsx=transform --jsx-factory=React.createElement --jsx-fragment=React.Fragment --minify
-       Rebuild tailwind.css from tailwind.input.css:
-       npx tailwindcss@3.4.17 -c tailwind.config.js -i tailwind.input.css -o tailwind.css --minify -->
+  <!-- Rebuild landing.js and tailwind.css, then commit both generated files:
+       npm ci && npm run build -->
   <script src="landing.js"></script>
 </body>
 </html>
