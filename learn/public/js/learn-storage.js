@@ -151,8 +151,8 @@ function transactionResult(transaction, requestPromise) {
       if (requestError) reject(requestError);
       else resolve(result);
     };
-    transaction.onerror = () => {
-      reject(transaction.error || requestError || new Error("IndexedDB transaction failed."));
+    transaction.onerror = (event) => {
+      reject(event.target.error || transaction.error || requestError || new Error("IndexedDB transaction failed."));
     };
     transaction.onabort = () => {
       reject(transaction.error || requestError || new Error("IndexedDB transaction aborted."));

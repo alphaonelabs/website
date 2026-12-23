@@ -19,7 +19,9 @@ function freshIndexedDB() {
 async function deleteDatabase() {
   await new Promise((resolve, reject) => {
     const request = freshIndexedDB().deleteDatabase(LEARN_DATABASE_NAME);
-    request.onsuccess = request.onerror = request.onblocked = () => resolve();
+    request.onsuccess = () => resolve();
+    request.onerror = () => reject(request.error);
+    request.onblocked = () => reject(new Error("Test IndexedDB cleanup is blocked by an open connection."));
   });
 }
 
@@ -142,6 +144,30 @@ test("classifies quota failures and transaction failures", async () => {
   storage.database.transaction = originalTransaction;
   await assert.rejects(storage.get("missing", "unknown"), StorageTransactionError);
   storage.close();
+});
+
+test("preserves the cause of a write rejected by an active transaction", async () => {
+  const storage = await openLearnStorage({
+    indexedDB,
+    version: 2,
+    migrations: [{
+      version: 2,
+      migrate(database) {
+        const store = database.createObjectStore("unique-meta", { keyPath: "key" });
+        store.createIndex("unique-value", "value", { unique: true });
+      },
+    }],
+  });
+  try {
+    await storage.put({ key: "first", value: "unique" }, "unique-meta");
+    await assert.rejects(
+      storage.put({ key: "second", value: "unique" }, "unique-meta"),
+      (error) => error instanceof StorageTransactionError && error.cause?.name === "ConstraintError",
+    );
+    assert.deepEqual(await storage.list("unique-meta"), [{ key: "first", value: "unique" }]);
+  } finally {
+    storage.close();
+  }
 });
 
 test("rejects credential-like metadata and never writes it", async () => {
