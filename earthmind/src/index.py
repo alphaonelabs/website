@@ -5,6 +5,7 @@ Handles all HTTP routing for the environmental monitoring platform.
 """
 
 import json
+import math
 from urllib.parse import urlparse, parse_qs
 
 from workers import WorkerEntrypoint, Response
@@ -555,7 +556,7 @@ def _first(params: dict, key: str):
 
 
 def _parse_limit(params: dict, default: int):
-    """Return a limit capped at 1000, or a 400 response when the value is not an integer."""
+    """Return a limit capped at 1000, or a 400 response when the value is invalid."""
     raw = _first(params, "limit")
     if raw is None or raw == "":
         return default, None
@@ -563,6 +564,8 @@ def _parse_limit(params: dict, default: int):
         value = int(raw)
     except (TypeError, ValueError):
         return None, _error("'limit' must be an integer")
+    if value < 0:
+        return None, _error("'limit' must be a non-negative integer")
     return min(value, 1000), None
 
 
@@ -572,9 +575,12 @@ def _parse_float(params: dict, key: str, default: float):
     if raw is None or raw == "":
         return default, None
     try:
-        return float(raw), None
+        value = float(raw)
     except (TypeError, ValueError):
         return None, _error(f"'{key}' must be a number")
+    if not math.isfinite(value):
+        return None, _error(f"'{key}' must be a number")
+    return value, None
 
 
 def _rows_to_list(result) -> list[dict]:
