@@ -64,12 +64,18 @@ cd alphaonelabs-virtual-robotics-playground
 # 3. Add upstream remote
 git remote add upstream https://github.com/alphaonelabs/alphaonelabs-virtual-robotics-playground.git
 
-# 4. (Optional) Start local server
+# 4. Rebuild generated landing-page assets
+# landing.jsx is the source. landing.js and tailwind.css are generated.
+npm ci
+npm run build
+
+# 5. (Optional) Start local server
 python3 -m http.server 8000
 
-# 5. Open in browser
+# 6. Open in browser
 # Direct: Open index.html in your browser
 # Server: Visit http://localhost:8000
+# Preview only after the rebuild, so the page loads the new landing.js and tailwind.css.
 ```
 
 ---
@@ -89,9 +95,11 @@ git checkout -b feature/your-feature-name
 
 ### **Step 2: Make Your Changes**
 
-- Edit `index.html` for landing page changes
+- Edit `landing.jsx` for landing-page behavior, and `tailwind.input.css` or `tailwind.config.js` for landing-page styles
+- After those edits, run `npm run build` and commit the regenerated `landing.js` and `tailwind.css`
+- Edit `index.html` only for landing-page markup that is not generated
 - Edit `home.html` for simulator changes
-- Test thoroughly in multiple browsers
+- Preview `index.html` only after the rebuild, then test thoroughly in multiple browsers
 
 ### **Step 3: Test Your Changes**
 

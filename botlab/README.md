@@ -17,14 +17,23 @@ A browser-based virtual robotics simulation environment for building, configurin
 
 ## 🛠️ Getting Started
 
-No build tools or server required — just open the files directly in your browser.
+The simulator pages can be opened directly. The landing page loads generated files, so rebuild those files after changing their source.
 
 1. **Clone the repository:**
    ```bash
-   git clone https://github.com/alphaonelabs/alphaonelabs-virtual-robotics-playground.git
+   git clone https://github.com/alphaonelabs/website.git
+   cd website/botlab
    ```
-2. Open `index.html` in any modern web browser to view the landing page.
-3. Click **Enter System** to launch the interactive playground (`home.html`).
+2. `landing.jsx` is the landing-page source. `landing.js` is generated from it. `tailwind.css` is generated from `tailwind.input.css` and `tailwind.config.js`.
+3. Rebuild the generated assets before previewing the landing page:
+   ```bash
+   npm ci
+   npm run build
+   ```
+4. Open `index.html`, or serve this folder and visit the landing page, so the browser loads the newly generated `landing.js` and `tailwind.css`.
+5. Click **Enter System** to launch the interactive playground (`home.html`).
+
+Do not preview `index.html` after editing `landing.jsx` or the Tailwind sources until you have run `npm run build`. The page does not compile those sources in the browser.
 
 ---
 
@@ -78,8 +87,8 @@ The **Parts** section shows all currently attached components, and **Blocks** di
 ## 🎨 Tech Stack
 
 - **Pure HTML5/CSS3/JavaScript** — No frameworks required for the simulator
-- **React 18** — Landing page animations (CDN)
-- **Tailwind CSS** — Utility-first styling (CDN)
+- **React 18** — Landing page animations (pinned CDN)
+- **Tailwind CSS** — Prebuilt `tailwind.css` generated from the landing-page sources
 - **GSAP 3.12** — Smooth scroll animations (CDN)
 - **Canvas API** — Real-time 2D graphics rendering
 

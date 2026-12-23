@@ -58,9 +58,6 @@ jobs:
     defaults:
       run:
         working-directory: ${{ matrix.project }}
-    env:
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -85,6 +82,9 @@ jobs:
           if jq -e '.scripts.build' package.json >/dev/null; then npm run build; fi
 
       - name: Deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           args=()
           # learn's domains (learn., apex, www) are attached in Cloudflare; leave them alone.
@@ -98,6 +98,7 @@ jobs:
         # otherwise outlive the deploy, so drop the main pages for this site.
         env:
           ZONE_ID: 6f9d9bc5260431584221266afda142e5
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
           hosts=$(grep -oE 'pattern = "[^"]+"' wrangler.toml | cut -d'"' -f2)
           [ "${{ matrix.project }}" = learn ] && hosts="learn.alphaonelabs.com alphaonelabs.com www.alphaonelabs.com"
