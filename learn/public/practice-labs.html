@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}Practice labs - Alpha One Labs{% endblock %}
+{% block meta_description %}Run QuantaLab experiments and save your settings for later in Learn.{% endblock %}
+{% block content %}
+<main class="a1s-wrap pt-8 pb-14">
+  <nav class="a1s-crumbs mb-4" aria-label="Breadcrumb">
+    <a href="/">Home</a><span aria-hidden="true">/</span>
+    <a href="/activity">Activities</a><span aria-hidden="true">/</span>
+    <span aria-current="page">Practice labs</span>
+  </nav>
+
+  <h1 class="a1s-display mb-4">Practice labs</h1>
+  <p class="a1s-muted mb-6">Explore a QuantaLab experiment. Save its settings in this browser to pick up where you left off.</p>
+
+  <div class="a1s-panel p-4 mb-5">
+    <div class="flex flex-wrap items-end gap-4">
+      <div>
+        <label for="practice-experiment" class="block mb-2 font-bold">Experiment</label>
+        <select id="practice-experiment" class="a1-input">
+          <option value="pendulum" data-domain="physics">Simple Pendulum</option>
+          <option value="ohms_law" data-domain="physics">Ohm's Law</option>
+          <option value="boyles_law" data-domain="chemistry">Boyle's Law</option>
+        </select>
+      </div>
+      <button id="practice-save" type="button" class="a1-btn a1-btn--primary" disabled>Save settings</button>
+      <button id="practice-retry" type="button" class="a1-btn a1-btn--dark" hidden>Retry</button>
+      <a id="practice-open" class="a1-link-more" href="https://quantalab.alphaonelabs.com/" target="_blank" rel="noopener">Open in QuantaLab <span aria-hidden="true">&#8599;</span></a>
+    </div>
+    <p id="practice-status" role="status" class="a1s-muted text-sm mt-3 mb-0">Loading experiment...</p>
+    <noscript><p class="a1s-muted mt-3 mb-0">Enable JavaScript to use the lab here, or open QuantaLab directly.</p></noscript>
+  </div>
+  <div id="practice-frame" class="a1s-panel overflow-hidden"></div>
+</main>
+<script src="/js/practice-labs.js" defer></script>
+{% endblock %}
