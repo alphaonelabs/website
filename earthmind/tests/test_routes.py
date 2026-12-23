@@ -170,6 +170,14 @@ async def test_negative_limit_is_clamped_to_one(env, path, expected_limit):
 
 
 @pytest.mark.asyncio
+async def test_large_data_limit_is_capped_at_the_default_maximum(env):
+    response = await fetch(env, "https://earthmind.test/api/data?limit=5000")
+
+    assert response.status == 200
+    assert env.DB.queries[-1][1][-1] == 1000
+
+
+@pytest.mark.asyncio
 async def test_get_alerts_route(env):
     response = await fetch(env, "https://earthmind.test/api/alerts")
 
@@ -203,7 +211,9 @@ async def test_post_resolve_alert_route(env):
 
     assert response.status == 200
     assert response_json(response) == {"id": 1, "status": "resolved"}
-    assert env.DB.queries[0][2] == "run"
+    assert env.DB.queries == [
+        ("UPDATE alerts SET is_active = 0, resolved_at = datetime('now') WHERE id = ?", (1,), "run"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -217,9 +227,10 @@ async def test_put_resolve_alert_route(env):
     assert env.DB.queries[0][2] == "run"
 
 
+@pytest.mark.parametrize("method", ["GET", "DELETE", "PATCH"])
 @pytest.mark.asyncio
-async def test_get_resolve_alert_route_is_method_not_allowed(env):
-    response = await fetch(env, "https://earthmind.test/api/alerts/1/resolve")
+async def test_unsupported_resolve_alert_method_is_not_allowed(env, method):
+    response = await fetch(env, "https://earthmind.test/api/alerts/1/resolve", method=method)
 
     assert response.status == 405
     assert response_json(response) == {"error": "Method not allowed"}
