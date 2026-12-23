@@ -148,6 +148,18 @@ async def test_all_analysis_handlers_use_latest_rows_in_chronological_order(
         assert bindings[1] == 3
 
 
+@pytest.mark.parametrize("threshold", ["", "oops", "nan", "inf", "-1", "0"])
+@pytest.mark.asyncio
+async def test_invalid_anomaly_threshold_returns_bad_request(env, threshold):
+    response = await index._get_anomalies(
+        None, env, SimpleNamespace(query=f"parameter=pm2_5&zscore_threshold={threshold}")
+    )
+
+    assert response.status == 400
+    assert json.loads(response.body) == {"error": "'zscore_threshold' must be a positive number"}
+    assert env.DB.queries == []
+
+
 @pytest.mark.asyncio
 async def test_anomaly_query_threshold_overrides_environment(env, monkeypatch):
     thresholds = []

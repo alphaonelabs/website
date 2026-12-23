@@ -200,16 +200,23 @@ async def _query_readings(request, env, parsed) -> Response:
 # ---------------------------------------------------------------------------
 
 async def _get_anomalies(request, env, parsed) -> Response:
-    params = parse_qs(parsed.query)
+    params = parse_qs(parsed.query, keep_blank_values=True)
     parameter = _first(params, "parameter")
     limit = min(max(int(_first(params, "limit") or 200), 1), _max_readings(env))
-    zscore_threshold = float(
-        _first(params, "zscore_threshold")
-        or _env_positive_float(env, "ANOMALY_ZSCORE_THRESHOLD", 2.5)
-    )
 
     if not parameter:
         return _error("'parameter' query param is required")
+
+    raw_threshold = _first(params, "zscore_threshold")
+    if raw_threshold is None:
+        zscore_threshold = _env_positive_float(env, "ANOMALY_ZSCORE_THRESHOLD", 2.5)
+    else:
+        try:
+            zscore_threshold = float(raw_threshold)
+        except ValueError:
+            return _error("'zscore_threshold' must be a positive number")
+        if not math.isfinite(zscore_threshold) or zscore_threshold <= 0:
+            return _error("'zscore_threshold' must be a positive number")
 
     rows = await _read_recent_readings(env, parameter, limit)
 
