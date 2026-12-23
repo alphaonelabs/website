@@ -416,8 +416,6 @@ document.getElementById('profile-form').addEventListener('submit', async e => {
   const body = Object.fromEntries(new FormData(e.currentTarget).entries());
   body.is_teacher = document.getElementById('is_teacher').checked;
   body.is_profile_public = document.getElementById('is_profile_public').checked;
-  const buddyInput = document.getElementById('allow_buddy_requests');
-  if (buddyInput) body.allow_buddy_requests = buddyInput.checked;
   try {
     const res = await fetch('/api/profile', { method: 'PATCH', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer '+token }, body: JSON.stringify(body) });
     const data = await res.json();

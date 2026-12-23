@@ -448,7 +448,7 @@ function renderActivityList() {
         btn.addEventListener('click', async () => {
             const activityId = btn.dataset.deleteActivityId;
             const title = btn.dataset.deleteActivityTitle || 'this activity';
-            if (!confirm(`Delete "${title}"? This removes its sessions, enrollments, participant certificates, activity materials, and buddy records. Conversations will become inaccessible.`)) return;
+            if (!confirm(`Delete "${title}"? This removes its sessions, enrollments, participant certificates, and activity materials. Accepted study buddy connections and existing chats will be kept.`)) return;
 
             const errContainer = document.getElementById('hosted-act-err');
             if (errContainer) errContainer.classList.add('hidden');

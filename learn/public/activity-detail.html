@@ -733,23 +733,18 @@
       }
 
       const activityId = data.activity.id;
-      const peerStatuses = {};
-      for (const c of contacts) {
-        try {
-          const ps = await fetch('/api/peers/status/' + encodeURIComponent(c.user_id), {
-            headers: { 'Authorization': 'Bearer ' + token }
-          });
-          const psBody = await ps.json();
-          if (ps.ok && psBody.data) peerStatuses[c.user_id] = psBody.data;
-        } catch (_) {}
-      }
 
       list.innerHTML = contacts.map(c => {
-        const ps = peerStatuses[c.user_id];
-        const isBuddy = ps && ps.status === 'accepted';
+        const ps = {
+          status: c.peer_status || 'none',
+          connection_id: c.peer_connection_id || null,
+          is_sender: !!c.peer_is_sender,
+          allow_buddy_requests: typeof c.allow_buddy_requests === 'boolean' ? c.allow_buddy_requests : false,
+        };
+        const isBuddy = ps.status === 'accepted';
 
         let actionBtn = '';
-        if (isBuddy) {
+        if (isBuddy || c.thread_status === 'accepted') {
           if (c.thread_status === 'accepted') {
             actionBtn = '<a href="/messages" class="a1-btn a1-btn--sm"><i class="fa-solid fa-comments" aria-hidden="true"></i>View conversation</a>';
           } else if (c.thread_status === 'pending') {
@@ -760,13 +755,11 @@
         }
 
         let peerBtn = '';
-        const allowsBuddy = (ps && typeof ps.allow_buddy_requests === 'boolean')
-          ? ps.allow_buddy_requests
-          : (typeof c.allow_buddy_requests === 'boolean' ? c.allow_buddy_requests : false);
+        const allowsBuddy = ps.allow_buddy_requests;
 
         if (isBuddy) {
           peerBtn = '<span class="a1-tag" style="background-color: #d1fae5; color: #065f46;"><i class="fa-solid fa-user-group mr-1.5" aria-hidden="true"></i>Connected</span>';
-        } else if (ps && ps.status === 'pending') {
+        } else if (ps.status === 'pending') {
           if (ps.is_sender) {
             peerBtn = '<span class="a1-tag"><i class="fa-solid fa-clock mr-1.5" aria-hidden="true"></i>Pending</span>';
           } else {
@@ -861,7 +854,8 @@
 
       // Email buddy request form handler
       const emailForm = document.getElementById('add-peer-email-form');
-      if (emailForm) {
+      if (emailForm && !emailForm.dataset.bound) {
+        emailForm.dataset.bound = '1';
         emailForm.addEventListener('submit', async (ev) => {
           ev.preventDefault();
           const input = document.getElementById('peer-email-input');
@@ -884,9 +878,7 @@
             if (!r.ok) {
               throw new Error(d.error || d.message || 'Failed to send buddy request');
             }
-            const msg = d.data && d.data.sent
-              ? 'Buddy request sent. Recipient can accept it from Dashboard or Profile.'
-              : (d.message || 'We will send a request if that user exists');
+            const msg = d.message || 'We will send a request if that user exists';
             if (feedback) {
               feedback.className = 'text-xs text-teal-600 dark:text-teal-400 mt-1.5 font-medium';
               feedback.textContent = msg;

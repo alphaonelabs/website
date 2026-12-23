@@ -46,12 +46,50 @@ class TestMessagingEndpoints:
         r = await worker.api_send_message_request(self._req("POST", "/api/messages/request", {"email": "target@example.com"}, token=token), env)
         assert r.status == 429
 
+    async def test_send_request_non_buddy_returns_neutral_without_creating_request(self):
+        token = _make_token(uid="usr-sender")
+        insert_stmt = make_stmt()
+        env = make_env(db=MockDB([
+            make_stmt(first=MockRow(cnt=0)),        # rate limit check
+            make_stmt(first=MockRow(id="usr-2")),   # target user lookup
+            make_stmt(first=None),                  # peer_connections check (not buddies)
+            insert_stmt,
+        ]))
+        r = await worker.api_send_message_request(
+            self._req("POST", "/api/messages/request", {"email": "bob@example.com"}, token=token),
+            env,
+        )
+        assert r.status == 200
+        assert "We'll let the other person know" in _parse(r)["message"]
+        insert_stmt.bind.assert_not_called()
+
+    async def test_send_request_accepted_buddy_creates_request(self):
+        token = _make_token(uid="usr-sender")
+        insert_stmt = make_stmt()
+        env = make_env(db=MockDB([
+            make_stmt(first=MockRow(cnt=0)),        # rate limit check
+            make_stmt(first=MockRow(id="usr-2")),   # target user lookup
+            make_stmt(first=MockRow(id="conn-1")),  # peer_connections check (accepted buddy)
+            make_stmt(first=None),                  # existing message_request check
+            insert_stmt,                            # INSERT message_requests
+            make_stmt(first=MockRow(name="Alice", username="alice")),
+            make_stmt(),                            # pref check
+            make_stmt(),                            # notification insert
+        ]))
+        r = await worker.api_send_message_request(
+            self._req("POST", "/api/messages/request", {"email": "bob@example.com"}, token=token),
+            env,
+        )
+        assert r.status == 200
+        insert_stmt.bind.return_value.run.assert_awaited_once()
+
     async def test_respond_to_request_accept(self):
         token = _make_token(uid="usr-target")
         req_row = MockRow(id="req-1", from_user_id="usr-sender")
         env = make_env(db=MockDB([
-            make_stmt(first=req_row),  # SELECT request
-            make_stmt(),               # UPDATE request status
+            make_stmt(first=req_row),                # SELECT request
+            make_stmt(first=MockRow(id="conn-1")),   # peer_connections check (accepted buddy)
+            make_stmt(),                             # UPDATE request status
         ]))
         r = await worker.api_respond_to_message_request(
             self._req("PATCH", "/api/messages/request/req-1", {"action": "accept"}, token=token),
@@ -60,6 +98,20 @@ class TestMessagingEndpoints:
         assert r.status == 200
         data = _parse(r)
         assert data["data"]["status"] == "accepted"
+
+    async def test_respond_to_request_accept_blocked_when_not_buddies(self):
+        token = _make_token(uid="usr-target")
+        req_row = MockRow(id="req-1", from_user_id="usr-sender")
+        env = make_env(db=MockDB([
+            make_stmt(first=req_row),  # SELECT request
+            make_stmt(first=None),     # peer_connections check (not buddies)
+        ]))
+        r = await worker.api_respond_to_message_request(
+            self._req("PATCH", "/api/messages/request/req-1", {"action": "accept"}, token=token),
+            env, "req-1"
+        )
+        assert r.status == 403
+        assert "study buddies" in _parse(r)["error"]
 
     async def test_list_message_requests(self):
         token = _make_token(uid="usr-target")
@@ -144,5 +196,80 @@ class TestMessagingEndpoints:
         assert r.status == 403
         data = _parse(r)
         assert "study buddies" in data["error"]
+
+    async def test_list_message_threads_excludes_non_buddies(self):
+        token = _make_token(uid="usr-1")
+        threads_rows = [
+            MockRow(id="th-1", from_user_id="usr-1", to_user_id="usr-2", created_at="2026-01-01", source="email", activity_id=None),
+            MockRow(id="th-2", from_user_id="usr-1", to_user_id="usr-3", created_at="2026-01-01", source="email", activity_id=None),
+        ]
+        buddy_row = MockRow(sender_id="usr-1", recipient_id="usr-2")
+        env = make_env(db=MockDB([
+            make_stmt(all_results=threads_rows),
+            make_stmt(all_results=[buddy_row]),
+            make_stmt(all_results=[MockRow(id="usr-2", name="Bob Martinez", username="bob")]),
+            make_stmt(first=None),
+        ]))
+        r = await worker.api_list_message_threads(self._req("GET", "/api/messages/threads", token=token), env)
+        assert r.status == 200
+        threads = _parse(r)["data"]["threads"]
+        assert len(threads) == 1
+        assert threads[0]["id"] == "th-1"
+
+    async def test_get_thread_messages_allowed_for_buddies(self):
+        token = _make_token(uid="usr-1")
+        thread_row = MockRow(id="th-1", from_user_id="usr-1", to_user_id="usr-2")
+        env = make_env(db=MockDB([
+            make_stmt(first=thread_row),
+            make_stmt(first=MockRow(id="conn-1")),  # accepted buddy
+            make_stmt(),                             # mark notifications read
+            make_stmt(first=MockRow(name="Bob", username="bob")),
+            make_stmt(all_results=[]),
+        ]))
+        r = await worker.api_get_thread_messages(
+            self._req("GET", "/api/messages/threads/th-1", token=token),
+            env, "th-1",
+        )
+        assert r.status == 200
+        data = _parse(r)["data"]
+        assert data["thread"]["id"] == "th-1"
+        assert data["thread"]["other_user_name"] == "Bob"
+
+    async def test_get_thread_messages_blocked_when_not_buddies(self):
+        token = _make_token(uid="usr-1")
+        thread_row = MockRow(id="th-1", from_user_id="usr-1", to_user_id="usr-2")
+        env = make_env(db=MockDB([
+            make_stmt(first=thread_row),
+            make_stmt(first=None),  # not buddies
+        ]))
+        r = await worker.api_get_thread_messages(
+            self._req("GET", "/api/messages/threads/th-1", token=token),
+            env, "th-1",
+        )
+        assert r.status == 403
+        assert "study buddies" in _parse(r)["error"]
+
+    async def test_activity_contacts_includes_peer_status(self):
+        token = _make_token(uid="usr-1")
+        env = make_env(db=MockDB([
+            make_stmt(first=MockRow(id="act-1", host_id="usr-1")),                 # activity
+            make_stmt(first=None),                                                  # host enrollment lookup
+            make_stmt(all_results=[MockRow(user_id="usr-2")]),                     # enrollees
+            make_stmt(all_results=[MockRow(id="usr-2", name="Bob", username="bob")]),
+            make_stmt(all_results=[MockRow(user_id="usr-2", allow_buddy_requests=1)]),
+            make_stmt(all_results=[MockRow(id="conn-1", sender_id="usr-1", recipient_id="usr-2", status="accepted")]),
+            make_stmt(first=MockRow(id="th-1", status="accepted")),
+        ]))
+        r = await worker.api_activity_contacts(
+            self._req("GET", "/api/activities/act-1/contacts", token=token),
+            env, "act-1",
+        )
+        assert r.status == 200
+        contacts = _parse(r)["data"]["contacts"]
+        assert len(contacts) == 1
+        assert contacts[0]["allow_buddy_requests"] is True
+        assert contacts[0]["peer_status"] == "accepted"
+        assert contacts[0]["peer_connection_id"] == "conn-1"
+        assert contacts[0]["peer_is_sender"] is True
 
 

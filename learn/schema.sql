@@ -236,7 +236,7 @@ CREATE TABLE IF NOT EXISTS peer_connections (
     updated_at    TEXT NOT NULL DEFAULT (datetime('now')),
     FOREIGN KEY (sender_id)    REFERENCES users(id) ON DELETE CASCADE,
     FOREIGN KEY (recipient_id) REFERENCES users(id) ON DELETE CASCADE,
-    FOREIGN KEY (activity_id)  REFERENCES activities(id) ON DELETE CASCADE
+    FOREIGN KEY (activity_id)  REFERENCES activities(id) ON DELETE SET NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_peer_conn_canonical ON peer_connections(min(sender_id, recipient_id), max(sender_id, recipient_id));
 CREATE INDEX IF NOT EXISTS idx_peer_conn_sender    ON peer_connections(sender_id, status);
@@ -250,3 +250,11 @@ CREATE TABLE IF NOT EXISTS peer_connection_attempts (
     FOREIGN KEY (sender_id) REFERENCES users(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_peer_conn_attempts_sender ON peer_connection_attempts(sender_id, created_at);
+
+CREATE TABLE IF NOT EXISTS user_peer_preferences (
+    user_id                    TEXT PRIMARY KEY,
+    allow_buddy_requests       INTEGER NOT NULL DEFAULT 0,
+    allow_email_buddy_requests INTEGER NOT NULL DEFAULT 0,
+    updated_at                 TEXT NOT NULL DEFAULT (datetime('now')),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);

@@ -109,13 +109,15 @@ class TestGetProfile:
         assert d["is_teacher"]      is False
         assert d["is_profile_public"] is False
         assert d["allow_buddy_requests"] is False
+        assert d["allow_email_buddy_requests"] is False
 
     async def test_returns_allow_buddy_requests_true(self):
-        row = _profile_row(allow_buddy_requests=1)
+        row = _profile_row(allow_buddy_requests=1, allow_email_buddy_requests=1)
         env = make_env(db=MockDB([*_ensure_profile_stmts(), make_stmt(first=row)]))
         r   = await worker.api_profile(self._req(), env)
         d   = _parse(r)["profile"]
         assert d["allow_buddy_requests"] is True
+        assert d["allow_email_buddy_requests"] is True
 
     async def test_null_optional_fields_return_empty_string(self):
         row = _profile_row()
@@ -166,10 +168,25 @@ class TestPatchProfile:
         assert r.status == 200
 
     async def test_patch_allow_buddy_requests_standalone(self):
-        env = make_env(db=MockDB([*_ensure_profile_stmts(), make_stmt()]))
+        pref_stmt = make_stmt()
+        env = make_env(db=MockDB([*_ensure_profile_stmts(), pref_stmt]))
         r   = await worker.api_profile(self._req({"allow_buddy_requests": True}), env)
         assert r.status == 200
-        assert _parse(r)["success"] is True
+        data = _parse(r)
+        assert data["success"] is True
+        assert data["data"]["allow_buddy_requests"] is True
+        pref_stmt.bind.assert_called_with("uid-alice", 1, None, 1, None)
+
+    async def test_patch_full_profile_with_buddy_preferences(self):
+        profile_stmt = make_stmt()
+        pref_stmt = make_stmt()
+        env = make_env(db=MockDB([*_ensure_profile_stmts(), profile_stmt, pref_stmt]))
+        r   = await worker.api_profile(
+            self._req({"bio": "Updated bio", "allow_buddy_requests": True, "allow_email_buddy_requests": False}),
+            env,
+        )
+        assert r.status == 200
+        pref_stmt.bind.assert_called_with("uid-alice", 1, 0, 1, 0)
 
 
 # ---------------------------------------------------------------------------
@@ -199,7 +216,7 @@ class TestDeleteAccount:
 
     async def test_correct_confirmation_returns_200(self):
         cart_rows = make_stmt(all_results=[])
-        cleanup_stmts = [make_stmt() for _ in range(16)]  # 16 cleanup DELETE statements
+        cleanup_stmts = [make_stmt() for _ in range(17)]  # 17 cleanup DELETE statements
         archive_stmt = make_stmt()
         final_update = make_stmt()
         env = make_env(db=MockDB([cart_rows, *cleanup_stmts, archive_stmt, final_update]))

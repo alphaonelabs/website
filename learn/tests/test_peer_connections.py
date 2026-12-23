@@ -464,7 +464,7 @@ class TestPeerConnections:
         token = _make_token(uid="usr-1")
         env = make_env(db=MockDB([
             make_stmt(), # ensure user profile
-            make_stmt(), # update user_profiles SET allow_email_buddy_requests=?
+            make_stmt(), # upsert user_peer_preferences
         ]))
         r = await worker.api_profile(
             self._req("PATCH", "/api/profile", {"allow_email_buddy_requests": True}, token=token),
@@ -473,4 +473,150 @@ class TestPeerConnections:
         assert r.status == 200
         data = _parse(r)
         assert data["data"]["allow_email_buddy_requests"] is True
+
+    async def test_send_request_host_can_connect_without_enrollment(self):
+        token = _make_token(uid="usr-host")
+        insert_stmt = make_stmt()
+        env = make_env(db=MockDB([
+            make_stmt(first=MockRow(id="act-1")),                 # activity
+            make_stmt(first=None),                                # sender not in enrollments
+            make_stmt(first=MockRow(id="act-1")),                 # sender is host
+            make_stmt(first=MockRow(id="enr-2")),                 # recipient enrolled
+            make_stmt(first=None),                                # recipient host check
+            make_stmt(first=MockRow(allow_buddy_requests=1)),
+            make_stmt(first=MockRow(cnt=0)),
+            make_stmt(first=None),
+            insert_stmt,
+            make_stmt(),
+            make_stmt(first=MockRow(name="Host", username="host")),
+            make_stmt(),
+            make_stmt(),
+        ]))
+        r = await worker.api_send_peer_request(
+            self._req("POST", "/api/peers/request", {"recipient_id": "usr-2", "activity_id": "act-1"}, token=token),
+            env,
+        )
+        assert r.status == 200
+        assert _parse(r)["data"]["status"] == "pending"
+        insert_stmt.bind.return_value.run.assert_awaited_once()
+
+    async def test_send_request_unique_constraint_race_returns_409(self):
+        token = _make_token(uid="usr-1")
+        insert_stmt = make_stmt()
+        insert_stmt.bind.return_value.run.side_effect = Exception("UNIQUE constraint failed: peer_connections")
+        env = make_env(db=MockDB([
+            make_stmt(first=MockRow(id="act-1")),
+            make_stmt(first=MockRow(id="enr-1")),
+            make_stmt(first=None),
+            make_stmt(first=MockRow(id="enr-2")),
+            make_stmt(first=None),
+            make_stmt(first=MockRow(allow_buddy_requests=1)),
+            make_stmt(first=MockRow(cnt=0)),
+            make_stmt(first=None),
+            insert_stmt,
+        ]))
+        r = await worker.api_send_peer_request(
+            self._req("POST", "/api/peers/request", {"recipient_id": "usr-2", "activity_id": "act-1"}, token=token),
+            env,
+        )
+        assert r.status == 409
+
+    async def test_send_peer_request_by_email_reopens_declined_clears_activity(self):
+        token = _make_token(uid="usr-1")
+        reopen_stmt = make_stmt()
+        prepared_sql = []
+        db = MockDB([
+            make_stmt(first=MockRow(cnt=0)),
+            make_stmt(),
+            make_stmt(first=MockRow(id="usr-2")),
+            make_stmt(first=MockRow(allow_email_buddy_requests=1)),
+            make_stmt(first=MockRow(id="conn-1", status="declined")),
+            reopen_stmt,
+            make_stmt(first=MockRow(name="Alice", username="alice")),
+            make_stmt(),
+            make_stmt(),
+        ])
+        orig_prepare = db.prepare
+
+        def _track(sql):
+            prepared_sql.append(sql)
+            return orig_prepare(sql)
+
+        db.prepare = _track
+        env = make_env(db=db)
+        r = await worker.api_send_peer_request(
+            self._req("POST", "/api/peers/request", {"email": "bob@example.com"}, token=token),
+            env,
+        )
+        assert r.status == 200
+        assert _parse(r)["message"] == "We will send a request if that user exists"
+        assert any("activity_id=NULL" in q for q in prepared_sql)
+        reopen_stmt.bind.assert_called_with("usr-1", "usr-2", "conn-1")
+
+    async def test_list_pending_and_direct_connection_no_write(self):
+        token = _make_token(uid="usr-1")
+        conn_row = MockRow(id="conn-1", sender_id="usr-1", recipient_id="usr-2", activity_id=None, created_at="2026-01-01")
+        pend_row = MockRow(id="conn-2", sender_id="usr-3", activity_id=None, created_at="2026-01-02")
+        prepared_sql = []
+        db = MockDB([
+            make_stmt(all_results=[conn_row]),
+            make_stmt(first=MockRow(name="Bob", username="bob")),
+            make_stmt(first=None),  # no message_requests thread yet
+            make_stmt(all_results=[pend_row]),
+            make_stmt(first=MockRow(name="Charlie", username="charlie")),
+        ])
+        orig_prepare = db.prepare
+
+        def _track(sql):
+            prepared_sql.append(sql)
+            return orig_prepare(sql)
+
+        db.prepare = _track
+        env = make_env(db=db)
+        r = await worker.api_list_peer_connections(self._req("GET", "/api/peers", token=token), env)
+        assert r.status == 200
+        data = _parse(r)["data"]
+        assert len(data["connections"]) == 1
+        assert data["connections"][0]["activity_title"] == "Direct Connection"
+        assert data["connections"][0]["thread_id"] is None
+        assert len(data["pending"]) == 1
+        assert data["pending"][0]["sender_name"] == "Charlie"
+        assert not any("INSERT" in q.upper() for q in prepared_sql)
+
+    async def test_respond_accept_creates_message_thread(self):
+        token = _make_token(uid="usr-2")
+        thread_insert_stmt = make_stmt()
+        env = make_env(db=MockDB([
+            make_stmt(first=MockRow(id="conn-1", sender_id="usr-1", activity_id="act-1")),
+            make_stmt(),  # update peer_connections
+            make_stmt(first=MockRow(name="Bob", username="bob")),
+            make_stmt(),  # pref check
+            make_stmt(),  # notif insert
+            make_stmt(first=None),  # no existing message thread
+            thread_insert_stmt,
+        ]))
+        r = await worker.api_respond_peer_request(
+            self._req("PATCH", "/api/peers/conn-1/respond", {"action": "accept"}, token=token),
+            env, "conn-1",
+        )
+        assert r.status == 200
+        thread_insert_stmt.bind.return_value.run.assert_awaited_once()
+
+    async def test_dispatch_peer_routes(self):
+        token = _make_token(uid="usr-1")
+        env = make_env(db=MockDB([
+            make_stmt(all_results=[]),
+            make_stmt(all_results=[]),
+        ]))
+        r = await worker._dispatch(self._req("GET", "/api/peers", token=token), env)
+        assert r.status == 200
+        assert _parse(r)["data"] == {"connections": [], "pending": []}
+
+        env_status = make_env(db=MockDB([
+            make_stmt(first=MockRow(allow_buddy_requests=1)),
+            make_stmt(first=None),
+        ]))
+        r_status = await worker._dispatch(self._req("GET", "/api/peers/status/usr-2", token=token), env_status)
+        assert r_status.status == 200
+        assert _parse(r_status)["data"]["allow_buddy_requests"] is True
 

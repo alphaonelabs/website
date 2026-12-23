@@ -219,7 +219,16 @@ class TestApiCreateActivity:
 
     async def test_successful_creation(self):
         token = _make_host_token()
-        env = make_env(db=MockDB([make_stmt()]))  # INSERT run()
+        prepared_sql = []
+        db = MockDB([make_stmt(), make_stmt()])  # slug lookup + INSERT activity
+        orig_prepare = db.prepare
+
+        def _track(sql):
+            prepared_sql.append(sql)
+            return orig_prepare(sql)
+
+        db.prepare = _track
+        env = make_env(db=db)
         r = await worker.api_create_activity(
             self._req({"title": "New Course", "description": "Awesome"}, token), env
         )
@@ -228,6 +237,7 @@ class TestApiCreateActivity:
         assert data["success"] is True
         assert data["data"]["title"] == "New Course"
         assert "id" in data["data"]
+        assert not any("enrollments" in q.lower() for q in prepared_sql)
 
     async def test_invalid_type_defaults_to_course(self):
         token = _make_host_token()
@@ -314,19 +324,38 @@ class TestApiDeleteActivity:
             headers["Authorization"] = f"Bearer {token}"
         return MockRequest(method="DELETE", url=f"http://localhost/api/activities/{activity_id}", headers=headers)
 
+    async def test_delete_unauthenticated_returns_401(self):
+        env = make_env()
+        r = await worker.api_delete_activity("act-1", self._req(), env)
+        assert r.status == 401
+
+    async def test_delete_not_found_returns_404(self):
+        token = _make_host_token(uid="host-1")
+        env = make_env(db=MockDB([make_stmt(first=None)]))
+        r = await worker.api_delete_activity("act-missing", self._req("act-missing", token=token), env)
+        assert r.status == 404
+
     async def test_delete_requires_host(self):
         token = _make_host_token(uid="member-1")
         env = make_env(db=MockDB([make_stmt(first=MockRow(id="act-1", host_id="host-1"))]))
         r = await worker.api_delete_activity("act-1", self._req(token=token), env)
         assert r.status == 403
 
-    async def test_delete_host_cleans_activity(self):
+    async def test_delete_host_cleans_activity_and_preserves_accepted_buddies(self):
         token = _make_host_token(uid="host-1")
-        cleanup_stmts = [make_stmt() for _ in range(12)]
+        prepared_sql = []
+        cleanup_stmts = [make_stmt() for _ in range(14)]
         db = MockDB([
             make_stmt(first=MockRow(id="act-1", host_id="host-1")),
             *cleanup_stmts,
         ])
+        orig_prepare = db.prepare
+
+        def _track_prepare(sql):
+            prepared_sql.append(sql)
+            return orig_prepare(sql)
+
+        db.prepare = _track_prepare
         env = make_env(db=db)
         r = await worker.api_delete_activity("act-1", self._req(token=token), env)
         assert r.status == 200
@@ -336,6 +365,10 @@ class TestApiDeleteActivity:
             s.bind.return_value.run.assert_awaited_once()
         cleanup_stmts[-1].bind.assert_called_with("act-1", "host-1")
         cleanup_stmts[-1].bind.return_value.run.assert_awaited_once()
+        assert any("UPDATE peer_connections SET activity_id=NULL WHERE activity_id=? AND status='accepted'" in q for q in prepared_sql)
+        assert any("DELETE FROM peer_connections WHERE activity_id=? AND status!='accepted'" in q for q in prepared_sql)
+        assert any("UPDATE message_requests SET activity_id=NULL WHERE activity_id=? AND status='accepted'" in q for q in prepared_sql)
+        assert any("DELETE FROM message_requests WHERE activity_id=? AND status!='accepted'" in q for q in prepared_sql)
 
 
 # ---------------------------------------------------------------------------
