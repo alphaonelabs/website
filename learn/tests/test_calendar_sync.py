@@ -90,6 +90,16 @@ class TestIcsHelpers:
         assert lines[1].startswith(" ")
         assert len(lines[1].encode("utf-8")) <= 75
 
+    @pytest.mark.parametrize(("prefix_bytes", "character"), [(74, "é"), (73, "é"), (73, "🌍"), (148, "界")])
+    def test_fold_ical_line_preserves_multibyte_text(self, prefix_bytes, character):
+        prefix = "SUMMARY:".ljust(prefix_bytes, "x")
+        original = prefix + character + "y" * 80
+
+        folded = worker._fold_ical_line(original)
+
+        assert folded.replace("\r\n ", "") == original
+        assert all(len(part.encode("utf-8")) <= 75 for part in folded.split("\r\n"))
+
     def test_generate_vcalendar_structure(self):
         events = [{
             "uid": "session-123@alphaonelabs.com",
