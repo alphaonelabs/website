@@ -126,7 +126,7 @@
               Allow buddy reqs from the same activity peers
             </label>
             <label class="relative inline-flex items-center cursor-pointer flex-shrink-0 select-none">
-              <input type="checkbox" id="allow_buddy_requests" name="allow_buddy_requests" class="sr-only peer">
+              <input type="checkbox" id="allow_buddy_requests" name="allow_buddy_requests" disabled class="sr-only peer">
               <div class="w-11 h-6 bg-gray-300 dark:bg-gray-600 peer-focus:outline-none peer-focus:ring-2 peer-focus:ring-teal-500/50 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-500 peer-checked:bg-teal-600 transition-colors"></div>
             </label>
           </div>
@@ -136,7 +136,7 @@
               Allow buddy requests if someone knows my email
             </label>
             <label class="relative inline-flex items-center cursor-pointer flex-shrink-0 select-none">
-              <input type="checkbox" id="allow_email_buddy_requests" name="allow_email_buddy_requests" class="sr-only peer">
+              <input type="checkbox" id="allow_email_buddy_requests" name="allow_email_buddy_requests" disabled class="sr-only peer">
               <div class="w-11 h-6 bg-gray-300 dark:bg-gray-600 peer-focus:outline-none peer-focus:ring-2 peer-focus:ring-teal-500/50 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-500 peer-checked:bg-teal-600 transition-colors"></div>
             </label>
           </div>
@@ -296,9 +296,15 @@ async function loadProfile(){
   document.getElementById('is_teacher').checked = !!p.is_teacher;
   document.getElementById('is_profile_public').checked = !!p.is_profile_public;
   const allowBuddyEl = document.getElementById('allow_buddy_requests');
-  if (allowBuddyEl) allowBuddyEl.checked = !!p.allow_buddy_requests;
+  if (allowBuddyEl) {
+    allowBuddyEl.checked = !!p.allow_buddy_requests;
+    allowBuddyEl.disabled = false;
+  }
   const allowEmailBuddyEl = document.getElementById('allow_email_buddy_requests');
-  if (allowEmailBuddyEl) allowEmailBuddyEl.checked = !!p.allow_email_buddy_requests;
+  if (allowEmailBuddyEl) {
+    allowEmailBuddyEl.checked = !!p.allow_email_buddy_requests;
+    allowEmailBuddyEl.disabled = false;
+  }
   document.getElementById('bio-count').textContent = (p.bio || '').length;
   document.getElementById('hero-name').textContent = p.name || p.username || 'My Profile';
   document.getElementById('hero-username').textContent = `@${p.username || ''}`;
@@ -350,6 +356,7 @@ if (buddyToggle) {
   buddyToggle.addEventListener('change', async function () {
     const status = document.getElementById('buddy-requests-status');
     const checked = this.checked;
+    this.disabled = true;
     if (status) status.textContent = 'Saving preference...';
     try {
       const res = await fetch('/api/profile', {
@@ -373,6 +380,8 @@ if (buddyToggle) {
       this.checked = !checked;
       if (status) status.textContent = err.message;
       flash(err.message, 'error');
+    } finally {
+      this.disabled = false;
     }
   });
 }
@@ -382,6 +391,7 @@ if (emailBuddyToggle) {
   emailBuddyToggle.addEventListener('change', async function () {
     const status = document.getElementById('buddy-requests-status');
     const checked = this.checked;
+    this.disabled = true;
     if (status) status.textContent = 'Saving preference...';
     try {
       const res = await fetch('/api/profile', {
@@ -405,6 +415,8 @@ if (emailBuddyToggle) {
       this.checked = !checked;
       if (status) status.textContent = err.message;
       flash(err.message, 'error');
+    } finally {
+      this.disabled = false;
     }
   });
 }

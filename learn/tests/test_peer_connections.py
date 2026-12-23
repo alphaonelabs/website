@@ -1,4 +1,5 @@
 import json
+from unittest.mock import AsyncMock
 import pytest
 from src import worker
 from tests.helpers import MockDB, MockRequest, MockRow, json_request, make_env, make_stmt
@@ -112,6 +113,7 @@ class TestPeerConnections:
     async def test_send_request_success(self):
         token = _make_token(uid="usr-1")
         attempt_stmt = make_stmt()
+        attempt_stmt.bind.return_value.run = AsyncMock(return_value=MockRow(meta={"changes": 1}))
         env = make_env(db=MockDB([
             make_stmt(first=MockRow(id="act-1")),
             make_stmt(first=MockRow(id="enr-1")),
@@ -119,10 +121,9 @@ class TestPeerConnections:
             make_stmt(first=MockRow(id="enr-2")),
             make_stmt(first=None),
             make_stmt(first=MockRow(allow_buddy_requests=1)),
-            make_stmt(first=MockRow(cnt=0)),
             make_stmt(first=None),
-            make_stmt(),
             attempt_stmt,
+            make_stmt(),
             make_stmt(first=MockRow(name="Alice", username="alice")),
             make_stmt(),
             make_stmt(),
@@ -142,6 +143,7 @@ class TestPeerConnections:
         token = _make_token(uid="usr-2")
         reopen_stmt = make_stmt()
         attempt_stmt = make_stmt()
+        attempt_stmt.bind.return_value.run = AsyncMock(return_value=MockRow(meta={"changes": 1}))
         env = make_env(db=MockDB([
             make_stmt(first=MockRow(id="act-1")),
             make_stmt(first=MockRow(id="enr-2")),
@@ -149,10 +151,9 @@ class TestPeerConnections:
             make_stmt(first=MockRow(id="enr-1")),
             make_stmt(first=None),
             make_stmt(first=MockRow(allow_buddy_requests=1)),
-            make_stmt(first=MockRow(cnt=0)),
             make_stmt(first=MockRow(id="conn-1", status="declined")),
-            reopen_stmt,
             attempt_stmt,
+            reopen_stmt,
             make_stmt(first=MockRow(name="Bob", username="bob")),
             make_stmt(),
             make_stmt(),
@@ -176,7 +177,6 @@ class TestPeerConnections:
             make_stmt(first=MockRow(id="enr-2")),
             make_stmt(first=None),
             make_stmt(first=MockRow(allow_buddy_requests=1)),
-            make_stmt(first=MockRow(cnt=0)),
             make_stmt(first=MockRow(id="conn-1", status="accepted")),
         ]))
         r = await worker.api_send_peer_request(
@@ -187,6 +187,8 @@ class TestPeerConnections:
 
     async def test_send_request_rate_limited(self):
         token = _make_token(uid="usr-1")
+        attempt_stmt = make_stmt()
+        attempt_stmt.bind.return_value.run = AsyncMock(return_value=MockRow(meta={"changes": 0}))
         env = make_env(db=MockDB([
             make_stmt(first=MockRow(id="act-1")),
             make_stmt(first=MockRow(id="enr-1")),
@@ -194,7 +196,8 @@ class TestPeerConnections:
             make_stmt(first=MockRow(id="enr-2")),
             make_stmt(first=None),
             make_stmt(first=MockRow(allow_buddy_requests=1)),
-            make_stmt(first=MockRow(cnt=10)),
+            make_stmt(first=None),
+            attempt_stmt,
         ]))
         r = await worker.api_send_peer_request(
             self._req("POST", "/api/peers/request", {"recipient_id": "usr-2", "activity_id": "act-1"}, token=token),
@@ -232,9 +235,13 @@ class TestPeerConnections:
 
     async def test_respond_accept(self):
         token = _make_token(uid="usr-2")
+        upd_stmt = make_stmt()
+        upd_stmt.bind.return_value.run = AsyncMock(return_value=MockRow(meta={"changes": 1}))
         env = make_env(db=MockDB([
-            make_stmt(first=MockRow(id="conn-1", sender_id="usr-1")),
-            make_stmt(),
+            make_stmt(first=MockRow(id="conn-1", sender_id="usr-1", status="pending")),
+            make_stmt(first=None),  # existing message_requests check
+            make_stmt(),            # atomic insert message_requests
+            upd_stmt,               # guarded UPDATE peer_connections
             make_stmt(first=MockRow(name="Bob", username="bob")),
             make_stmt(),
             make_stmt(),
@@ -372,10 +379,10 @@ class TestPeerConnections:
         target_prof = MockRow(allow_email_buddy_requests=1)
         sender_row = MockRow(name="Alice", username="alice")
         attempt_stmt = make_stmt()
+        attempt_stmt.bind.return_value.run = AsyncMock(return_value=MockRow(meta={"changes": 1}))
         insert_stmt = make_stmt()
         env = make_env(db=MockDB([
-            make_stmt(first=MockRow(cnt=0)),    # rate limit check
-            attempt_stmt,                       # record attempt
+            attempt_stmt,                       # atomic rate-limit check & attempt insert
             make_stmt(first=target_user),       # lookup target user
             make_stmt(first=target_prof),       # lookup target profile
             make_stmt(first=None),              # check existing connection
@@ -403,9 +410,10 @@ class TestPeerConnections:
         token = _make_token(uid="usr-1")
         target_user = MockRow(id="usr-2")
         target_prof = MockRow(allow_email_buddy_requests=0) # toggle off!
+        attempt_stmt = make_stmt()
+        attempt_stmt.bind.return_value.run = AsyncMock(return_value=MockRow(meta={"changes": 1}))
         env = make_env(db=MockDB([
-            make_stmt(first=MockRow(cnt=0)),    # rate limit check
-            make_stmt(),                        # record attempt
+            attempt_stmt,                       # atomic rate limit & attempt insert
             make_stmt(first=target_user),       # lookup target user
             make_stmt(first=target_prof),       # lookup target profile
         ]))
@@ -420,9 +428,10 @@ class TestPeerConnections:
 
     async def test_send_peer_request_by_email_nonexistent_user(self):
         token = _make_token(uid="usr-1")
+        attempt_stmt = make_stmt()
+        attempt_stmt.bind.return_value.run = AsyncMock(return_value=MockRow(meta={"changes": 1}))
         env = make_env(db=MockDB([
-            make_stmt(first=MockRow(cnt=0)),    # rate limit check
-            make_stmt(),                        # record attempt
+            attempt_stmt,                       # atomic rate limit & attempt insert
             make_stmt(first=None),              # user lookup returns none
         ]))
         r = await worker.api_send_peer_request(
@@ -435,9 +444,10 @@ class TestPeerConnections:
 
     async def test_send_peer_request_by_email_self(self):
         token = _make_token(uid="usr-1")
+        attempt_stmt = make_stmt()
+        attempt_stmt.bind.return_value.run = AsyncMock(return_value=MockRow(meta={"changes": 1}))
         env = make_env(db=MockDB([
-            make_stmt(first=MockRow(cnt=0)),    # rate limit check
-            make_stmt(),                        # record attempt
+            attempt_stmt,                       # atomic rate limit & attempt insert
             make_stmt(first=MockRow(id="usr-1")), # lookup returns self
         ]))
         r = await worker.api_send_peer_request(
@@ -450,8 +460,10 @@ class TestPeerConnections:
 
     async def test_send_peer_request_by_email_rate_limited(self):
         token = _make_token(uid="usr-1")
+        attempt_stmt = make_stmt()
+        attempt_stmt.bind.return_value.run = AsyncMock(return_value=MockRow(meta={"changes": 0}))
         env = make_env(db=MockDB([
-            make_stmt(first=MockRow(cnt=10)),    # rate limit exceeded
+            attempt_stmt,                        # atomic rate limit exceeded
         ]))
         r = await worker.api_send_peer_request(
             self._req("POST", "/api/peers/request", {"email": "target@example.com"}, token=token),
@@ -476,6 +488,8 @@ class TestPeerConnections:
 
     async def test_send_request_host_can_connect_without_enrollment(self):
         token = _make_token(uid="usr-host")
+        attempt_stmt = make_stmt()
+        attempt_stmt.bind.return_value.run = AsyncMock(return_value=MockRow(meta={"changes": 1}))
         insert_stmt = make_stmt()
         env = make_env(db=MockDB([
             make_stmt(first=MockRow(id="act-1")),                 # activity
@@ -484,10 +498,9 @@ class TestPeerConnections:
             make_stmt(first=MockRow(id="enr-2")),                 # recipient enrolled
             make_stmt(first=None),                                # recipient host check
             make_stmt(first=MockRow(allow_buddy_requests=1)),
-            make_stmt(first=MockRow(cnt=0)),
-            make_stmt(first=None),
+            make_stmt(first=None),                                # existing check
+            attempt_stmt,                                         # atomic rate limit
             insert_stmt,
-            make_stmt(),
             make_stmt(first=MockRow(name="Host", username="host")),
             make_stmt(),
             make_stmt(),
@@ -502,6 +515,8 @@ class TestPeerConnections:
 
     async def test_send_request_unique_constraint_race_returns_409(self):
         token = _make_token(uid="usr-1")
+        attempt_stmt = make_stmt()
+        attempt_stmt.bind.return_value.run = AsyncMock(return_value=MockRow(meta={"changes": 1}))
         insert_stmt = make_stmt()
         insert_stmt.bind.return_value.run.side_effect = Exception("UNIQUE constraint failed: peer_connections")
         env = make_env(db=MockDB([
@@ -511,8 +526,8 @@ class TestPeerConnections:
             make_stmt(first=MockRow(id="enr-2")),
             make_stmt(first=None),
             make_stmt(first=MockRow(allow_buddy_requests=1)),
-            make_stmt(first=MockRow(cnt=0)),
             make_stmt(first=None),
+            attempt_stmt,
             insert_stmt,
         ]))
         r = await worker.api_send_peer_request(
@@ -523,11 +538,12 @@ class TestPeerConnections:
 
     async def test_send_peer_request_by_email_reopens_declined_clears_activity(self):
         token = _make_token(uid="usr-1")
+        attempt_stmt = make_stmt()
+        attempt_stmt.bind.return_value.run = AsyncMock(return_value=MockRow(meta={"changes": 1}))
         reopen_stmt = make_stmt()
         prepared_sql = []
         db = MockDB([
-            make_stmt(first=MockRow(cnt=0)),
-            make_stmt(),
+            attempt_stmt,
             make_stmt(first=MockRow(id="usr-2")),
             make_stmt(first=MockRow(allow_email_buddy_requests=1)),
             make_stmt(first=MockRow(id="conn-1", status="declined")),
@@ -586,14 +602,16 @@ class TestPeerConnections:
     async def test_respond_accept_creates_message_thread(self):
         token = _make_token(uid="usr-2")
         thread_insert_stmt = make_stmt()
+        upd_stmt = make_stmt()
+        upd_stmt.bind.return_value.run = AsyncMock(return_value=MockRow(meta={"changes": 1}))
         env = make_env(db=MockDB([
-            make_stmt(first=MockRow(id="conn-1", sender_id="usr-1", activity_id="act-1")),
-            make_stmt(),  # update peer_connections
+            make_stmt(first=MockRow(id="conn-1", sender_id="usr-1", activity_id="act-1", status="pending")),
+            make_stmt(first=None),  # no existing message thread
+            thread_insert_stmt,     # conditional INSERT message_requests
+            upd_stmt,               # guarded UPDATE peer_connections
             make_stmt(first=MockRow(name="Bob", username="bob")),
             make_stmt(),  # pref check
             make_stmt(),  # notif insert
-            make_stmt(first=None),  # no existing message thread
-            thread_insert_stmt,
         ]))
         r = await worker.api_respond_peer_request(
             self._req("PATCH", "/api/peers/conn-1/respond", {"action": "accept"}, token=token),
@@ -601,6 +619,61 @@ class TestPeerConnections:
         )
         assert r.status == 200
         thread_insert_stmt.bind.return_value.run.assert_awaited_once()
+
+    async def test_respond_accept_promotes_existing_pending_message_request(self):
+        token = _make_token(uid="usr-2")
+        promote_stmt = make_stmt()
+        upd_stmt = make_stmt()
+        upd_stmt.bind.return_value.run = AsyncMock(return_value=MockRow(meta={"changes": 1}))
+        env = make_env(db=MockDB([
+            make_stmt(first=MockRow(id="conn-1", sender_id="usr-1", activity_id="act-1", status="pending")),
+            make_stmt(first=MockRow(id="mr-pending", status="pending")),
+            promote_stmt,
+            upd_stmt,
+            make_stmt(first=MockRow(name="Bob", username="bob")),
+            make_stmt(),
+            make_stmt(),
+        ]))
+        r = await worker.api_respond_peer_request(
+            self._req("PATCH", "/api/peers/conn-1/respond", {"action": "accept"}, token=token),
+            env, "conn-1",
+        )
+        assert r.status == 200
+        promote_stmt.bind.assert_called_with("mr-pending")
+
+    async def test_respond_concurrent_zero_changes_returns_404_no_notif(self):
+        token = _make_token(uid="usr-2")
+        upd_stmt = make_stmt()
+        upd_stmt.bind.return_value.run = AsyncMock(return_value=MockRow(meta={"changes": 0}))
+        notif_stmt = make_stmt()
+        env = make_env(db=MockDB([
+            make_stmt(first=MockRow(id="conn-1", sender_id="usr-1", activity_id="act-1", status="pending")),
+            make_stmt(first=MockRow(id="mr-1", status="accepted")),
+            upd_stmt,
+            notif_stmt,
+        ]))
+        r = await worker.api_respond_peer_request(
+            self._req("PATCH", "/api/peers/conn-1/respond", {"action": "accept"}, token=token),
+            env, "conn-1",
+        )
+        assert r.status == 404
+        notif_stmt.bind.assert_not_called()
+
+    async def test_respond_accept_repairs_missing_thread_when_already_accepted(self):
+        token = _make_token(uid="usr-2")
+        repair_insert = make_stmt()
+        env = make_env(db=MockDB([
+            make_stmt(first=MockRow(id="conn-1", sender_id="usr-1", activity_id="act-1", status="accepted")),
+            make_stmt(first=None),  # no accepted thread yet
+            make_stmt(first=None),  # no pending/accepted thread
+            repair_insert,
+        ]))
+        r = await worker.api_respond_peer_request(
+            self._req("PATCH", "/api/peers/conn-1/respond", {"action": "accept"}, token=token),
+            env, "conn-1",
+        )
+        assert r.status == 200
+        repair_insert.bind.return_value.run.assert_awaited_once()
 
     async def test_dispatch_peer_routes(self):
         token = _make_token(uid="usr-1")

@@ -9914,34 +9914,39 @@ async def _find_user_by_email(env, email: str):
     return None
 
 
-async def _is_peer_rate_limited(env, sender_id: str) -> bool:
-    """Return True if sender has reached the hourly study buddy request attempt limit."""
+def _affected_rows(run_result):
+    """Return SQLite/D1 meta.changes integer if present on a run() result, else None."""
+    if run_result is None:
+        return None
+    meta = getattr(run_result, "meta", None)
+    if meta is not None:
+        changes = meta.get("changes") if isinstance(meta, dict) else getattr(meta, "changes", None)
+        if changes is not None:
+            return int(changes)
+    if isinstance(run_result, dict):
+        changes = (run_result.get("meta") or {}).get("changes")
+        if changes is not None:
+            return int(changes)
+    return None
+
+
+async def _consume_peer_attempt_slot(env, sender_id: str) -> bool:
+    """Atomically record a study buddy attempt if under 10 attempts in the past hour."""
+    sql = (
+        "INSERT INTO peer_connection_attempts (id, sender_id, created_at)"
+        " SELECT ?, ?, datetime('now')"
+        " WHERE (SELECT COUNT(*) FROM peer_connection_attempts"
+        " WHERE sender_id=? AND created_at > datetime('now', '-1 hour')) < 10"
+    )
     try:
-        cnt_row = await env.DB.prepare(
-            "SELECT COUNT(*) AS cnt FROM peer_connection_attempts"
-            " WHERE sender_id=? AND created_at > datetime('now', '-1 hour')"
-        ).bind(sender_id).first()
-        return bool(cnt_row and int(getattr(cnt_row, "cnt", 0) or 0) >= 10)
+        res = await env.DB.prepare(sql).bind(new_id(), sender_id, sender_id).run()
     except Exception as exc:
         if not _is_no_such_table_error(exc):
             raise
         await init_db(env)
-        return False
-
-
-async def _record_peer_attempt(env, sender_id: str) -> None:
-    """Record a study buddy request attempt independently of mutable connection rows."""
-    try:
-        await env.DB.prepare(
-            "INSERT INTO peer_connection_attempts (id, sender_id, created_at) VALUES (?, ?, datetime('now'))"
-        ).bind(new_id(), sender_id).run()
-    except Exception as exc:
-        if not _is_no_such_table_error(exc):
-            raise
-        await init_db(env)
-        await env.DB.prepare(
-            "INSERT INTO peer_connection_attempts (id, sender_id, created_at) VALUES (?, ?, datetime('now'))"
-        ).bind(new_id(), sender_id).run()
+        res = await env.DB.prepare(sql).bind(new_id(), sender_id, sender_id).run()
+    changes = _affected_rows(res)
+    return True if changes is None else changes > 0
 
 
 def _is_unique_constraint_error(exc: Exception) -> bool:
@@ -9966,9 +9971,8 @@ async def api_send_peer_request(req, env):
         if not target_email or "@" not in target_email:
             return ok(None, neutral_msg)
 
-        if await _is_peer_rate_limited(env, user["id"]):
+        if not await _consume_peer_attempt_slot(env, user["id"]):
             return err("Rate limit exceeded. Maximum 10 connection requests per hour.", 429)
-        await _record_peer_attempt(env, user["id"])
 
         target_user = await _find_user_by_email(env, target_email)
 
@@ -10054,9 +10058,6 @@ async def api_send_peer_request(req, env):
     if not recip_prof or not bool(getattr(recip_prof, "allow_buddy_requests", 0)):
         return err("This user is not accepting buddy requests", 403)
 
-    if await _is_peer_rate_limited(env, user["id"]):
-        return err("Rate limit exceeded. Maximum 10 connection requests per hour.", 429)
-
     existing = await env.DB.prepare(
         "SELECT id, status FROM peer_connections"
         " WHERE (sender_id=? AND recipient_id=?) OR (sender_id=? AND recipient_id=?)"
@@ -10068,10 +10069,11 @@ async def api_send_peer_request(req, env):
         if st == "pending":
             return err("A pending connection request already exists", 409)
         if st == "declined":
+            if not await _consume_peer_attempt_slot(env, user["id"]):
+                return err("Rate limit exceeded. Maximum 10 connection requests per hour.", 429)
             await env.DB.prepare(
                 "UPDATE peer_connections SET status='pending', sender_id=?, recipient_id=?, activity_id=?, updated_at=datetime('now') WHERE id=?"
             ).bind(user["id"], recipient_id, act_id, existing.id).run()
-            await _record_peer_attempt(env, user["id"])
             sender_name = await _resolve_display_name(env, user["id"])
             await _create_notification(
                 env, recipient_id, "peer_request",
@@ -10080,6 +10082,9 @@ async def api_send_peer_request(req, env):
                 existing.id
             )
             return ok({"id": existing.id, "status": "pending"}, "Connection request re-sent")
+
+    if not await _consume_peer_attempt_slot(env, user["id"]):
+        return err("Rate limit exceeded. Maximum 10 connection requests per hour.", 429)
 
     conn_id = new_id()
     try:
@@ -10091,7 +10096,6 @@ async def api_send_peer_request(req, env):
         if _is_unique_constraint_error(exc):
             return err("A pending connection request already exists", 409)
         raise
-    await _record_peer_attempt(env, user["id"])
 
     sender_name = await _resolve_display_name(env, user["id"])
     await _create_notification(
@@ -10102,6 +10106,33 @@ async def api_send_peer_request(req, env):
     )
 
     return ok({"id": conn_id, "status": "pending"}, "Connection request sent")
+
+
+async def _ensure_accepted_message_thread(env, user_a: str, user_b: str, activity_id) -> None:
+    """Reuse or promote a pending/accepted thread, or atomically insert a new accepted thread."""
+    existing_mr = await env.DB.prepare(
+        "SELECT id, status FROM message_requests"
+        " WHERE ((from_user_id=? AND to_user_id=?) OR (from_user_id=? AND to_user_id=?))"
+        " AND status IN ('accepted', 'pending')"
+        " ORDER BY CASE WHEN status='accepted' THEN 0 ELSE 1 END, created_at DESC LIMIT 1"
+    ).bind(user_a, user_b, user_b, user_a).first()
+
+    if existing_mr:
+        if getattr(existing_mr, "status", "") == "pending":
+            await env.DB.prepare(
+                "UPDATE message_requests SET status='accepted' WHERE id=? AND status='pending'"
+            ).bind(existing_mr.id).run()
+        return
+
+    src = "activity" if activity_id else "peer"
+    await env.DB.prepare(
+        "INSERT INTO message_requests (id, from_user_id, to_user_id, status, source, activity_id, created_at)"
+        " SELECT ?, ?, ?, 'accepted', ?, ?, datetime('now')"
+        " WHERE NOT EXISTS ("
+        "SELECT 1 FROM message_requests"
+        " WHERE ((from_user_id=? AND to_user_id=?) OR (from_user_id=? AND to_user_id=?))"
+        " AND status IN ('accepted', 'pending'))"
+    ).bind(new_id(), user_a, user_b, src, activity_id, user_a, user_b, user_b, user_a).run()
 
 
 async def api_respond_peer_request(req, env, connection_id: str):
@@ -10118,39 +10149,72 @@ async def api_respond_peer_request(req, env, connection_id: str):
     if action not in ("accept", "decline"):
         return err("Action must be 'accept' or 'decline'", 400)
 
+    if action == "decline":
+        conn = await env.DB.prepare(
+            "SELECT id, sender_id, activity_id, status FROM peer_connections"
+            " WHERE id=? AND recipient_id=? AND status='pending'"
+        ).bind(connection_id, user["id"]).first()
+        if not conn:
+            return err("Connection request not found or already handled", 404)
+
+        upd_res = await env.DB.prepare(
+            "UPDATE peer_connections SET status='declined', updated_at=datetime('now')"
+            " WHERE id=? AND recipient_id=? AND status='pending'"
+        ).bind(connection_id, user["id"]).run()
+        if _affected_rows(upd_res) == 0:
+            return err("Connection request not found or already handled", 404)
+        return ok({"id": connection_id, "status": "declined"}, "Connection request declined")
+
     conn = await env.DB.prepare(
-        "SELECT id, sender_id, activity_id FROM peer_connections WHERE id=? AND recipient_id=? AND status='pending'"
+        "SELECT id, sender_id, activity_id, status FROM peer_connections"
+        " WHERE id=? AND recipient_id=? AND status IN ('pending', 'accepted')"
     ).bind(connection_id, user["id"]).first()
     if not conn:
         return err("Connection request not found or already handled", 404)
 
-    new_status = "accepted" if action == "accept" else "declined"
-    await env.DB.prepare(
-        "UPDATE peer_connections SET status=?, updated_at=datetime('now') WHERE id=?"
-    ).bind(new_status, connection_id).run()
+    conn_status = getattr(conn, "status", "pending")
+    act_id = getattr(conn, "activity_id", None)
 
-    if action == "accept":
-        responder_name = await _resolve_display_name(env, user["id"])
-        await _create_notification(
-            env, conn.sender_id, "peer_accepted",
-            "Study Buddy Request Accepted",
-            f"{responder_name} accepted your connection request!",
-            connection_id
-        )
+    if conn_status == "accepted":
+        existing_accepted = await env.DB.prepare(
+            "SELECT id FROM message_requests"
+            " WHERE ((from_user_id=? AND to_user_id=?) OR (from_user_id=? AND to_user_id=?)) AND status='accepted'"
+        ).bind(conn.sender_id, user["id"], user["id"], conn.sender_id).first()
+        if existing_accepted:
+            return err("Connection request not found or already handled", 404)
         try:
-            existing_thread = await env.DB.prepare(
-                "SELECT id FROM message_requests WHERE ((from_user_id=? AND to_user_id=?) OR (from_user_id=? AND to_user_id=?)) AND status='accepted'"
-            ).bind(conn.sender_id, user["id"], user["id"], conn.sender_id).first()
-            if not existing_thread:
-                act_id = getattr(conn, "activity_id", None)
-                src = "activity" if act_id else "peer"
-                await env.DB.prepare(
-                    "INSERT INTO message_requests (id, from_user_id, to_user_id, status, source, activity_id, created_at) VALUES (?, ?, ?, 'accepted', ?, ?, datetime('now'))"
-                ).bind(new_id(), conn.sender_id, user["id"], src, act_id).run()
-        except Exception:
-            pass
+            await _ensure_accepted_message_thread(env, conn.sender_id, user["id"], act_id)
+        except Exception as exc:
+            await capture_exception(exc, req, env, "api_respond_peer_request.repair_thread")
+            return err("Could not initialize conversation thread", 500)
+        return ok({"id": connection_id, "status": "accepted"}, "Connection request accepted")
 
-    return ok({"id": connection_id, "status": new_status}, f"Connection request {new_status}")
+    try:
+        await _ensure_accepted_message_thread(env, conn.sender_id, user["id"], act_id)
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_respond_peer_request.ensure_thread")
+        return err("Could not initialize conversation thread", 500)
+
+    upd_res = await env.DB.prepare(
+        "UPDATE peer_connections SET status='accepted', updated_at=datetime('now')"
+        " WHERE id=? AND recipient_id=? AND status='pending'"
+    ).bind(connection_id, user["id"]).run()
+    if _affected_rows(upd_res) == 0:
+        return err("Connection request not found or already handled", 404)
+
+    try:
+        responder_name = await _resolve_display_name(env, user["id"])
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_respond_peer_request.resolve_name")
+        responder_name = "Someone"
+    await _create_notification(
+        env, conn.sender_id, "peer_accepted",
+        "Study Buddy Request Accepted",
+        f"{responder_name} accepted your connection request!",
+        connection_id
+    )
+
+    return ok({"id": connection_id, "status": "accepted"}, "Connection request accepted")
 
 
 async def api_delete_peer_connection(req, env, connection_id: str):

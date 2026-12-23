@@ -725,6 +725,49 @@
       const body = await res.json();
       if (!res.ok) throw new Error(body.error || 'Failed to load contacts');
 
+      const emailForm = document.getElementById('add-peer-email-form');
+      if (emailForm && !emailForm.dataset.bound) {
+        emailForm.dataset.bound = '1';
+        emailForm.addEventListener('submit', async (ev) => {
+          ev.preventDefault();
+          const input = document.getElementById('peer-email-input');
+          const feedback = document.getElementById('peer-email-feedback');
+          const btn = document.getElementById('peer-email-submit-btn');
+          const email = (input ? input.value : '').trim();
+          if (!email) return;
+
+          btn.disabled = true;
+          btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin text-xs"></i> Sending...';
+          if (feedback) feedback.textContent = 'Sending request...';
+
+          try {
+            const r = await fetch('/api/peers/request', {
+              method: 'POST',
+              headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },
+              body: JSON.stringify({ email })
+            });
+            const d = await r.json();
+            if (!r.ok) {
+              throw new Error(d.error || d.message || 'Failed to send buddy request');
+            }
+            const msg = d.message || 'We will send a request if that user exists';
+            if (feedback) {
+              feedback.className = 'text-xs text-teal-600 dark:text-teal-400 mt-1.5 font-medium';
+              feedback.textContent = msg;
+            }
+            if (input) input.value = '';
+          } catch (fetchErr) {
+            if (feedback) {
+              feedback.className = 'text-xs text-red-600 dark:text-red-400 mt-1.5 font-medium';
+              feedback.textContent = fetchErr.message || 'We will send a request if that user exists';
+            }
+          } finally {
+            btn.disabled = false;
+            btn.innerHTML = '<i class="fa-solid fa-paper-plane text-xs"></i><span>Send</span>';
+          }
+        });
+      }
+
       const contacts = (body.data && body.data.contacts) || body.contacts || [];
       if (!contacts.length) {
         list.innerHTML = '<div class="text-xs a1s-muted italic">No other participants yet.</div>';
@@ -744,7 +787,7 @@
         const isBuddy = ps.status === 'accepted';
 
         let actionBtn = '';
-        if (isBuddy || c.thread_status === 'accepted') {
+        if (isBuddy) {
           if (c.thread_status === 'accepted') {
             actionBtn = '<a href="/messages" class="a1-btn a1-btn--sm"><i class="fa-solid fa-comments" aria-hidden="true"></i>View conversation</a>';
           } else if (c.thread_status === 'pending') {
@@ -851,50 +894,6 @@
           }
         });
       });
-
-      // Email buddy request form handler
-      const emailForm = document.getElementById('add-peer-email-form');
-      if (emailForm && !emailForm.dataset.bound) {
-        emailForm.dataset.bound = '1';
-        emailForm.addEventListener('submit', async (ev) => {
-          ev.preventDefault();
-          const input = document.getElementById('peer-email-input');
-          const feedback = document.getElementById('peer-email-feedback');
-          const btn = document.getElementById('peer-email-submit-btn');
-          const email = (input ? input.value : '').trim();
-          if (!email) return;
-
-          btn.disabled = true;
-          btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin text-xs"></i> Sending...';
-          if (feedback) feedback.textContent = 'Sending request...';
-
-          try {
-            const r = await fetch('/api/peers/request', {
-              method: 'POST',
-              headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },
-              body: JSON.stringify({ email })
-            });
-            const d = await r.json();
-            if (!r.ok) {
-              throw new Error(d.error || d.message || 'Failed to send buddy request');
-            }
-            const msg = d.message || 'We will send a request if that user exists';
-            if (feedback) {
-              feedback.className = 'text-xs text-teal-600 dark:text-teal-400 mt-1.5 font-medium';
-              feedback.textContent = msg;
-            }
-            if (input) input.value = '';
-          } catch (fetchErr) {
-            if (feedback) {
-              feedback.className = 'text-xs text-red-600 dark:text-red-400 mt-1.5 font-medium';
-              feedback.textContent = fetchErr.message || 'We will send a request if that user exists';
-            }
-          } finally {
-            btn.disabled = false;
-            btn.innerHTML = '<i class="fa-solid fa-paper-plane text-xs"></i><span>Send</span>';
-          }
-        });
-      }
     } catch (err) {
       card.classList.add('hidden');
     }
