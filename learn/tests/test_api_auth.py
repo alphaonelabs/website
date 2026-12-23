@@ -4,6 +4,7 @@ Tests for api_register() and api_login() handlers.
 
 import base64
 import json
+from unittest.mock import AsyncMock
 import pytest
 from tests.helpers import load_worker, MockRequest, MockRow, MockDB, make_env, make_stmt, json_request
 
@@ -138,21 +139,25 @@ class TestApiRegister:
         assert "email" in data["message"].lower()
 
     async def test_name_defaults_to_username(self):
-        env = make_env(db=MockDB([make_stmt()]))
+        insert_user = make_stmt()
+        env = make_env(db=MockDB([insert_user, make_stmt()]))
         r = await worker.api_register(
             self._req({"username": "bob", "email": "bob@example.com", "password": STRONG_PASSWORD}), env
         )
         data = _parse(r)
-        assert data["success"] is True  # name is stored in DB, not returned in response
+        assert data["success"] is True
+        assert insert_user.bind.call_args.args[3] == _enc("bob")
 
     async def test_custom_name_preserved(self):
-        env = make_env(db=MockDB([make_stmt()]))
+        insert_user = make_stmt()
+        env = make_env(db=MockDB([insert_user, make_stmt()]))
         r = await worker.api_register(
             self._req({"username": "bob", "email": "b@b.com", "password": STRONG_PASSWORD, "name": "Robert"}),
             env,
         )
         data = _parse(r)
-        assert data["success"] is True  # name is stored in DB, not returned in response
+        assert data["success"] is True
+        assert insert_user.bind.call_args.args[3] == _enc("Robert")
 
     async def test_duplicate_user_returns_409(self):
         # Simulate UNIQUE constraint violation from D1
@@ -175,16 +180,21 @@ class TestApiRegister:
         )
         assert r.status == 500
 
-    async def test_registration_sends_verification_message(self):
+    async def test_registration_sends_verification_message(self, monkeypatch):
         # Registration no longer issues a token; user must verify email first.
+        send = AsyncMock(return_value=True)
+        monkeypatch.setattr(worker, "send_verification_email", send)
         env = make_env(db=MockDB([make_stmt()]))
-        r = await worker.api_register(
-            self._req({"username": "alice", "email": "a@b.com", "password": STRONG_PASSWORD}), env
-        )
+        request = self._req({"username": "alice", "email": "a@b.com", "password": STRONG_PASSWORD})
+        r = await worker.api_register(request, env)
         assert r.status == 200
         data = _parse(r)
         assert data["success"] is True
         assert "email" in data["message"].lower()
+        send.assert_awaited_once()
+        email, username, token, actual_env, actual_request = send.await_args.args
+        assert (email, username, actual_env, actual_request) == ("a@b.com", "alice", env, request)
+        assert isinstance(token, str) and token
 
     async def test_invalid_json_returns_400(self):
         req = MockRequest(method="POST", url="http://localhost/api/register",
