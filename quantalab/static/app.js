@@ -11,6 +11,7 @@ const state = {
   domain: 'physics',
   experiment: null,        // current experiment object
   params: {},              // current parameter values
+  currentMeasurements: [],
   animFrame: null,         // requestAnimationFrame handle
   chatHistory: [],         // [{role, content}, ...]
   mentorVisible: window.matchMedia('(min-width: 901px)').matches,
@@ -69,6 +70,7 @@ const expTitle = $('#expTitle');
 const expDesc = $('#expDescription');
 const controlsPanel = $('#controlsPanel');
 const measurements = $('#measurements');
+const exportMeasurementsBtn = $('#exportMeasurementsBtn');
 const objectivesList = $('#objectivesList');
 const simOverlay = $('#simOverlay');
 const chatMessages = $('#chatMessages');
@@ -236,6 +238,8 @@ function setOverlayStats(stats) {
 }
 
 function setMeasurements(items) {
+  state.currentMeasurements = items;
+  exportMeasurementsBtn.disabled = items.length === 0;
   measurements.innerHTML = items
     .map(
       (m) =>
@@ -245,9 +249,32 @@ function setMeasurements(items) {
     .join('');
 }
 
+function exportMeasurements() {
+  const { experiment, params, currentMeasurements } = state;
+  if (!experiment || currentMeasurements.length === 0) return;
+
+  const rows = [
+    ['Kind', 'Name', 'Value'],
+    ['Experiment', 'Title', experiment.title],
+    ...(experiment.parameters ?? []).map(({ id, label }) => ['Setting', label, params[id]]),
+    ...currentMeasurements.map(({ label, value }) => ['Measurement', label, value]),
+  ];
+  const quote = (value) => `"${String(value).replaceAll('"', '""')}"`;
+  const csv = rows.map((row) => row.map(quote).join(',')).join('\r\n') + '\r\n';
+  const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `${experiment.id}-measurements.csv`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+exportMeasurementsBtn.addEventListener('click', exportMeasurements);
+
 // ── Simulation Dispatcher ─────────────────────────────────────────────────
 
 function startSimulation(id) {
+  setMeasurements([]);
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   simOverlay.innerHTML = '';
   measurements.innerHTML = '';
