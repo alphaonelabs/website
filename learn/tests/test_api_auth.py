@@ -242,7 +242,7 @@ class TestApiLogin:
         env.AUTH_RATE_LIMIT_MAX_ATTEMPTS = 2
         return env
 
-    def _make_user_row(self, username="alice", password="password123", role="member", name="Alice"):
+    def _make_user_row(self, username="alice", password="Secret123!", role="member", name="Alice"):
         pw_hash = worker.hash_password(password, username)
         return MockRow(
             id="uid-alice",
@@ -256,7 +256,7 @@ class TestApiLogin:
 
     async def test_missing_username_returns_400(self):
         env = make_env()
-        r = await worker.api_login(self._req({"password": "password123"}), env)
+        r = await worker.api_login(self._req({"password": "Secret123!"}), env)
         assert r.status == 400
 
     async def test_missing_password_returns_400(self):
@@ -279,7 +279,7 @@ class TestApiLogin:
         row = self._make_user_row()
         env = make_env(db=MockDB([make_stmt(first=row)]))
         r = await worker.api_login(
-            self._req({"username": "alice", "password": "password123"}), env
+            self._req({"username": "alice", "password": "Secret123!"}), env
         )
         assert r.status == 200
         data = _parse(r)
@@ -292,7 +292,7 @@ class TestApiLogin:
         row = self._make_user_row()
         env = make_env(db=MockDB([make_stmt(first=row)]))
         r = await worker.api_login(
-            self._req({"username": "alice", "password": "password123"}), env
+            self._req({"username": "alice", "password": "Secret123!"}), env
         )
         token = _parse(r)["data"]["token"]
         payload = worker.verify_token(token, JWT)
@@ -312,11 +312,11 @@ class TestApiLogin:
             make_stmt(first=row),
         ])
 
-        req1 = self._req({"username": "alice", "password": "password123"})
+        req1 = self._req({"username": "alice", "password": "Secret123!"})
         req1.headers["CF-Connecting-IP"] = "203.0.113.10"
-        req2 = self._req({"username": "alice", "password": "password123"})
+        req2 = self._req({"username": "alice", "password": "Secret123!"})
         req2.headers["CF-Connecting-IP"] = "203.0.113.10"
-        req3 = self._req({"username": "alice", "password": "password123"})
+        req3 = self._req({"username": "alice", "password": "Secret123!"})
         req3.headers["CF-Connecting-IP"] = "203.0.113.10"
 
         first = await worker.api_login(req1, env)
@@ -342,24 +342,24 @@ class TestApiLogin:
         worker._AUTH_RATE_LIMIT_STATE.clear()
         monkeypatch.setattr(worker.time, "time", lambda: 1000)
 
-        req1 = self._req({"username": "alice", "password": "password123"})
+        req1 = self._req({"username": "alice", "password": "Secret123!"})
         req1.headers["CF-Connecting-IP"] = "198.51.100.10"
-        req2 = self._req({"username": "alice", "password": "password123"})
+        req2 = self._req({"username": "alice", "password": "Secret123!"})
         req2.headers["CF-Connecting-IP"] = "198.51.100.10"
 
         assert (await worker.api_login(req1, env)).status == 200
         assert (await worker.api_login(req2, env)).status == 200
 
         monkeypatch.setattr(worker.time, "time", lambda: 1000 + 61)
-        req3 = self._req({"username": "alice", "password": "password123"})
+        req3 = self._req({"username": "alice", "password": "Secret123!"})
         req3.headers["CF-Connecting-IP"] = "198.51.100.10"
         assert (await worker.api_login(req3, env)).status == 200
 
-        req4 = self._req({"username": "alice", "password": "password123"})
+        req4 = self._req({"username": "alice", "password": "Secret123!"})
         req4.headers["CF-Connecting-IP"] = "198.51.100.10"
         assert (await worker.api_login(req4, env)).status == 200
 
-        req5 = self._req({"username": "alice", "password": "password123"})
+        req5 = self._req({"username": "alice", "password": "Secret123!"})
         req5.headers["CF-Connecting-IP"] = "198.51.100.10"
         limited = await worker.api_login(req5, env)
         assert limited.status == 429
