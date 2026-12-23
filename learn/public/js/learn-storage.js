@@ -2,7 +2,7 @@ export const LEARN_DATABASE_NAME = "learn-local";
 export const LEARN_DATABASE_VERSION = 1;
 export const METADATA_STORE_NAME = "meta";
 
-const SENSITIVE_NAME = /(?:token|password|secret|credential|authorization|session)/i;
+const SENSITIVE_FIELD = /(?:^|[^a-z0-9])(?:token|access[_ -]?token|refresh[_ -]?token|auth[_ -]?token|api[_ -]?key|secret|client[_ -]?secret|session[_ -]?(?:id|key|token)|password|credentials?|authorization)(?=$|[^a-z0-9])/i;
 
 export class LearnStorageError extends Error {
   constructor(message, options = {}) {
@@ -70,18 +70,36 @@ function asError(error) {
   return error instanceof Error ? error : new Error(String(error || "Unknown error"));
 }
 
+function isSensitiveName(name) {
+  const words = name.replace(/([a-z\d])([A-Z])/g, "$1_$2");
+  return words.trim().toLowerCase() === "session" || SENSITIVE_FIELD.test(words);
+}
+
 function hasSensitiveName(value, seen = new Set()) {
   if (!value || typeof value !== "object") return false;
   if (seen.has(value)) return false;
   seen.add(value);
   if (Array.isArray(value)) return value.some((entry) => hasSensitiveName(entry, seen));
+  if (value instanceof Map) {
+    for (const [key, entry] of value) {
+      if ((typeof key === "string" && isSensitiveName(key)) ||
+          hasSensitiveName(key, seen) || hasSensitiveName(entry, seen)) return true;
+    }
+    return false;
+  }
+  if (value instanceof Set) {
+    for (const entry of value) {
+      if (hasSensitiveName(entry, seen)) return true;
+    }
+    return false;
+  }
   return Object.entries(value).some(
-    ([key, entry]) => SENSITIVE_NAME.test(key) || hasSensitiveName(entry, seen),
+    ([key, entry]) => isSensitiveName(key) || hasSensitiveName(entry, seen),
   );
 }
 
 function assertSafeKey(key) {
-  if (typeof key === "string" && SENSITIVE_NAME.test(key)) {
+  if (typeof key === "string" && isSensitiveName(key)) {
     throw new StorageSecurityError();
   }
 }
@@ -156,7 +174,7 @@ export async function openLearnStorage(options = {}) {
     throw new StorageUnavailableError();
   }
 
-  const version = options.version || LEARN_DATABASE_VERSION;
+  const version = options.version === undefined ? LEARN_DATABASE_VERSION : options.version;
   const migrations = normalizeMigrations(options.migrations);
   if (!Number.isInteger(version) || version < 1) {
     throw new StorageInitializationError("The database version must be a positive integer.");
@@ -167,6 +185,18 @@ export async function openLearnStorage(options = {}) {
 
   const database = await new Promise((resolve, reject) => {
     let request;
+    let failed = false;
+    const fail = (error) => {
+      failed = true;
+      reject(error);
+    };
+    const abortUpgrade = (transaction) => {
+      try {
+        transaction.abort();
+      } catch (error) {
+        if (error.name !== "InvalidStateError") throw error;
+      }
+    };
     try {
       request = indexedDB.open(LEARN_DATABASE_NAME, version);
     } catch (error) {
@@ -175,26 +205,38 @@ export async function openLearnStorage(options = {}) {
     }
 
     request.onupgradeneeded = (event) => {
+      const transaction = event.target.transaction;
+      if (failed) {
+        abortUpgrade(transaction);
+        return;
+      }
       try {
         for (const migration of migrations) {
           if (migration.version > event.oldVersion && migration.version <= event.newVersion) {
-            migration.migrate(event.target.result, event.target.transaction, event.oldVersion);
+            const result = migration.migrate(event.target.result, transaction, event.oldVersion);
+            if (result && typeof result.then === "function") {
+              Promise.resolve(result).catch(() => {});
+              throw new TypeError("IndexedDB migrations must run synchronously.");
+            }
           }
         }
       } catch (error) {
-        request.transaction.abort();
-        reject(new StorageMigrationError("IndexedDB migration failed.", { cause: asError(error) }));
+        fail(new StorageMigrationError("IndexedDB migration failed.", { cause: asError(error) }));
+        abortUpgrade(transaction);
       }
     };
     request.onblocked = () => {
-      reject(new StorageInitializationError("IndexedDB upgrade is blocked by another connection."));
+      fail(new StorageInitializationError("IndexedDB upgrade is blocked by another connection."));
     };
     request.onerror = () => {
-      reject(new StorageInitializationError("IndexedDB could not be initialized.", {
+      fail(new StorageInitializationError("IndexedDB could not be initialized.", {
         cause: request.error || undefined,
       }));
     };
-    request.onsuccess = () => resolve(request.result);
+    request.onsuccess = () => {
+      if (failed) request.result.close();
+      else resolve(request.result);
+    };
   }).catch((error) => {
     if (error instanceof LearnStorageError) throw error;
     throw new StorageInitializationError("IndexedDB initialization failed.", { cause: asError(error) });

@@ -169,9 +169,9 @@ storage.close();
 Versioned migrations are supplied as ordered `{ version, migrate }` entries.
 Version `1` creates the initial `meta` object store, whose records use a
 string `key` property. A later feature must add a higher migration version
-instead of changing an existing migration. Migration callbacks run inside the
-`onupgradeneeded` transaction and initialization rejects if any migration
-fails.
+instead of changing an existing migration. Migration callbacks must run
+synchronously inside the `onupgradeneeded` transaction. Initialization rejects
+if a migration fails or returns a promise.
 
 The wrapper reports unavailable IndexedDB with `StorageUnavailableError`,
 quota failures with `StorageQuotaError`, initialization or migration failures
@@ -181,10 +181,11 @@ store for persistent writes. Credential-like keys and nested credential fields
 are rejected, and authentication tokens must remain in the existing
 authentication storage.
 
-The focused tests use the real `fake-indexeddb` implementation:
+From `learn/`, install the test dependencies and run the focused suite:
 
 ```bash
-npm --prefix learn run test:indexeddb
+npm ci
+npm run test:indexeddb
 ```
 
 For browser validation, serve `public/` over HTTP, open DevTools Application >

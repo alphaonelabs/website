@@ -3,6 +3,7 @@ import test from "node:test";
 import { indexedDB } from "fake-indexeddb";
 import {
   LEARN_DATABASE_NAME,
+  StorageInitializationError,
   StorageMigrationError,
   StorageQuotaError,
   StorageSecurityError,
@@ -77,7 +78,57 @@ test("failed migrations reject initialization", async () => {
 });
 
 test("reports unavailable IndexedDB", async () => {
-  await assert.rejects(openLearnStorage({ indexedDB: undefined }), StorageUnavailableError);
+  await assert.rejects(openLearnStorage({ indexedDB: null }), StorageUnavailableError);
+});
+
+test("rejects explicit invalid versions", async () => {
+  for (const version of [0, null, false, "", 1.5]) {
+    await assert.rejects(openLearnStorage({ indexedDB, version }), StorageInitializationError);
+  }
+});
+
+test("rolls back asynchronously failing and already-aborted migrations", async () => {
+  const initial = await openLearnStorage({ indexedDB });
+  initial.close();
+  for (const migrate of [
+    async (db) => {
+      db.createObjectStore("unsaved");
+      throw new Error("asynchronous failure");
+    },
+    (_db, transaction) => {
+      transaction.abort();
+      throw new Error("explicit abort");
+    },
+  ]) {
+    await assert.rejects(
+      openLearnStorage({ indexedDB, version: 2, migrations: [{ version: 2, migrate }] }),
+      StorageMigrationError,
+    );
+    const unchanged = await openLearnStorage({ indexedDB });
+    assert.equal(unchanged.database.objectStoreNames.contains("unsaved"), false);
+    unchanged.close();
+  }
+});
+
+test("a rejected blocked open never runs its migration or holds another connection", async () => {
+  const initial = await openLearnStorage({ indexedDB });
+  initial.database.onversionchange = null;
+  let blockedMigrationRan = false;
+  try {
+    await assert.rejects(
+      openLearnStorage({
+        indexedDB,
+        version: 2,
+        migrations: [{ version: 2, migrate() { blockedMigrationRan = true; } }],
+      }),
+      /upgrade is blocked/,
+    );
+  } finally {
+    initial.close();
+  }
+  const upgraded = await openLearnStorage({ indexedDB, version: 2 });
+  assert.equal(blockedMigrationRan, false);
+  upgraded.close();
 });
 
 test("classifies quota failures and transaction failures", async () => {
@@ -97,7 +148,18 @@ test("rejects credential-like metadata and never writes it", async () => {
   const storage = await openLearnStorage({ indexedDB: freshIndexedDB() });
   await assert.rejects(storage.put({ key: "edu_token", value: "secret" }), StorageSecurityError);
   await assert.rejects(storage.put({ key: "safe", value: { password: "secret" } }), StorageSecurityError);
+  await assert.rejects(
+    storage.put({ key: "safe", value: new Map([["password", "secret"]]) }),
+    StorageSecurityError,
+  );
+  const nested = new Set();
+  nested.add(nested);
+  nested.add({ refreshToken: "secret" });
+  await assert.rejects(storage.put({ key: "safe", value: nested }), StorageSecurityError);
   assert.deepEqual(await storage.list(), []);
+  const ordinary = { key: "quiz-session-count", value: { tokenizerVersion: 2, sessionCount: 1 } };
+  await storage.put(ordinary);
+  assert.deepEqual(await storage.get(ordinary.key), ordinary);
   storage.close();
 });
 
