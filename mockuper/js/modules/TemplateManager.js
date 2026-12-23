@@ -178,6 +178,9 @@ export default class TemplateManager {
       el.id = String(base + i);
     });
 
+    // A restored project or a newly selected page may not have a history entry yet.
+    state.saveHistory({ skipUnchanged: true });
+
     // Advance the counter past all ids we just assigned
     state.nextElementId = base + copied.length;
 

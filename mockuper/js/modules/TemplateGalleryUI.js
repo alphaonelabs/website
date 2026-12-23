@@ -26,7 +26,6 @@ export default class TemplateGalleryUI {
             const card = document.createElement('button');
             card.className = 'tg-card';
             card.dataset.templateId = tpl.id;
-            card.setAttribute('role', 'listitem');
             card.innerHTML = `
                 <span class="tg-thumb" aria-hidden="true">${tpl.thumbnail}</span>
                 <span class="tg-name">${tpl.name}</span>
@@ -46,9 +45,32 @@ export default class TemplateGalleryUI {
             if (e.target === this.backdrop) this.close();
         });
 
-        // Escape key to close
-        document.addEventListener('keydown', (e) => {
-            if (e.key === 'Escape' && !this.backdrop.hidden) this.close();
+        this.backdrop.addEventListener('keydown', (event) => {
+            // Keep the editor's document-level shortcuts out of the gallery.
+            event.stopPropagation();
+            if (event.key === 'Escape') {
+                event.preventDefault();
+                this.close();
+                return;
+            }
+            if (event.key !== 'Tab') return;
+
+            const buttons = this.backdrop.querySelectorAll('button:not(:disabled)');
+            const first = buttons[0];
+            const last = buttons[buttons.length - 1];
+            if (event.shiftKey && document.activeElement === first) {
+                event.preventDefault();
+                last.focus();
+            } else if (!event.shiftKey && document.activeElement === last) {
+                event.preventDefault();
+                first.focus();
+            }
+        });
+
+        document.addEventListener('focusin', (event) => {
+            if (!this.backdrop.hidden && !this.backdrop.contains(event.target)) {
+                this.closeBtn.focus();
+            }
         });
     }
 
