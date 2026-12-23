@@ -87,6 +87,7 @@ jobs:
 
   learn-a11y:
     name: Learn accessibility (report-only)
+    timeout-minutes: 15
     needs: changes
     if: needs.changes.outputs.learn == 'true'
     runs-on: ubuntu-latest
@@ -116,7 +117,7 @@ jobs:
   # The one required status check: passes only when every check that ran passed.
   result:
     name: Project checks result
-    needs: [changes, worker, app, learn-a11y]
+    needs: [changes, worker, app]
     if: always()
     runs-on: ubuntu-latest
     steps:
