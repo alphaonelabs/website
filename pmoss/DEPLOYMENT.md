@@ -82,8 +82,9 @@ name = "pmoss"
 GITHUB_REDIRECT_URI = "https://pmoss.alphaonelabs.com/auth/callback"
 ```
 
-`pmoss.alphaonelabs.com` is the configured live domain. If deploying your
-own copy, configure a domain for your Worker and use that same domain in the
+`pmoss.alphaonelabs.com` is the configured live domain. For a separate deployment,
+choose a unique Worker name in your Cloudflare account before running any
+`wrangler secret put` commands. Use your Worker's domain in both the GitHub
 OAuth app and `GITHUB_REDIRECT_URI`.
 
 ### 6. Set Secrets

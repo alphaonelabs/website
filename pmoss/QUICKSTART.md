@@ -106,8 +106,11 @@ Update `wrangler.toml`:
 
 ```toml
 [vars]
-GITHUB_REDIRECT_URI = "https://pmoss.alphaonelabs.com/auth/callback"
+GITHUB_REDIRECT_URI = "https://your-worker.example.com/auth/callback"
 ```
+
+Use your deployment's real URL and the same authorization callback you registered
+in the GitHub OAuth app.
 
 Redeploy:
 

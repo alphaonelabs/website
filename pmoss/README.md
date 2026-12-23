@@ -157,7 +157,7 @@ wrangler deploy
 
 ### Initial Setup
 
-1. Navigate to [pmoss.alphaonelabs.com](https://pmoss.alphaonelabs.com/)
+1. Open your deployed Worker's URL, or use [pmoss.alphaonelabs.com](https://pmoss.alphaonelabs.com/) for the shared service.
 2. Click "Connect with GitHub" to authenticate
 3. Enter a repository in the format `owner/repo`
 4. Click "Sync" to initially sync issues from GitHub
@@ -182,7 +182,7 @@ For real-time synchronization, set up a webhook:
 
 1. Go to your repository settings → Webhooks
 2. Add a new webhook:
-   - **Payload URL**: `https://pmoss.alphaonelabs.com/webhook`
+   - **Payload URL**: Your Worker's URL followed by `/webhook`. Use `https://pmoss.alphaonelabs.com/webhook` for the shared service.
    - **Content type**: `application/json`
    - **Secret**: Use the same value as `GITHUB_WEBHOOK_SECRET`
    - **Events**: Select "Issues"

@@ -8,6 +8,10 @@ Complete API reference for the OSS Project Management system.
 https://pmoss.alphaonelabs.com
 ```
 
+The examples use the shared live service. For a separate deployment, replace
+`https://pmoss.alphaonelabs.com` in every request and webhook URL with your own
+Worker's origin. Send your session credential only to the deployment that issued it.
+
 ## Authentication
 
 All API endpoints (except `/auth`, `/auth/callback`, and `/webhook`) require authentication via session cookie.

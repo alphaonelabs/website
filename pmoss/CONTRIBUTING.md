@@ -34,6 +34,9 @@ cp .dev.vars.example .dev.vars
 # Add your GitHub OAuth credentials to .dev.vars
 ```
 
+Set `GITHUB_REDIRECT_URI=http://localhost:8787/auth/callback` in `.dev.vars`.
+Use the same authorization callback URL in your development GitHub OAuth app.
+
 Wrangler uses the `pmoss` D1 binding from `wrangler.toml`. Initialize the local database and start the Worker:
 
 ```bash
