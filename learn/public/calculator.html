@@ -179,14 +179,17 @@
 
     /* Fullscreen overlay */
     #fs-overlay {
-      position: fixed; inset: 0; z-index: 9999;
-      display: flex; flex-direction: column;
+      position: fixed; inset: 0;
+      width: 100%; height: 100%; max-width: none; max-height: none;
+      margin: 0; padding: 0; border: 0;
       background: #fff;
     }
+    #fs-overlay[open] { display: flex; flex-direction: column; }
+    body:has(#fs-overlay[open]) { overflow: hidden; }
     .dark #fs-overlay { background: #0a0a0a; }
-    #fs-overlay.hidden { display: none; }
     #fs-canvas { cursor: grab; display: block; flex: 1; width: 100%; touch-action: none; }
     #fs-canvas:active { cursor: grabbing; }
+    #fs-canvas:focus-visible { outline: 2px solid #0d9488; outline-offset: -2px; }
 
     /* Tooltip */
     [title] { position: relative; }
@@ -311,6 +314,9 @@
               <button type="button" class="ctrl-btn" onclick="exportPNG()" title="Export PNG"><i class="fas fa-download"></i>Export</button>
             </div>
           </div>
+          <button type="button" class="ctrl-btn w-full" onclick="toggleFullscreen()" aria-haspopup="dialog" aria-controls="fs-overlay">
+            <i class="fas fa-expand" aria-hidden="true"></i>Fullscreen
+          </button>
         </div>
 
         <div class="panel-section-header">
@@ -379,9 +385,9 @@
 </main>
 
 <!-- Fullscreen overlay -->
-<div id="fs-overlay" class="hidden">
-  <div class="flex items-center justify-between px-4 py-2 border-b border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 flex-shrink-0">
-    <span class="font-bold text-sm text-gray-700 dark:text-gray-200 flex items-center gap-2">
+<dialog id="fs-overlay" aria-labelledby="fs-title">
+  <div id="fs-toolbar" class="flex items-center justify-between px-4 py-2 border-b border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 flex-shrink-0">
+    <span id="fs-title" class="font-bold text-sm text-gray-700 dark:text-gray-200 flex items-center gap-2">
       <i class="fas fa-calculator text-teal-500"></i>Graphing Calculator — Fullscreen
     </span>
     <div class="flex gap-2">
@@ -393,8 +399,9 @@
       </button>
     </div>
   </div>
-  <canvas id="fs-canvas" role="img" aria-label="Fullscreen graph"></canvas>
-</div>
+  <canvas id="fs-canvas" role="img" tabindex="0" autofocus
+          aria-label="Fullscreen graph. Arrow keys pan. Plus and minus zoom. Escape closes fullscreen."></canvas>
+</dialog>
 
 {% endblock %}
 
@@ -740,7 +747,7 @@ canvas.addEventListener('touchmove', e => {
 canvas.addEventListener('touchend', () => { drag.on = false; touch.dist = null; });
 
 // keyboard navigation
-canvas.addEventListener('keydown', e => {
+function navigateGraph(e) {
   switch (e.key) {
     case 'ArrowLeft':  panLeft();  break;
     case 'ArrowRight': panRight(); break;
@@ -751,7 +758,9 @@ canvas.addEventListener('keydown', e => {
     default: return;
   }
   e.preventDefault();
-});
+}
+
+canvas.addEventListener('keydown', navigateGraph);
 
 // equation management
 
@@ -1020,26 +1029,34 @@ function exportPNG(fromFs) {
 // fullscreen
 
 const fsOverlay = document.getElementById('fs-overlay');
+const fsToolbar = document.getElementById('fs-toolbar');
 const fsCanvas  = document.getElementById('fs-canvas');
 const fsCtx     = fsCanvas.getContext('2d');
-let fsDpr       = 1;
-let fsOn        = false;
 
 function toggleFullscreen() {
-  fsOn = !fsOn;
-  if (fsOn) {
-    fsOverlay.classList.remove('hidden');
-    document.body.style.overflow = 'hidden';
-    setupFs();
-  } else {
-    fsOverlay.classList.add('hidden');
-    document.body.style.overflow = '';
+  if (fsOverlay.open) {
+    fsOverlay.close();
+    return;
   }
+  fsOverlay.showModal();
+  setupFs();
 }
 
+fsOverlay.addEventListener('close', () => {
+  if (!fsOverlay.open) {
+    fsDrag.on = false;
+    draw();
+  }
+});
+fsCanvas.addEventListener('keydown', event => {
+  navigateGraph(event);
+  if (event.defaultPrevented) drawFs(fsCanvas.clientWidth, fsCanvas.clientHeight);
+});
+
 function setupFs() {
-  fsDpr = window.devicePixelRatio || 1;
-  const w = window.innerWidth, h = window.innerHeight - 44;
+  const fsDpr = window.devicePixelRatio || 1;
+  const w = fsOverlay.clientWidth;
+  const h = Math.max(1, fsOverlay.clientHeight - fsToolbar.offsetHeight);
   fsCanvas.width  = w * fsDpr; fsCanvas.height = h * fsDpr;
   fsCanvas.style.width = w + 'px'; fsCanvas.style.height = h + 'px';
   fsCtx.setTransform(1,0,0,1,0,0); fsCtx.scale(fsDpr, fsDpr);
@@ -1130,14 +1147,14 @@ fsCanvas.addEventListener('wheel', e => {
 
 new MutationObserver(() => {
   draw();
-  if (fsOn) drawFs(fsCanvas.clientWidth, fsCanvas.clientHeight);
+  if (fsOverlay.open) drawFs(fsCanvas.clientWidth, fsCanvas.clientHeight);
 }).observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
 
 // init
 
 window.addEventListener('resize', () => {
   resizeCanvas();
-  if (fsOn) setupFs();
+  if (fsOverlay.open) setupFs();
 });
 
 document.addEventListener('DOMContentLoaded', () => {
