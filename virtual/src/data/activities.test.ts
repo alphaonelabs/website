@@ -167,7 +167,10 @@ describe("selectForCampus", () => {
       activity({ id: "draft", status: "draft" }),
       activity({ id: "unknown", status: "archived" }),
       activity({ id: "live", status: "published" }),
+      activity({ id: "draft-study", type: "study_group", status: "draft" }),
+      activity({ id: "archived-study", type: "study_group", status: "archived" }),
     ]);
     expect(selected.hall.flatMap((group) => group.items).map((item) => item.id)).toEqual(["live"]);
+    expect(selected.study).toEqual([]);
   });
 });

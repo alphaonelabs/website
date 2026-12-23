@@ -36,6 +36,7 @@ describe("layoutRows", () => {
     const group: ActivityGroup = { label: "Courses", items: [activity("1"), activity("2")] };
     const result = layoutRows([group], [row("0")]);
     expect(result.kiosks.map(({ activity }) => activity.id)).toEqual(["1", "2"]);
+    expect(result.kiosks.map(({ slot }) => slot)).toEqual(row("0").slots);
     expect(result.headers).toEqual([{
       slot: row("0").header,
       label: "Courses",

@@ -19,6 +19,15 @@ describe("footprint", () => {
     expect(box.maxZ).toBeCloseTo(2);
   });
 
+  it("includes both width and depth at a 45-degree rotation", () => {
+    const bounds = footprint(0, 0, 4, 2, Math.PI / 4);
+    const halfExtent = 3 / Math.SQRT2;
+    expect(bounds.minX).toBeCloseTo(-halfExtent);
+    expect(bounds.maxX).toBeCloseTo(halfExtent);
+    expect(bounds.minZ).toBeCloseTo(-halfExtent);
+    expect(bounds.maxZ).toBeCloseTo(halfExtent);
+  });
+
   it("keeps the correct origin for a rotated footprint", () => {
     const box = footprint(6, -3, 4, 2, Math.PI / 2);
     expect(box.minX).toBeCloseTo(5);
