@@ -309,6 +309,8 @@ class TestUserCalendarFeed:
         # Hosted session
         assert "SUMMARY:[Teaching] Advanced Python: Office Hours" in resp.body
         assert "LOCATION:Discord Stage" in resp.body
+        assert resp.headers["Cache-Control"] == "private, no-store"
+        assert resp.headers["Vary"] == "Authorization"
 
     async def test_authorized_via_bearer_header(self):
         user_tok = _make_user_token(uid="student-42")
@@ -322,6 +324,8 @@ class TestUserCalendarFeed:
         resp = await worker.api_user_calendar_ics(req, env)
         assert resp.status == 200
         assert "BEGIN:VCALENDAR" in resp.body
+        assert resp.headers["Cache-Control"] == "private, no-store"
+        assert resp.headers["Vary"] == "Authorization"
 
 
 # ===========================================================================
