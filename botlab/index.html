@@ -235,8 +235,9 @@
 
   <a1-footer source="botlab"></a1-footer>
 
-  <!-- Rebuild landing.js and tailwind.css, then commit both generated files:
-       npm ci && npm run build -->
+  <!-- From botlab, rebuild landing.js and tailwind.css, then commit both files:
+       npm ci && npm run build
+       After those files are committed, npm run check fails if they are stale or missing. -->
   <script src="landing.js"></script>
 </body>
 </html>
