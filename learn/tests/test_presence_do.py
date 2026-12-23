@@ -149,9 +149,11 @@ class TestPresenceDOOnFetch:
 
     async def test_rejects_invalid_token(self):
         do  = _make_presence_do()
-        req = _make_request(upgrade="websocket", token="invalid.token.value")
+        token = worker.create_token("alice", "Alice", "student", "different-test-secret")
+        req = _make_request(upgrade="websocket", token=token, user_id="alice")
         resp = await do.on_fetch(req)
         assert resp.status == 401
+        assert do.sessions == {}
 
     async def test_accepts_spectator_but_not_in_presence(self):
         do  = _make_presence_do()
