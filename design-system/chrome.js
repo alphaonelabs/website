@@ -169,6 +169,7 @@
       if (toggle) toggle.addEventListener("click", () => window.A1Theme.toggle());
       const header = root.querySelector("header");
       const burger = root.querySelector(".mobile");
+      const brand = root.querySelector(".brand");
       const drawer = root.querySelector(".drawer");
       const setDrawerOpen = (open, returnFocus = false) => {
         header.classList.toggle("open", open);
@@ -177,7 +178,8 @@
         if (open) {
           drawer.querySelector("a")?.focus();
         } else if (returnFocus) {
-          burger.focus();
+          const target = burger.getClientRects().length ? burger : brand;
+          target.focus();
         }
       };
       burger.addEventListener("click", () => {

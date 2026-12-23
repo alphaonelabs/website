@@ -27,6 +27,10 @@ function createHeader() {
     },
   };
   const burger = {
+    visible: true,
+    getClientRects() {
+      return this.visible ? [{}] : [];
+    },
     focus() {
       activeElement = this;
     },
@@ -45,9 +49,11 @@ function createHeader() {
   const drawer = { querySelector: () => drawerLink };
   const details = {
     open: false,
-    contains: () => false,
+    contains: (element) => element === summary || element === sitesLink,
   };
-  const summary = { focus() {} };
+  const summary = { focus() { activeElement = this; } };
+  const sitesLink = {};
+  const brand = { focus() { activeElement = this; } };
   headerFocusTargets.add(burger);
   headerFocusTargets.add(drawerLink);
 
@@ -58,6 +64,7 @@ function createHeader() {
         ".toggle": null,
         header,
         ".mobile": burger,
+        ".brand": brand,
         ".drawer": drawer,
         details,
         "details summary": summary,
@@ -110,11 +117,15 @@ function createHeader() {
 
   return {
     attributes,
+    brand,
     burger,
     burgerListeners,
     drawerLink,
     documentListeners,
+    details,
     header,
+    sitesLink,
+    summary,
     getActiveElement: () => activeElement,
     setActiveElement(element) {
       activeElement = element;
@@ -123,9 +134,10 @@ function createHeader() {
 }
 
 test("Escape closes the drawer and returns focus to the toggle from inside the header", () => {
-  const { attributes, burger, burgerListeners, documentListeners, getActiveElement, header } = createHeader();
+  const { attributes, burger, burgerListeners, documentListeners, drawerLink, getActiveElement, header } = createHeader();
   burgerListeners.click();
   assert.equal(header.classList.open, true);
+  assert.equal(getActiveElement(), drawerLink);
 
   let prevented = false;
   documentListeners.keydown({ key: "Escape", preventDefault: () => { prevented = true; } });
@@ -135,6 +147,42 @@ test("Escape closes the drawer and returns focus to the toggle from inside the h
   assert.equal(attributes.get("aria-label"), "Open menu");
   assert.equal(getActiveElement(), burger);
   assert.equal(prevented, true);
+});
+
+test("Escape restores focus to the visible brand after widening the viewport", () => {
+  const { brand, burger, burgerListeners, documentListeners, getActiveElement, header } = createHeader();
+  burgerListeners.click();
+  burger.visible = false;
+
+  documentListeners.keydown({ key: "Escape", preventDefault() {} });
+
+  assert.equal(header.classList.open, false);
+  assert.equal(getActiveElement(), brand);
+});
+
+test("Escape closes Sites and restores focus to its summary", () => {
+  const { details, documentListeners, sitesLink, summary, getActiveElement, setActiveElement } = createHeader();
+  details.open = true;
+  setActiveElement(sitesLink);
+  let prevented = false;
+
+  documentListeners.keydown({ key: "Escape", preventDefault: () => { prevented = true; } });
+
+  assert.equal(details.open, false);
+  assert.equal(getActiveElement(), summary);
+  assert.equal(prevented, true);
+});
+
+test("Clicking outside closes Sites and the mobile drawer", () => {
+  const { attributes, burgerListeners, details, documentListeners, header } = createHeader();
+  burgerListeners.click();
+  details.open = true;
+
+  documentListeners.click({ composedPath: () => [{}] });
+
+  assert.equal(details.open, false);
+  assert.equal(header.classList.open, false);
+  assert.equal(attributes.get("aria-expanded"), "false");
 });
 
 test("Escape closes the drawer without moving focus or preventing default outside the header", () => {
