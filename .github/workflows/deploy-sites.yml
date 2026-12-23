@@ -44,9 +44,33 @@ jobs:
           echo "projects=$(echo "$picked" | jq -R . | jq -sc 'map(select(length > 0))')" >> "$GITHUB_OUTPUT"
           echo "Deploying: $(echo $picked)"
 
-  deploy:
+  # BotLab's npm build runs untrusted package code. Verify the committed assets
+  # on a runner that never receives production Cloudflare credentials.
+  botlab-verify:
     needs: plan
-    if: needs.plan.outputs.projects != '[]'
+    if: contains(fromJSON(needs.plan.outputs.projects), 'botlab')
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: botlab
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build
+        run: |
+          npm ci
+          npm run build
+      - name: Verify BotLab generated assets
+        run: npm run check
+
+  deploy:
+    needs: [plan, botlab-verify]
+    if: >-
+      !cancelled() &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.projects != '[]'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -58,9 +82,6 @@ jobs:
     defaults:
       run:
         working-directory: ${{ matrix.project }}
-    env:
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -79,12 +100,25 @@ jobs:
           python scripts/generate_leaderboard.py
 
       - name: Build
-        if: hashFiles(format('{0}/package.json', matrix.project)) != ''
+        if: matrix.project != 'botlab' && hashFiles(format('{0}/package.json', matrix.project)) != ''
         run: |
           npm ci
           if jq -e '.scripts.build' package.json >/dev/null; then npm run build; fi
 
+      - name: Require BotLab verification
+        if: matrix.project == 'botlab'
+        env:
+          VERIFY_RESULT: ${{ needs.botlab-verify.result }}
+        run: |
+          if [ "$VERIFY_RESULT" != "success" ]; then
+            echo "::error::BotLab assets must be verified on a separate runner before deployment."
+            exit 1
+          fi
+
       - name: Deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           args=()
           # learn's domains (learn., apex, www) are attached in Cloudflare; leave them alone.
@@ -98,6 +132,7 @@ jobs:
         # otherwise outlive the deploy, so drop the main pages for this site.
         env:
           ZONE_ID: 6f9d9bc5260431584221266afda142e5
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
           hosts=$(grep -oE 'pattern = "[^"]+"' wrangler.toml | cut -d'"' -f2)
           [ "${{ matrix.project }}" = learn ] && hosts="learn.alphaonelabs.com alphaonelabs.com www.alphaonelabs.com"

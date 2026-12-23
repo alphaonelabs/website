@@ -58,18 +58,26 @@ Look for issues labeled `good first issue` — these are perfect for newcomers!
 # 1. Fork the repository on GitHub
 
 # 2. Clone your fork
-git clone https://github.com/YOUR_USERNAME/alphaonelabs-virtual-robotics-playground.git
-cd alphaonelabs-virtual-robotics-playground
+git clone https://github.com/YOUR_USERNAME/website.git
+cd website/botlab
 
 # 3. Add upstream remote
-git remote add upstream https://github.com/alphaonelabs/alphaonelabs-virtual-robotics-playground.git
+git remote add upstream https://github.com/alphaonelabs/website.git
 
-# 4. (Optional) Start local server
+# 4. Rebuild generated landing-page assets
+# landing.jsx is the source. landing.js and tailwind.css are generated.
+# Run these commands from website/botlab, where package.json lives.
+npm ci
+npm run build
+npm run check
+
+# 5. (Optional) Start local server
 python3 -m http.server 8000
 
-# 5. Open in browser
+# 6. Open in browser
 # Direct: Open index.html in your browser
 # Server: Visit http://localhost:8000
+# Preview only after the rebuild, so the page loads the new landing.js and tailwind.css.
 ```
 
 ---
@@ -89,9 +97,11 @@ git checkout -b feature/your-feature-name
 
 ### **Step 2: Make Your Changes**
 
-- Edit `index.html` for landing page changes
+- Edit `landing.jsx` for landing-page behavior, and `tailwind.input.css` or `tailwind.config.js` for landing-page styles
+- Changes to `index.html`, `landing.jsx`, `tailwind.input.css`, or `tailwind.config.js` can change the generated assets
+- After those edits, run `npm run build` and commit the regenerated `landing.js` and `tailwind.css`. `npm run check` fails if those committed files are stale or missing.
 - Edit `home.html` for simulator changes
-- Test thoroughly in multiple browsers
+- Preview `index.html` only after the rebuild, then test thoroughly in multiple browsers
 
 ### **Step 3: Test Your Changes**
 
