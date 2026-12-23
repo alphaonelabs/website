@@ -623,6 +623,7 @@ class TestPeerConnections:
     async def test_respond_accept_promotes_existing_pending_message_request(self):
         token = _make_token(uid="usr-2")
         promote_stmt = make_stmt()
+        promote_stmt.bind.return_value.run = AsyncMock(return_value=MockRow(meta={"changes": 1}))
         upd_stmt = make_stmt()
         upd_stmt.bind.return_value.run = AsyncMock(return_value=MockRow(meta={"changes": 1}))
         env = make_env(db=MockDB([
@@ -640,6 +641,55 @@ class TestPeerConnections:
         )
         assert r.status == 200
         promote_stmt.bind.assert_called_with("mr-pending")
+        promote_stmt.bind.return_value.run.assert_awaited_once()
+
+    async def test_respond_accept_recovers_when_pending_promotion_changes_zero_rows(self):
+        token = _make_token(uid="usr-2")
+        promote_stmt = make_stmt()
+        promote_stmt.bind.return_value.run = AsyncMock(return_value=MockRow(meta={"changes": 0}))
+        fallback_insert_stmt = make_stmt()
+        fallback_insert_stmt.bind.return_value.run = AsyncMock(return_value=MockRow(meta={"changes": 1}))
+        upd_stmt = make_stmt()
+        upd_stmt.bind.return_value.run = AsyncMock(return_value=MockRow(meta={"changes": 1}))
+        env = make_env(db=MockDB([
+            make_stmt(first=MockRow(id="conn-1", sender_id="usr-1", activity_id="act-1", status="pending")),
+            make_stmt(first=MockRow(id="mr-pending", status="pending")),
+            promote_stmt,
+            fallback_insert_stmt,
+            upd_stmt,
+            make_stmt(first=MockRow(name="Bob", username="bob")),
+            make_stmt(),
+            make_stmt(),
+        ]))
+        r = await worker.api_respond_peer_request(
+            self._req("PATCH", "/api/peers/conn-1/respond", {"action": "accept"}, token=token),
+            env, "conn-1",
+        )
+        assert r.status == 200
+        promote_stmt.bind.return_value.run.assert_awaited_once()
+        fallback_insert_stmt.bind.return_value.run.assert_awaited_once()
+
+    async def test_respond_accept_fails_loudly_when_thread_postcondition_unmet(self):
+        token = _make_token(uid="usr-2")
+        promote_stmt = make_stmt()
+        promote_stmt.bind.return_value.run = AsyncMock(return_value=MockRow(meta={"changes": 0}))
+        fallback_insert_stmt = make_stmt()
+        fallback_insert_stmt.bind.return_value.run = AsyncMock(return_value=MockRow(meta={"changes": 0}))
+        peer_upd_stmt = make_stmt()
+        env = make_env(db=MockDB([
+            make_stmt(first=MockRow(id="conn-1", sender_id="usr-1", activity_id="act-1", status="pending")),
+            make_stmt(first=MockRow(id="mr-pending", status="pending")),
+            promote_stmt,
+            fallback_insert_stmt,
+            make_stmt(first=None),  # postcondition verification finds no accepted thread
+            peer_upd_stmt,
+        ]))
+        r = await worker.api_respond_peer_request(
+            self._req("PATCH", "/api/peers/conn-1/respond", {"action": "accept"}, token=token),
+            env, "conn-1",
+        )
+        assert r.status == 500
+        peer_upd_stmt.bind.assert_not_called()
 
     async def test_respond_concurrent_zero_changes_returns_404_no_notif(self):
         token = _make_token(uid="usr-2")

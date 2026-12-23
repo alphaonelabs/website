@@ -9444,9 +9444,11 @@ async def api_respond_to_message_request(req, env, request_id: str):
                 return err("Study buddy network is unavailable", 503)
             raise
 
-    await env.DB.prepare(
-        "UPDATE message_requests SET status=? WHERE id=?"
-    ).bind(new_status, request_id).run()
+    upd_res = await env.DB.prepare(
+        "UPDATE message_requests SET status=? WHERE id=? AND to_user_id=? AND status='pending'"
+    ).bind(new_status, request_id, user["id"]).run()
+    if _affected_rows(upd_res) == 0:
+        return err("Message request not found or already handled", 404)
 
     return ok({"id": request_id, "status": new_status}, f"Message request {new_status}")
 
@@ -10118,21 +10120,34 @@ async def _ensure_accepted_message_thread(env, user_a: str, user_b: str, activit
     ).bind(user_a, user_b, user_b, user_a).first()
 
     if existing_mr:
+        if getattr(existing_mr, "status", "") == "accepted":
+            return
         if getattr(existing_mr, "status", "") == "pending":
-            await env.DB.prepare(
+            upd_res = await env.DB.prepare(
                 "UPDATE message_requests SET status='accepted' WHERE id=? AND status='pending'"
             ).bind(existing_mr.id).run()
-        return
+            upd_changes = _affected_rows(upd_res)
+            if upd_changes is None or upd_changes > 0:
+                return
 
     src = "activity" if activity_id else "peer"
-    await env.DB.prepare(
+    ins_res = await env.DB.prepare(
         "INSERT INTO message_requests (id, from_user_id, to_user_id, status, source, activity_id, created_at)"
         " SELECT ?, ?, ?, 'accepted', ?, ?, datetime('now')"
         " WHERE NOT EXISTS ("
         "SELECT 1 FROM message_requests"
         " WHERE ((from_user_id=? AND to_user_id=?) OR (from_user_id=? AND to_user_id=?))"
-        " AND status IN ('accepted', 'pending'))"
+        " AND status='accepted')"
     ).bind(new_id(), user_a, user_b, src, activity_id, user_a, user_b, user_b, user_a).run()
+    ins_changes = _affected_rows(ins_res)
+    if ins_changes == 0:
+        verified = await env.DB.prepare(
+            "SELECT id FROM message_requests"
+            " WHERE ((from_user_id=? AND to_user_id=?) OR (from_user_id=? AND to_user_id=?))"
+            " AND status='accepted' LIMIT 1"
+        ).bind(user_a, user_b, user_b, user_a).first()
+        if not verified:
+            raise RuntimeError("Failed to establish accepted message thread")
 
 
 async def api_respond_peer_request(req, env, connection_id: str):

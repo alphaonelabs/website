@@ -1,5 +1,6 @@
 # Unit tests for privacy-first direct messaging
 import json
+from unittest.mock import AsyncMock
 import pytest
 from src import worker
 from tests.helpers import MockDB, MockRequest, MockRow, json_request, make_env, make_stmt
@@ -112,6 +113,23 @@ class TestMessagingEndpoints:
         )
         assert r.status == 403
         assert "study buddies" in _parse(r)["error"]
+
+    async def test_respond_to_request_stale_decline_returns_404(self):
+        token = _make_token(uid="usr-target")
+        req_row = MockRow(id="req-1", from_user_id="usr-sender")
+        upd_stmt = make_stmt()
+        upd_stmt.bind.return_value.run = AsyncMock(return_value=MockRow(meta={"changes": 0}))
+        env = make_env(db=MockDB([
+            make_stmt(first=req_row),  # SELECT request (was pending)
+            upd_stmt,                  # guarded UPDATE sees 0 changes (already promoted)
+        ]))
+        r = await worker.api_respond_to_message_request(
+            self._req("PATCH", "/api/messages/request/req-1", {"action": "decline"}, token=token),
+            env, "req-1"
+        )
+        assert r.status == 404
+        upd_stmt.bind.assert_called_with("declined", "req-1", "usr-target")
+        upd_stmt.bind.return_value.run.assert_awaited_once()
 
     async def test_list_message_requests(self):
         token = _make_token(uid="usr-target")
