@@ -210,3 +210,10 @@ kept; returned sign-ins require a browser transaction that expires after 10 minu
 Third-party Google emails without a Workspace `hd` claim cannot automatically
 link an existing account; use the existing password login instead. Previously
 linked accounts continue to sign in by Google subject.
+### Progress Trackers
+
+| Method | Endpoint | Description |
+|----------|----------|-------------|
+| POST | /api/trackers | Create a progress tracker (login required) |
+| GET | /api/trackers | List your own trackers |
+| GET | /api/trackers/:id | Get one of your trackers |
