@@ -172,6 +172,7 @@ class TestCreateIntent:
         payload = {"kind": "learn", "title": "Math", "user_id": "someone-else"}
         await worker.api_create_learning_intent(self._post(payload, _headers("user-7")), make_env(db=db))
         assert "someone-else" not in db.args_of("INSERT INTO learning_intents")
+        assert db.args_of("INSERT INTO learning_intents")[1] == "user-7"
 
     async def test_routes(self):
         db = RecordingDB([make_stmt(all_results=[])])
@@ -254,11 +255,13 @@ class TestFeedback:
         monkeypatch.setattr(worker, "init_db", fake_init)
         first = make_stmt()
         first.bind.return_value.run.side_effect = Exception("D1_ERROR: no such table: feedback_messages")
-        db = RecordingDB([first, make_stmt()])
+        second = make_stmt()
+        db = RecordingDB([first, second])
         r = await worker.api_feedback(self._post({"message": "Hi"}), make_env(db=db))
         assert r.status == 200
         assert calls == ["init"]
         assert sum(1 for sql, _ in db.prepared if sql.startswith("INSERT INTO feedback_messages")) == 2
+        second.bind.return_value.run.assert_awaited_once()
 
     async def test_other_database_errors_are_a_500_without_details(self):
         db = RecordingDB([_failing("secret db detail")])
