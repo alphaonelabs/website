@@ -1,4 +1,5 @@
 const { execFileSync, execSync } = require("child_process");
+const esbuild = require("esbuild");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
@@ -52,14 +53,16 @@ try {
 
   const rebuiltJs = path.join(tempDir, "landing.js");
   const rebuiltCss = path.join(tempDir, "tailwind.css");
-  runTool(path.join("node_modules", "esbuild", "bin", "esbuild"), [
-    "landing.jsx",
-    `--outfile=${rebuiltJs}`,
-    "--jsx=transform",
-    "--jsx-factory=React.createElement",
-    "--jsx-fragment=React.Fragment",
-    "--minify",
-  ]);
+  esbuild.buildSync({
+    absWorkingDir: root,
+    entryPoints: ["landing.jsx"],
+    outfile: rebuiltJs,
+    jsx: "transform",
+    jsxFactory: "React.createElement",
+    jsxFragment: "React.Fragment",
+    minify: true,
+    logLevel: "info",
+  });
   runTool(path.join("node_modules", "tailwindcss", "lib", "cli.js"), [
     "-c",
     "tailwind.config.js",
