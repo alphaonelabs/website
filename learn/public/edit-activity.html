@@ -58,6 +58,7 @@
         </div>
       </div>
 
+      <div id="f-type-config" class="space-y-4"></div>
       <div>
         <label class="block text-sm font-medium mb-1" for="f-level">Level</label>
         <input id="f-level" maxlength="50" placeholder="e.g. Beginner" class="w-full rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-900 px-3 py-2">
@@ -90,7 +91,7 @@
     </form>
   </div>
 </main>
-
+<script src="/js/activity-types.js"></script>
 <script>
 const token = localStorage.getItem('edu_token');
 const activityId = new URLSearchParams(location.search).get('id');
@@ -110,7 +111,25 @@ function setStatus(msg, isError) {
   statusEl.className = 'text-sm ' + (isError ? 'text-red-600 dark:text-red-400' : 'text-gray-500 dark:text-gray-400');
 }
 
+const configBox = document.getElementById('f-type-config');
+let savedConfig = {};
+let configReady = false;
+
+async function showConfig(type) {
+  configBox.querySelectorAll('[data-key]').forEach(i => delete savedConfig[i.dataset.key]);
+  Object.assign(savedConfig, ActivityTypes.collect(configBox));
+  configReady = false;
+  try {
+    await ActivityTypes.renderInputs(configBox, type, savedConfig);
+    configReady = true;
+  } catch (err) {
+    setStatus(err.message, true);
+  }
+}
+document.getElementById('f-type').addEventListener('change', e => showConfig(e.target.value));
+
 function fill(a) {
+  savedConfig = a.type_config || {};
   document.getElementById('edit-subtitle').textContent = a.title || '';
   document.getElementById('f-title').value = a.title || '';
   document.getElementById('f-description').value = a.description || '';
@@ -121,6 +140,7 @@ function fill(a) {
   document.getElementById('f-objectives').value = a.learning_objectives || '';
   document.getElementById('f-prereq').value = a.prerequisites || '';
   document.getElementById('f-tags').value = (a.tags || []).join(', ');
+  showConfig(a.type || 'other');
   form.classList.remove('hidden');
 }
 
@@ -160,7 +180,8 @@ form.addEventListener('submit', async e => {
     prerequisites: document.getElementById('f-prereq').value,
     tags: document.getElementById('f-tags').value.split(',').map(t => t.trim()).filter(Boolean)
   };
-
+  // Only send settings when their inputs loaded, so a failed load cannot erase them.
+  if (configReady) body.type_config = ActivityTypes.collect(configBox);
   const btn = document.getElementById('edit-save');
   btn.disabled = true;
   setStatus('Saving…', false);

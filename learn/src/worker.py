@@ -1253,6 +1253,7 @@ async def init_db(env):
         "ALTER TABLE activities ADD COLUMN level TEXT",
         "ALTER TABLE activities ADD COLUMN is_featured INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE activities ADD COLUMN legacy_metadata TEXT",
+        "ALTER TABLE activities ADD COLUMN type_config TEXT",
         "ALTER TABLE sessions ADD COLUMN legacy_session_id TEXT",
         "ALTER TABLE sessions ADD COLUMN legacy_metadata TEXT",
         "ALTER TABLE enrollments ADD COLUMN legacy_enrollment_id TEXT",
@@ -2363,6 +2364,121 @@ async def _activity_list_payload(req, env):
         },
     }
 
+# ---------------------------------------------------------------------------
+# Per-type activity settings (activities.type_config, encrypted JSON)
+# ---------------------------------------------------------------------------
+
+def _f(key, label, kind="text", private=False):
+    return {"key": key, "label": label, "kind": kind, "private": private}
+
+
+ACTIVITY_TYPE_SCHEMA = {
+    "course": {"label": "Course", "heading": "Course outline", "fields": [
+        _f("syllabus", "Syllabus (one module per line)", "list"),
+        _f("duration_weeks", "Duration (weeks)", "number")]},
+    "study_group": {"label": "Study group", "heading": "About this study group", "fields": [
+        _f("topic", "Current topic"), _f("cadence", "Meeting cadence"),
+        _f("rules", "Group rules (one per line)", "list"),
+        _f("resources", "Shared resources (one per line)", "list", True)]},
+    "workshop": {"label": "Workshop", "heading": "Prepare for the workshop", "fields": [
+        _f("materials", "What to bring (one per line)", "list"),
+        _f("setup", "Setup steps", "textarea"),
+        _f("agenda", "Agenda (one item per line)", "list")]},
+    "meetup": {"label": "Meetup", "heading": "Meetup details", "fields": [
+        _f("venue", "Venue or area"), _f("join_link", "Online join link", "url", True),
+        _f("agenda", "Agenda (one item per line)", "list"),
+        _f("expect", "What to expect", "textarea")]},
+    "seminar": {"label": "Seminar", "heading": "Seminar details", "fields": [
+        _f("speakers", "Speakers (one per line)", "list"),
+        _f("abstract", "Abstract", "textarea"), _f("qa", "Q&A details", "textarea")]},
+    "club": {"label": "Club", "heading": "About the club", "fields": [
+        _f("mission", "Mission", "textarea"), _f("joining_rules", "Joining rules", "textarea"),
+        _f("meeting_time", "Regular meeting time")]},
+    "event": {"label": "Event", "heading": "Event information", "fields": [
+        _f("starts_at", "Starts at", "datetime"), _f("venue", "Venue"),
+        _f("register_by", "Please register by", "datetime")]},
+    "video": {"label": "Video", "heading": "About this video", "fields": [
+        _f("video_url", "Video URL", "url"), _f("duration_minutes", "Duration (minutes)", "number"),
+        _f("chapters", "Chapters (one per line, e.g. 02:30 Setup)", "list")]},
+    "other": {"label": "Other", "heading": "More information", "fields": [
+        _f("highlights", "Highlights (one per line)", "list"),
+        _f("details", "Additional details", "textarea")]},
+}
+
+
+def _clean_config_value(kind: str, value):
+    """Return (cleaned, is_valid). Empty values clean to None."""
+    if value is None or value == "" or value == []:
+        return None, True
+    if kind == "number":
+        text = str(value).strip()
+        if isinstance(value, bool) or not re.fullmatch(r"[0-9]{1,6}", text) or not 1 <= int(text) <= 100000:
+            return None, False
+        return int(text), True
+    if kind == "list":
+        if isinstance(value, str):
+            value = value.splitlines()
+        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+            return None, False
+        items = [v.strip() for v in value if v.strip()]
+        if len(items) > 50 or any(len(v) > 300 for v in items):
+            return None, False
+        return items or None, True
+    if not isinstance(value, str):
+        return None, False
+    value = value.strip()
+    if not value:
+        return None, True
+    if kind == "url":
+        try:
+            parsed = urlparse(value)
+        except ValueError:
+            return None, False
+        ok_url = parsed.scheme in ("http", "https") and parsed.netloc and not re.search(r"\s", value)
+        return value, bool(ok_url) and len(value) <= 500
+    if kind == "datetime":
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}", value):
+            return None, False
+        try:
+            datetime.datetime.fromisoformat(value)
+        except ValueError:
+            return None, False
+        return value, True
+    return value, len(value) <= (3000 if kind == "textarea" else 300)
+
+
+def validate_type_config(atype: str, raw):
+    """Return (config, error_message) for the given activity type."""
+    if raw is None:
+        return {}, None
+    if not isinstance(raw, dict):
+        return None, "type_config must be an object"
+    fields = {f["key"]: f for f in ACTIVITY_TYPE_SCHEMA.get(atype, ACTIVITY_TYPE_SCHEMA["other"])["fields"]}
+    clean = {}
+    for key, value in raw.items():
+        if key not in fields:
+            return None, f"Unknown field for this activity type: {str(key)[:50]}"
+        cleaned, valid = _clean_config_value(fields[key]["kind"], value)
+        if not valid:
+            return None, f"Invalid value for {fields[key]['label']}"
+        if cleaned is not None:
+            clean[key] = cleaned
+    return clean, None
+
+
+async def _read_type_config(row, enc: str, full_access: bool) -> dict:
+    """Decrypt stored settings, keeping only what this type and viewer may see."""
+    raw = await decrypt_aes(getattr(row, "type_config", "") or "", enc)
+    try:
+        stored = json.loads(raw) if raw else {}
+    except ValueError:
+        return {}
+    if not isinstance(stored, dict):
+        return {}
+    schema = ACTIVITY_TYPE_SCHEMA.get(row.type, ACTIVITY_TYPE_SCHEMA["other"])
+    return {f["key"]: stored[f["key"]] for f in schema["fields"]
+            if f["key"] in stored and (full_access or not f["private"])}
+
 
 async def api_create_activity(req, env):
     user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
@@ -2388,19 +2504,29 @@ async def api_create_activity(req, env):
     if schedule_type not in ("one_time", "multi_session", "recurring", "ongoing"):
         schedule_type = "ongoing"
 
+    type_config, config_error = validate_type_config(atype, body.get("type_config"))
+    if config_error:
+        return err(config_error)
+
     enc    = env.ENCRYPTION_KEY
     act_id = new_id()
     try:
         slug   = await _unique_activity_slug(env, title, act_id)
-        await env.DB.prepare(
-            "INSERT INTO activities "
-            "(id,title,description,type,format,schedule_type,host_id,slug)"
-            " VALUES (?,?,?,?,?,?,?,?)"
-        ).bind(
+        columns = ["id", "title", "description", "type", "format", "schedule_type", "host_id", "slug"]
+        values = [
             act_id, title,
             await encrypt_aes(description, enc) if description else "",
-            atype, fmt, schedule_type, user["id"], slug
-        ).run()
+            atype, fmt, schedule_type, user["id"], slug,
+        ]
+        if type_config:
+            columns.append("type_config")
+            values.append(await encrypt_aes(json.dumps(type_config), enc))
+        sql = (
+            f"INSERT INTO activities ({','.join(columns)}) "
+            f"VALUES ({','.join('?' * len(columns))})"
+        )
+
+        await env.DB.prepare(sql).bind(*values).run()
     except Exception as e:
         await capture_exception(e, req, env, "api_create_activity.insert_activity")
         return err("Failed to create activity — please try again", 500)
@@ -2596,9 +2722,13 @@ async def api_get_activity(activity_ref: str, req, env):
         except Exception:
             legacy_metadata = {}
 
+    has_access = is_host or bool(enrollment and enrollment.status != "cancelled")
+    type_config = await _read_type_config(act, enc, has_access)
+
     return json_resp({
         "activity": {
             "id":                act.id,
+            "type_config":       type_config,
             "title":             act.title,
             "description":       await decrypt_aes(act.description or "", enc),
             "learning_objectives": await decrypt_aes(getattr(act, "learning_objectives", "") or "", enc),
@@ -2617,7 +2747,7 @@ async def api_get_activity(activity_ref: str, req, env):
             "subject_id":        getattr(act, "subject_id", "") or "",
             "level":             getattr(act, "level", "") or "",
             "is_featured":       bool(getattr(act, "is_featured", 0)),
-            "external_url":      legacy_metadata.get("video_url") or legacy_metadata.get("external_url") or legacy_metadata.get("url") or "",
+            "external_url":      type_config.get("video_url") or legacy_metadata.get("video_url") or legacy_metadata.get("external_url") or legacy_metadata.get("url") or "",
             "host_name":         await decrypt_aes(act.host_name_enc or "", enc),
             "participant_count": count_row.cnt if count_row else 0,
             "interest_count":    interest_count_row.cnt if interest_count_row else 0,
@@ -2661,7 +2791,7 @@ async def api_update_activity(activity_ref: str, req, env):
 
     try:
         act = await env.DB.prepare(
-            "SELECT id,host_id,slug FROM activities WHERE id=? OR slug=? LIMIT 1"
+            "SELECT id,host_id,slug,type FROM activities WHERE id=? OR slug=? LIMIT 1"
         ).bind(activity_ref, activity_ref).first()
     except Exception as exc:
         await capture_exception(exc, req, env, "api_update_activity.lookup")
@@ -2704,6 +2834,14 @@ async def api_update_activity(activity_ref: str, req, env):
                 return err(f"Invalid {field}")
             sets.append(f"{field}=?")
             binds.append(value)
+
+    if "type_config" in body:
+        atype = _legacy_text(body.get("type")).strip() if "type" in body else getattr(act, "type", "other")
+        config, config_error = validate_type_config(atype, body.get("type_config"))
+        if config_error:
+            return err(config_error)
+        sets.append("type_config=?")
+        binds.append(await encrypt_aes(json.dumps(config), enc) if config else "")
 
     if "level" in body:
         level = _legacy_text(body.get("level")).strip()
@@ -7131,9 +7269,11 @@ async def _server_activity_detail_payload(env, activity_ref: str) -> Optional[Di
         except Exception:
             legacy_metadata = {}
 
+    type_config = await _read_type_config(act, enc, False)
     return {
         "activity": {
             "id": act.id,
+            "type_config": type_config,
             "title": act.title,
             "description": await decrypt_aes(act.description or "", enc),
             "learning_objectives": await decrypt_aes(getattr(act, "learning_objectives", "") or "", enc),
@@ -7152,7 +7292,7 @@ async def _server_activity_detail_payload(env, activity_ref: str) -> Optional[Di
             "subject_id": getattr(act, "subject_id", "") or "",
             "level": getattr(act, "level", "") or "",
             "is_featured": bool(getattr(act, "is_featured", 0)),
-            "external_url": legacy_metadata.get("video_url") or legacy_metadata.get("external_url") or legacy_metadata.get("url") or "",
+                        "external_url": type_config.get("video_url") or legacy_metadata.get("video_url") or legacy_metadata.get("external_url") or legacy_metadata.get("url") or "",
             "host_name": await decrypt_aes(act.host_name_enc or "", enc),
             "participant_count": count_row.cnt if count_row else 0,
             "interest_count": interest_count_row.cnt if interest_count_row else 0,
@@ -7499,7 +7639,7 @@ async def serve_static(path: str, env, req=None):
         return Response(
             "404 - Not Found",
             status=404,
-            headers={"Content-Type": mime, "Cache-Control": "public, max-age=60", **_CORS},
+            headers={"Content-Type": mime, "Cache-Control": "private, no-store", **_CORS},
         )
     if ext == "html" and isinstance(content, str):
         try:
@@ -10061,6 +10201,9 @@ async def _dispatch(request, env):
 
         if path == "/api/classes-near-me" and method == "GET":
             return await api_classes_near_me(request, env)
+
+        if path == "/api/activity-types" and method == "GET":
+            return json_resp({"types": ACTIVITY_TYPE_SCHEMA})
 
         if path == "/api/activities" and method == "GET":
             return await api_list_activities_cached(request, env)
