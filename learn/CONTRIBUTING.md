@@ -22,6 +22,7 @@ Before you begin:
    - Node.js (for Wrangler and local static hosting)
    - Wrangler CLI (`npm install -g wrangler`)
    - Cloudflare account access for Workers + D1
+   - Python 3.12 (only needed to run the automated tests)
 4. Familiarize yourself with this repo's stack:
    - Backend: Python on Cloudflare Workers
    - Frontend: Static HTML + Tailwind CSS + vanilla JavaScript
@@ -93,8 +94,27 @@ We follow these standards in this repository:
 
 ### Testing
 
-There is no mandatory automated test suite in this repo yet, so contributors should perform manual validation before opening a PR.
+#### Automated tests
 
+`tests/` contains a pytest suite for the Worker backend. The Cloudflare-only modules (`workers`, `js`, `pyodide.ffi`) are stubbed in `tests/conftest.py`, so the suite runs on a normal Python install with no Cloudflare account.
+
+```bash
+cd learn
+python3.12 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements-dev.txt
+python -m pytest -q
+```
+
+Notes:
+
+- `pytest-asyncio` is required. `pytest.ini` sets `asyncio_mode = auto`, and without the plugin every `async def` test fails with "async def functions are not natively supported".
+- To run a single file or test: `python -m pytest tests/test_quizzes.py -q` or `python -m pytest tests/test_quizzes.py::TestQuizCreation::test_missing_title_returns_400 -q`.
+- If you see failures in areas you did not touch, run the suite on a clean checkout of `main` to compare before assuming you broke them.
+
+#### Manual checks
+
+Also validate your change by hand.
 Recommended checks:
 
 1. Run backend locally:
@@ -161,6 +181,7 @@ Closes #42
 3. Validate locally
    - Confirm backend and frontend run cleanly
    - Confirm changed flows work manually
+   - Run `python -m pytest` and confirm you have not introduced new failures
 
 4. Open the PR
    - Use a clear title
