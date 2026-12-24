@@ -52,11 +52,32 @@
       }
       if (window.refreshCartBadge) window.refreshCartBadge();
     }
-    completeCheckout().catch(err => {
+    async function completeDonation() {
+      document.getElementById('status-title').textContent = 'Confirming your donation...';
+      document.getElementById('status-copy').textContent = 'We are confirming your Stripe payment.';
+      const link = document.getElementById('primary-link');
+      link.href = '/';
+      link.innerHTML = '<i class="fas fa-home"></i>Back to Home';
+      const sessionId = new URLSearchParams(location.search).get('session_id');
+      if (!sessionId) throw new Error('Missing donation session.');
+      const res = await fetch('/api/donations/complete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: sessionId })
+      });
+      if (!res.ok) throw new Error('Could not confirm donation.');
+      document.getElementById('status-icon').innerHTML = '<i class="fas fa-check text-3xl text-teal-600 dark:text-teal-400"></i>';
+      document.getElementById('status-title').textContent = 'Thank you for your donation!';
+      document.getElementById('status-copy').textContent = 'Your support helps keep our learning programs available.';
+    }
+    const isDonation = new URLSearchParams(location.search).get('donation') === '1';
+    (isDonation ? completeDonation() : completeCheckout()).catch(err => {
       document.getElementById('status-icon').className = 'w-16 h-16 mx-auto mb-5 rounded-full bg-red-100 dark:bg-red-900/40 flex items-center justify-center';
       document.getElementById('status-icon').innerHTML = '<i class="fas fa-triangle-exclamation text-3xl text-red-600 dark:text-red-400"></i>';
-      document.getElementById('status-title').textContent = 'Checkout needs attention';
-      document.getElementById('status-copy').textContent = err.message;
+      document.getElementById('status-title').textContent = isDonation ? 'We could not confirm your donation' : 'Checkout needs attention';
+      document.getElementById('status-copy').textContent = isDonation
+        ? 'If you were charged, please contact support with your Stripe receipt.'
+        : err.message;
     });
   </script>
 {% endblock %}
