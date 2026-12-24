@@ -70,5 +70,5 @@ async def test_update_validates_against_stored_type():
 def test_migration_adds_column():
     db = sqlite3.connect(":memory:")
     db.execute("CREATE TABLE activities (id TEXT)")
-    db.executescript((ROOT / "migrations/0016_add_activity_type_config.sql").read_text())
+    db.executescript((ROOT / "migrations/0017_add_activity_type_config.sql").read_text())
     assert "type_config" in [r[1] for r in db.execute("PRAGMA table_info(activities)")]

@@ -116,8 +116,8 @@ let savedConfig = {};
 let configReady = false;
 
 async function showConfig(type) {
-  // Keep anything already typed for fields the new type shares.
-  savedConfig = Object.assign({}, savedConfig, ActivityTypes.collect(configBox));
+  configBox.querySelectorAll('[data-key]').forEach(i => delete savedConfig[i.dataset.key]);
+  Object.assign(savedConfig, ActivityTypes.collect(configBox));
   configReady = false;
   try {
     await ActivityTypes.renderInputs(configBox, type, savedConfig);

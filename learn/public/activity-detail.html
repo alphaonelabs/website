@@ -176,6 +176,7 @@
                 <h2>Prerequisites</h2>
                 <p id="act-prerequisites" class="whitespace-pre-wrap"></p>
               </div>
+              <div id="act-quiz-details"></div>
               <div id="act-type-details"></div>
               <div id="act-video"></div>
               <div id="act-tags" class="flex flex-wrap gap-2"></div>
@@ -272,10 +273,14 @@
   function videoEmbedUrl(url) {
     try {
       const parsed = new URL(url);
+      const host = parsed.hostname.replace(/^(www|m)\./, '');
       let videoId = '';
-      if (parsed.hostname.includes('youtu.be')) videoId = parsed.pathname.replace('/', '');
-      if (parsed.hostname.includes('youtube.com')) videoId = parsed.searchParams.get('v') || '';
-      if (!videoId && parsed.pathname.includes('/embed/')) videoId = parsed.pathname.split('/embed/')[1].split('/')[0];
+      if (host === 'youtu.be') {
+        videoId = parsed.pathname.split('/')[1] || '';
+      } else if (host === 'youtube.com' || host === 'youtube-nocookie.com') {
+        videoId = parsed.searchParams.get('v') ||
+          (parsed.pathname.match(/^\/embed\/([^\/]+)/) || [])[1] || '';
+      }
       return videoId ? 'https://www.youtube.com/embed/' + encodeURIComponent(videoId) : '';
     } catch (_) {
       return '';
@@ -392,6 +397,8 @@
       document.getElementById('act-type-details'),
       a
     ).catch(err => console.error('Could not show activity details:', err));
+    ActivityTypes.renderQuizzes(document.getElementById('act-quiz-details'), a)
+     .catch(err => console.error('Could not show course quizzes:', err));
 
     renderSessions(data);
     renderSessions(data);

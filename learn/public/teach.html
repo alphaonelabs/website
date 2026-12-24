@@ -437,7 +437,14 @@ function showTypeFields() {
 }
 typeSelect.addEventListener('change', showTypeFields);
 ActivityTypes.load().then(types => {
-    typeSelect.replaceChildren(...Object.entries(types).map(([value, t]) => new Option(t.label, value)));
+    const chosen = typeSelect.value;
+
+    typeSelect.replaceChildren(
+        ...Object.entries(types).map(([value, t]) => new Option(t.label, value))
+    );
+
+    if (types[chosen]) typeSelect.value = chosen;
+
     return showTypeFields();
 }).catch(err => showMsg('act-err', err.message, true));
 // Form: Create Activity
