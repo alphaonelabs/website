@@ -170,3 +170,13 @@ http://localhost:3000
 | Method | Endpoint | Description |
 |----------|----------|-------------|
 | GET | /api/dashboard | User dashboard |
+
+### Blog
+
+| Method | Endpoint | Description |
+|----------|----------|-------------|
+| POST | /api/blog/posts | Write a post (`status` can be `draft`, `published` or `archived`; it defaults to `draft`) |
+| GET | /api/blog/posts | List published posts (public; optional `limit` and `offset`; `mine=1` lists your own posts, drafts included) |
+| GET | /api/blog/posts/:slug | Read one post by its slug (drafts and archived posts are only visible to their author) |
+| PATCH | /api/blog/posts/:id | Edit your own post by its id |
+| DELETE | /api/blog/posts/:id | Delete your own post by its id (admins can delete any) |
