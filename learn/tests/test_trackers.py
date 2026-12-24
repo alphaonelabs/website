@@ -1,10 +1,11 @@
 """
-Tests for progress trackers (migration 0016).
+Tests for progress trackers (migration 0017).
 Covers:
 - POST /api/trackers (auth, validation, ownership, defaults)
 - GET /api/trackers (caller's own trackers only)
 - GET /api/trackers/:id (owner only, 404 for anything else)
 - migration, schema.sql and _DDL stay in sync
+- account deletion erases trackers and does not hide a failed erase
 """
 
 import json
@@ -138,9 +139,18 @@ class TestCreateTracker:
     async def test_creates_table_and_retries_when_missing(self):
         first = make_stmt()
         first.bind.return_value.run.side_effect = Exception("no such table: progress_trackers")
-        stmts = [first] + await make_init_db_stmts(worker) + [make_stmt()]
+        retried = make_stmt()
+        stmts = [first] + await make_init_db_stmts(worker) + [retried]
         r = await worker.api_create_tracker(_create_req({"title": "x", "target_value": 5}), make_env(db=MockDB(stmts)))
         assert r.status == 200
+        # the retried INSERT was bound with this tracker's values and really ran
+        args = retried.bind.call_args.args
+        assert args[1] == "user-1"
+        assert args[2] == "x"
+        assert args[5] == 5
+        assert args[7] == 0
+        assert _parse(r)["data"]["id"] == args[0]
+        retried.bind.return_value.run.assert_awaited_once()
 
 
 class TestListTrackers:
@@ -191,14 +201,64 @@ class TestGetTracker:
         assert "Tracker not found" in _parse(r).get("error", "")
 
 
+def _balanced(text, start):
+    """Return the text from the first "(" at or after start up to its matching ")"."""
+    depth = 0
+    for i in range(text.index("(", start), len(text)):
+        if text[i] == "(":
+            depth += 1
+        elif text[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return text[text.index("(", start) : i + 1]
+    raise AssertionError("unbalanced parentheses")
+
+
+def _squash(sql):
+    sql = re.sub(r"\s+", " ", sql).strip().lower()
+    return re.sub(r"\s*([(),])\s*", r"\1", sql)
+
+
+def _tracker_table(text):
+    return _squash(_balanced(text, text.index("CREATE TABLE IF NOT EXISTS progress_trackers")))
+
+
+def _tracker_index(text):
+    match = re.search(r"CREATE INDEX IF NOT EXISTS idx_progress_trackers_user ON progress_trackers\s*\(user_id\)", text)
+    assert match, "owner index is missing"
+    return _squash(match.group(0))
+
+
 class TestSchemaInSync:
-    def test_table_defined_in_migration_schema_and_ddl(self):
+    def _copies(self):
         migration = (LEARN_DIR / "migrations" / "0017_progress_trackers.sql").read_text(encoding="utf-8")
         schema = (LEARN_DIR / "schema.sql").read_text(encoding="utf-8")
         ddl = "\n".join(worker._DDL)
-        for text in (migration, schema, ddl):
-            assert "progress_trackers" in text
-            assert re.search(r"is_public\s+INTEGER NOT NULL DEFAULT 0", text)
+        return migration, schema, ddl
+
+    def test_table_has_the_required_columns_and_constraints(self):
+        for text in self._copies():
+            table = _tracker_table(text)
+            for part in (
+                "id text primary key",
+                "user_id text not null",
+                "title text not null",
+                "description text",
+                "current_value integer not null default 0 check(current_value >= 0)",
+                "target_value integer not null check(target_value >= 1)",
+                "color text not null default 'blue-600'",
+                "is_public integer not null default 0",
+                "embed_code text not null unique",
+                "created_at text not null default(datetime('now'))",
+                "updated_at text",
+                "foreign key(user_id)references users(id)on delete cascade",
+            ):
+                assert part in table, part
+
+    def test_migration_schema_and_ddl_define_the_same_table_and_index(self):
+        migration, schema, ddl = self._copies()
+        assert _tracker_table(migration) == _tracker_table(schema) == _tracker_table(ddl)
+        assert _tracker_index(migration) == _tracker_index(schema) == _tracker_index(ddl)
 
 
 class SqlRecordingDB(MockDB):
@@ -231,7 +291,51 @@ class TestOwnerFilterInSql:
         assert "user_id" in db.sql[0]
 
 
+class AccountDB:
+    """Records the SQL it is asked to prepare; the tracker erase can be made to fail."""
+
+    def __init__(self, tracker_error=None):
+        self.sql = []
+        self.binds = {}
+        self.tracker_error = tracker_error
+
+    def prepare(self, sql):
+        text = " ".join(sql.split())
+        self.sql.append(text)
+        stmt = make_stmt()
+        if text.startswith("DELETE FROM progress_trackers"):
+            bound = stmt.bind.return_value
+            if self.tracker_error is not None:
+                bound.run.side_effect = self.tracker_error
+            stmt.bind.side_effect = lambda *a, _t=text: (self.binds.setdefault(_t, a), bound)[1]
+        return stmt
+
+
+def _delete_req():
+    return json_request("/api/profile", {"confirmation": "DELETE"}, headers=_auth(_token()), method="DELETE")
+
+
 class TestAccountDeletion:
-    def test_account_cleanup_removes_trackers(self):
-        source = (LEARN_DIR / "src" / "worker.py").read_text(encoding="utf-8")
-        assert "DELETE FROM progress_trackers WHERE user_id=?" in source
+    async def test_trackers_are_erased_for_the_user_before_the_account_is_anonymised(self):
+        db = AccountDB()
+        r = await worker.api_delete_account(_delete_req(), make_env(db=db))
+        assert r.status == 200
+        erase = "DELETE FROM progress_trackers WHERE user_id=?"
+        assert erase in db.sql
+        assert db.binds[erase] == ("user-1",)
+        anonymise = next(i for i, q in enumerate(db.sql) if q.startswith("UPDATE users SET"))
+        assert db.sql.index(erase) < anonymise
+
+    async def test_a_failed_tracker_erase_stops_the_deletion(self):
+        db = AccountDB(tracker_error=Exception("database is locked"))
+        r = await worker.api_delete_account(_delete_req(), make_env(db=db))
+        assert r.status == 500
+        assert _parse(r)["error"] == "Could not delete account"
+        assert "locked" not in r.body
+        assert not any(q.startswith("UPDATE users SET") for q in db.sql)
+
+    async def test_a_missing_tracker_table_does_not_stop_the_deletion(self):
+        db = AccountDB(tracker_error=Exception("no such table: progress_trackers"))
+        r = await worker.api_delete_account(_delete_req(), make_env(db=db))
+        assert r.status == 200
+        assert any(q.startswith("UPDATE users SET") for q in db.sql)

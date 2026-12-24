@@ -1,4 +1,4 @@
--- Migration 0016: progress trackers (ported from the Django site)
+-- Migration 0017: progress trackers (ported from the Django site)
 
 CREATE TABLE IF NOT EXISTS progress_trackers (
     id            TEXT PRIMARY KEY,

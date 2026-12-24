@@ -3745,7 +3745,6 @@ async def api_delete_account(req, env):
             "DELETE FROM activity_checkout_sessions WHERE user_id=?",
             "DELETE FROM feedback_messages WHERE user_id=?",
             "DELETE FROM user_profiles WHERE user_id=?",
-            "DELETE FROM progress_trackers WHERE user_id=?",
         ]
         for sql in cleanup_sql:
             try:
@@ -3753,6 +3752,15 @@ async def api_delete_account(req, env):
             except Exception as cleanup_exc:
                 await capture_exception(cleanup_exc, req, env, "api_delete_account.cleanup")
                 continue
+
+        # Trackers hold private text and the users row is only anonymised, never deleted,
+        # so ON DELETE CASCADE will not remove them. Do not skip this erase silently:
+        # ignore a missing table only and let any other error stop the deletion.
+        try:
+            await env.DB.prepare("DELETE FROM progress_trackers WHERE user_id=?").bind(uid).run()
+        except Exception as tracker_exc:
+            if not _is_no_such_table_error(tracker_exc):
+                raise
 
         try:
             await env.DB.prepare(
