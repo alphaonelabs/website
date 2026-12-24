@@ -190,19 +190,12 @@ class TestDeleteAccount:
         archive_stmt = make_stmt()
         final_update = make_stmt()
 
-        env = make_env(db=MockDB([
-            make_stmt(),  # revoke calendar feed
-            cart_rows,
-            *cleanup_stmts,
-            mentorship_stmt,
-            archive_stmt,
-            final_update,
-        ]))
+        class BatchDB(MockDB):
+            async def batch(self, stmts):  # the tracker erase and the anonymisation run as one batch
+                return None
 
-        r = await worker.api_delete_account(
-            self._req({"confirmation": "DELETE"}), env
-        )
-
+        env = make_env(db=BatchDB([make_stmt(), cart_rows, *cleanup_stmts, mentorship_stmt, archive_stmt, final_update]))  # the first statement revokes the calendar feed
+        r = await worker.api_delete_account(self._req({"confirmation": "DELETE"}), env)
         assert r.status == 200
         assert _parse(r)["success"] is True
         assert any(

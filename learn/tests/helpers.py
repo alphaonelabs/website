@@ -111,6 +111,12 @@ class MockDB:
         self._idx += 1
         return stmt
 
+    async def batch(self, stmts):
+        """D1 batch: the statements were already prepared, so there is nothing to run."""
+        self.batches = getattr(self, "batches", [])
+        self.batches.append(list(stmts))
+        return []
+
 
 # ---------------------------------------------------------------------------
 # Mock Env

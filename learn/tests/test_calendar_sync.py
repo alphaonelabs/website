@@ -428,6 +428,17 @@ class SqliteD1:
     def prepare(self, sql):
         return SqliteStatement(self.conn, sql)
 
+    async def batch(self, stmts):
+        """Like D1's batch: all statements run in one transaction."""
+        self.conn.execute("BEGIN")
+        try:
+            results = [await stmt.run() for stmt in stmts]
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
+        self.conn.execute("COMMIT")
+        return results
+
 
 @pytest.fixture
 async def feed_env():
