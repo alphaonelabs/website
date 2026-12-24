@@ -292,50 +292,87 @@ class TestOwnerFilterInSql:
 
 
 class AccountDB:
-    """Records the SQL it is asked to prepare; the tracker erase can be made to fail."""
+    """Records the SQL it prepares and every batch it is asked to run.
 
-    def __init__(self, tracker_error=None):
-        self.sql = []
+    batch_errors holds the errors the first batches should raise, one per call.
+    """
+
+    def __init__(self, batch_errors=()):
+        self.sql_of = {}
+        self.prepared = []  # every SQL string prepared, in order
+        self._keep = []  # keeps statements alive so their ids are never reused
         self.binds = {}
-        self.tracker_error = tracker_error
+        self.batches = []
+        self.batch_errors = list(batch_errors)
 
     def prepare(self, sql):
-        text = " ".join(sql.split())
-        self.sql.append(text)
         stmt = make_stmt()
-        if text.startswith("DELETE FROM progress_trackers"):
-            bound = stmt.bind.return_value
-            if self.tracker_error is not None:
-                bound.run.side_effect = self.tracker_error
-            stmt.bind.side_effect = lambda *a, _t=text: (self.binds.setdefault(_t, a), bound)[1]
+        text = " ".join(sql.split())
+        bound = stmt.bind.return_value
+        self.prepared.append(text)
+        self._keep.append(stmt)
+        self.sql_of[id(stmt)] = self.sql_of[id(bound)] = text
+
+        def bind(*args):
+            self.binds.setdefault(text, args)
+            return bound
+
+        stmt.bind.side_effect = bind
         return stmt
+
+    async def batch(self, stmts):
+        self.batches.append([self.sql_of[id(s)] for s in stmts])
+        if self.batch_errors:
+            raise self.batch_errors.pop(0)
 
 
 def _delete_req():
     return json_request("/api/profile", {"confirmation": "DELETE"}, headers=_auth(_token()), method="DELETE")
 
 
+ERASE = "DELETE FROM progress_trackers WHERE user_id=?"
+
+
 class TestAccountDeletion:
-    async def test_trackers_are_erased_for_the_user_before_the_account_is_anonymised(self):
+    async def test_trackers_are_erased_and_the_account_anonymised_in_one_batch(self):
         db = AccountDB()
         r = await worker.api_delete_account(_delete_req(), make_env(db=db))
         assert r.status == 200
-        erase = "DELETE FROM progress_trackers WHERE user_id=?"
-        assert erase in db.sql
-        assert db.binds[erase] == ("user-1",)
-        anonymise = next(i for i, q in enumerate(db.sql) if q.startswith("UPDATE users SET"))
-        assert db.sql.index(erase) < anonymise
+        assert len(db.batches) == 1
+        assert db.batches[0][0] == ERASE
+        assert db.batches[0][1].startswith("UPDATE users SET")
+        assert db.binds[ERASE] == ("user-1",)
 
-    async def test_a_failed_tracker_erase_stops_the_deletion(self):
-        db = AccountDB(tracker_error=Exception("database is locked"))
+    async def test_a_failed_batch_returns_500_and_is_not_retried(self):
+        db = AccountDB(batch_errors=[Exception("database is locked")])
         r = await worker.api_delete_account(_delete_req(), make_env(db=db))
         assert r.status == 500
         assert _parse(r)["error"] == "Could not delete account"
         assert "locked" not in r.body
-        assert not any(q.startswith("UPDATE users SET") for q in db.sql)
+        assert len(db.batches) == 1
 
-    async def test_a_missing_tracker_table_does_not_stop_the_deletion(self):
-        db = AccountDB(tracker_error=Exception("no such table: progress_trackers"))
+    async def test_a_missing_tracker_table_is_created_and_the_batch_retried_once(self):
+        db = AccountDB(batch_errors=[Exception("no such table: progress_trackers")])
         r = await worker.api_delete_account(_delete_req(), make_env(db=db))
         assert r.status == 200
-        assert any(q.startswith("UPDATE users SET") for q in db.sql)
+        assert len(db.batches) == 2
+        assert db.batches[1] == db.batches[0]
+        assert any(q.startswith("CREATE TABLE IF NOT EXISTS progress_trackers") for q in db.prepared)
+
+    async def test_a_second_failure_after_the_retry_returns_500(self):
+        missing = Exception("no such table: progress_trackers")
+        db = AccountDB(batch_errors=[missing, Exception("no such table: progress_trackers")])
+        r = await worker.api_delete_account(_delete_req(), make_env(db=db))
+        assert r.status == 500
+        assert len(db.batches) == 2
+
+    async def test_nothing_is_erased_if_the_anonymisation_cannot_be_prepared(self, monkeypatch):
+        async def broken(*args, **kwargs):
+            raise RuntimeError("encryption failed")
+
+        monkeypatch.setattr(worker, "encrypt_aes", broken)
+        db = AccountDB()
+        r = await worker.api_delete_account(_delete_req(), make_env(db=db))
+        assert r.status == 500
+        assert db.batches == []
+        assert ERASE not in db.prepared

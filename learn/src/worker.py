@@ -3753,15 +3753,6 @@ async def api_delete_account(req, env):
                 await capture_exception(cleanup_exc, req, env, "api_delete_account.cleanup")
                 continue
 
-        # Trackers hold private text and the users row is only anonymised, never deleted,
-        # so ON DELETE CASCADE will not remove them. Do not skip this erase silently:
-        # ignore a missing table only and let any other error stop the deletion.
-        try:
-            await env.DB.prepare("DELETE FROM progress_trackers WHERE user_id=?").bind(uid).run()
-        except Exception as tracker_exc:
-            if not _is_no_such_table_error(tracker_exc):
-                raise
-
         try:
             await env.DB.prepare(
                 "UPDATE activities SET status='archived' WHERE host_id=? AND status <> 'archived'"
@@ -3769,7 +3760,7 @@ async def api_delete_account(req, env):
         except Exception:
             pass
 
-        await env.DB.prepare(
+        anonymise = env.DB.prepare(
             "UPDATE users SET username_hash=?,email_hash=?,name=?,username=?,email=?,password_hash=?,role=?,email_verified=0 WHERE id=?"
         ).bind(
             blind_index(deleted_label, enc),
@@ -3780,7 +3771,21 @@ async def api_delete_account(req, env):
             "deleted:" + os.urandom(24).hex(),
             "deleted",
             uid,
-        ).run()
+        )
+
+        # Trackers hold private text and the users row is only anonymised, never deleted,
+        # so ON DELETE CASCADE will not remove them. Erase them and anonymise the account in
+        # one batch (one transaction) so neither can happen without the other. Everything the
+        # anonymisation needs is prepared above, before anything is written. Only a missing
+        # table is retried, once, after init_db; any other error returns 500 untouched.
+        erase_trackers = env.DB.prepare("DELETE FROM progress_trackers WHERE user_id=?").bind(uid)
+        try:
+            await env.DB.batch([erase_trackers, anonymise])
+        except Exception as batch_exc:
+            if not _is_no_such_table_error(batch_exc):
+                raise
+            await init_db(env)
+            await env.DB.batch([erase_trackers, anonymise])
     except Exception as exc:
         await capture_exception(exc, req, env, "api_delete_account")
         return err("Could not delete account", 500)
