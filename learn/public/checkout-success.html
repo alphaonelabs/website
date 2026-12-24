@@ -8,15 +8,22 @@
       <div id="status-icon" class="w-16 h-16 mx-auto mb-5 rounded-full bg-teal-100 dark:bg-teal-900/40 flex items-center justify-center">
         <i class="fas fa-spinner fa-spin text-3xl text-teal-600 dark:text-teal-400"></i>
       </div>
-      <h1 id="status-title" class="text-3xl font-extrabold mb-3">Confirming payment...</h1>
-      <p id="status-copy" class="text-gray-600 dark:text-gray-300 mb-6">We are confirming your Stripe payment and unlocking your activities.</p>
+      <div role="status" aria-live="polite">
+        <h1 id="status-title" class="text-3xl font-extrabold mb-3">Confirming payment...</h1>
+        <p id="status-copy" class="text-gray-600 dark:text-gray-300 mb-6">We are confirming your Stripe payment and unlocking your activities.</p>
+      </div>
       <a id="primary-link" href="/dashboard" class="inline-flex items-center justify-center gap-2 bg-teal-600 hover:bg-teal-700 text-white font-bold px-6 py-3 rounded-xl">
         <i class="fas fa-chart-line"></i>Go to Dashboard
       </a>
     </section>
   </main>
 <script>
-    const token = localStorage.getItem('edu_token');
+    let token = null;
+    try {
+      token = localStorage.getItem('edu_token');
+    } catch (_) {
+      // Storage can be blocked by the browser; continue as signed out.
+    }
     function getGuestCartToken() {
       try {
         return localStorage.getItem('guest_cart_token') || '';
