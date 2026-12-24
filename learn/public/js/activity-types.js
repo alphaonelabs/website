@@ -77,19 +77,40 @@
     box.replaceChildren(...nodes);
   }
 
-  async function renderQuizzes(box, activity) {
-    box.replaceChildren();
-    if (activity.type !== 'course') return;
-    const res = await fetch('/api/activities/' + encodeURIComponent(activity.id) + '/quizzes');
-    if (!res.ok) return;
-    const quizzes = (await res.json()).quizzes || [];
-    if (!quizzes.length) return;
-    const list = el('ul', 'list-disc pl-5');
-    quizzes.forEach(q => list.append(el('li', '', q.title + ' (' + q.question_count + (q.question_count === 1 ? ' question)' : ' questions)'))));
-    const link = el('a', 'underline', 'Go to quizzes');
-    link.href = '/quizzes';
-    box.replaceChildren(el('h2', '', 'Course quizzes'), list, link);
-  }
 
-  window.ActivityTypes = { load, renderInputs, collect, renderDetail, renderQuizzes };
+async function renderQuizzes(box, activity) {
+  box.replaceChildren();
+  if (activity.type !== 'course') return;
+
+  const res = await fetch('/api/activities/' + encodeURIComponent(activity.id) + '/quizzes');
+  if (!res.ok) return;
+
+  const quizzes = (await res.json()).quizzes || [];
+  if (!quizzes.length) return;
+
+  const list = el('ul', 'list-disc pl-5');
+
+  quizzes.forEach(q => {
+    const item = el('li');
+    const quizLink = el('a', 'underline', q.title);
+    quizLink.href = '/quizzes?id=' + encodeURIComponent(q.id);
+
+    item.append(
+      quizLink,
+      document.createTextNode(
+        ' (' + q.question_count +
+        (q.question_count === 1 ? ' question)' : ' questions)')
+      )
+    );
+
+    list.append(item);
+  });
+
+  const link = el('a', 'underline', 'Go to quizzes');
+  link.href = '/quizzes';
+
+  box.replaceChildren(el('h2', '', 'Course quizzes'), list, link);
+}
+
+window.ActivityTypes = { load, renderInputs, collect, renderDetail, renderQuizzes };
 })();
