@@ -12,7 +12,7 @@ Tests for Calendar Sync (.ics Export & iCal Subscription Feed):
 import base64
 import datetime
 import pytest
-from tests.helpers import load_worker, MockRequest, MockRow, MockDB, make_env, make_stmt
+from tests.helpers import load_worker, MockRequest, MockRow, MockDB, SqliteDB, make_env, make_stmt
 
 worker = load_worker()
 
@@ -366,3 +366,91 @@ class TestCalendarDispatcherRouting:
         resp = await worker._dispatch(req, env)
         assert resp.status == 204
         assert "Access-Control-Allow-Origin" in resp.headers
+
+
+# ===========================================================================
+# 5. Edited, cancelled and hidden sessions (real SQL on SQLite)
+# ===========================================================================
+
+def _events(ics):
+    """Return {uid: {property: value}} for every VEVENT."""
+    events = {}
+    for block in ics.replace("\r\n ", "").split("BEGIN:VEVENT\r\n")[1:]:
+        props = dict(line.split(":", 1) for line in block.split("END:VEVENT")[0].strip().split("\r\n"))
+        events[props["UID"]] = props
+    return events
+
+
+class TestChangedSessionsInCalendars:
+    def _db(self, *sessions):
+        db = SqliteDB()
+        for uid in ("host-1", "user-1"):
+            db.insert("users", id=uid, username_hash=uid, email_hash=uid, name="", username="", email="",
+                      password_hash="", role="")
+        db.insert("activities", id="act-1", title="Python", host_id="host-1", slug="python",
+                  created_at="2029-01-01 00:00:00")
+        db.insert("enrollments", id="enr-1", activity_id="act-1", user_id="user-1")
+        for ses in sessions:
+            db.insert("sessions", activity_id="act-1", start_time="2030-01-01 10:00", end_time="2030-01-01 11:00",
+                      created_at="2029-02-01 00:00:00", **ses)
+        return db
+
+    async def _both(self, db, uid):
+        """Events seen by one user in (activity calendar, personal feed)."""
+        env = make_env(db=db, enc_key=SECRET, jwt_secret=JWT)
+        token = _make_user_token(uid=uid)
+        activity = await worker.api_activity_calendar_ics("python", MockRequest(
+            url=f"http://localhost/api/activities/python/calendar.ics?token={token}"), env)
+        feed = await worker.api_user_calendar_ics(MockRequest(
+            url=f"http://localhost/api/calendar/user.ics?token={token}"), env)
+        assert (activity.status, feed.status) == (200, 200)
+        return _events(activity.body), _events(feed.body)
+
+    async def test_status_sequence_and_last_modified(self):
+        db = self._db(
+            {"id": "normal", "title": "A"},
+            {"id": "moved", "title": "B", "status": "rescheduled", "sequence": 2, "updated_at": "2029-03-01 08:00:00"},
+            {"id": "off", "title": "C", "status": "cancelled", "sequence": 3, "updated_at": "2029-03-02 09:00:00"},
+        )
+        for events in await self._both(db, "user-1"):
+            assert list(events) == [f"session-{i}@alphaonelabs.com" for i in ("normal", "moved", "off")]
+            normal, moved, off = events.values()
+            assert (normal["STATUS"], normal["SEQUENCE"], normal["DTSTAMP"]) == ("CONFIRMED", "0", "20290201T000000Z")
+            assert "LAST-MODIFIED" not in normal
+            assert (moved["STATUS"], moved["SEQUENCE"]) == ("CONFIRMED", "2")
+            assert moved["DTSTAMP"] == moved["LAST-MODIFIED"] == "20290301T080000Z"
+            assert (off["STATUS"], off["SEQUENCE"]) == ("CANCELLED", "3")
+            assert off["DTSTAMP"] == off["LAST-MODIFIED"] == "20290302T090000Z"
+
+    async def test_hidden_session_is_only_in_the_hosts_calendars(self):
+        db = self._db(
+            {"id": "normal", "title": "A"},
+            {"id": "secret", "title": "B", "status": "cancelled", "hidden": 1, "sequence": 1},
+        )
+        for events in await self._both(db, "user-1"):
+            assert list(events) == ["session-normal@alphaonelabs.com"]
+        for events in await self._both(db, "host-1"):
+            assert events["session-secret@alphaonelabs.com"]["STATUS"] == "CANCELLED"
+
+    async def test_all_sessions_hidden_gives_no_fake_activity_event(self):
+        db = self._db({"id": "secret", "title": "B", "status": "cancelled", "hidden": 1})
+        assert await self._both(db, "user-1") == ({}, {})
+
+    async def test_activity_with_no_sessions_keeps_its_fallback_event(self):
+        for events in await self._both(self._db(), "user-1"):
+            assert list(events) == ["activity-act-1@alphaonelabs.com"]
+
+    def test_normal_event_output_is_unchanged(self):
+        ics = worker._generate_vcalendar([{
+            "uid": "session-1@alphaonelabs.com", "summary": "Intro", "description": "Notes", "location": "Room 1",
+            "start_time": "2030-01-01 10:00", "end_time": "2030-01-01 11:00", "created_at": "2029-01-01 00:00:00",
+            "updated_at": None, "status": "scheduled", "sequence": 0, "url": "https://example.com/a",
+        }], calendar_name="Cal")
+        assert ics == "\r\n".join([
+            "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Alpha One Labs//Learn Calendar//EN", "CALSCALE:GREGORIAN",
+            "METHOD:PUBLISH", "X-WR-CALNAME:Cal", "X-WR-TIMEZONE:UTC",
+            "BEGIN:VEVENT", "UID:session-1@alphaonelabs.com", "DTSTAMP:20290101T000000Z",
+            "DTSTART:20300101T100000Z", "DTEND:20300101T110000Z", "SUMMARY:Intro", "DESCRIPTION:Notes",
+            "LOCATION:Room 1", "URL:https://example.com/a", "STATUS:CONFIRMED", "SEQUENCE:0", "END:VEVENT",
+            "END:VCALENDAR", "",
+        ])

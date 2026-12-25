@@ -9,7 +9,7 @@ import base64
 import json
 import pytest
 from tests.helpers import (
-    load_worker, MockRequest, MockRow, MockDB, make_env, make_stmt, json_request,
+    load_worker, MockRequest, MockRow, MockDB, RecordingDB, make_env, make_stmt, json_request,
     make_init_db_stmts,
 )
 
@@ -424,6 +424,75 @@ class TestApiGetActivity:
                       "schedule_type", "host_name", "participant_count", "tags", "created_at"):
             assert field in activity
         assert activity["participant_count"] == 7
+
+    def _changed_sessions(self):
+        base = {"description": _enc("desc"), "start_time": "2030-01-01 10:00",
+                "end_time": "2030-01-01 11:00", "location": _enc("online")}
+        return [
+            MockRow(id="ses-old", title="Row without the new columns", **base),
+            MockRow(id="ses-cancelled", title="Cancelled", status="cancelled",
+                    cancel_reason=_enc("I am ill"), hidden=0, **base),
+            MockRow(id="ses-hidden", title="Hidden", status="cancelled",
+                    cancel_reason=_enc("Private"), hidden=1, **base),
+        ]
+
+    async def _get_sessions(self, uid=None, enrollment=None):
+        stmts = [make_stmt(first=self._activity_row(host_uid="host-1"))]
+        if uid:
+            stmts += [make_stmt(first=enrollment), make_stmt(first=None), make_stmt(first=None)]
+        stmts += [make_stmt(all_results=self._changed_sessions()), make_stmt(all_results=[]),
+                  make_stmt(first=self._count_row())]
+        db = RecordingDB(stmts)
+        token = _make_host_token(uid=uid) if uid else None
+        r = await worker.api_get_activity("act-1", self._req(token=token), make_env(db=db))
+        assert r.status == 200
+        sql = next(q for q in db.sql if "FROM sessions" in q)
+        assert "status,cancel_reason,hidden" in sql
+        return r, {s["id"]: s for s in _parse(r)["sessions"]}
+
+    async def test_host_sees_hidden_sessions_and_reasons(self):
+        _, sessions = await self._get_sessions(uid="host-1")
+        assert list(sessions) == ["ses-old", "ses-cancelled", "ses-hidden"]
+        assert sessions["ses-old"]["status"] == "scheduled"
+        assert sessions["ses-old"]["cancel_reason"] == ""
+        assert sessions["ses-cancelled"]["status"] == "cancelled"
+        assert sessions["ses-cancelled"]["cancel_reason"] == "I am ill"
+        assert sessions["ses-hidden"]["cancel_reason"] == "Private"
+        assert [s["hidden"] for s in sessions.values()] == [False, False, True]
+
+    async def test_learner_sees_reason_but_not_hidden_sessions(self):
+        enrollment = MockRow(id="enr-1", role="participant", status="active")
+        _, sessions = await self._get_sessions(uid="member-1", enrollment=enrollment)
+        assert list(sessions) == ["ses-old", "ses-cancelled"]
+        assert sessions["ses-cancelled"]["status"] == "cancelled"
+        assert sessions["ses-cancelled"]["cancel_reason"] == "I am ill"
+        assert all("hidden" not in s for s in sessions.values())
+
+    @pytest.mark.parametrize("uid", [None, "outsider"])
+    async def test_outsider_never_gets_reason_or_hidden_sessions(self, uid):
+        r, sessions = await self._get_sessions(uid=uid)
+        assert list(sessions) == ["ses-old", "ses-cancelled"]
+        assert sessions["ses-cancelled"]["status"] == "cancelled"
+        assert sessions["ses-cancelled"]["cancel_reason"] is None
+        assert "I am ill" not in r.body
+        assert _enc("I am ill") not in r.body
+        assert all("hidden" not in s for s in sessions.values())
+
+    async def test_public_page_payload_has_status_but_no_reason_or_hidden_sessions(self):
+        db = RecordingDB([
+            make_stmt(first=self._activity_row()),
+            make_stmt(all_results=self._changed_sessions()),
+            make_stmt(all_results=[]),
+            make_stmt(first=self._count_row()),
+        ])
+        payload = await worker._server_activity_detail_payload(make_env(db=db), "act-1")
+        assert [(s["id"], s["status"], s["cancel_reason"]) for s in payload["sessions"]] == [
+            ("ses-old", "scheduled", None),
+            ("ses-cancelled", "cancelled", None),
+        ]
+        sql = next(q for q in db.sql if "FROM sessions" in q)
+        assert "status,hidden" in sql
+        assert "cancel_reason" not in sql
 
 
 class TestApiCertificates:
