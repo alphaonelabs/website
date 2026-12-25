@@ -7229,6 +7229,7 @@ async def _server_waiting_rooms_html(env, kind: str = "learn") -> str:
 async def _server_records_for_models(env, models: list, owner_user_id: Optional[str] = None, limit: int = 250) -> list:
     if not models:
         return []
+
     # Alias web.Message and web.DirectMessage to web.PeerMessage for backward compat
     expanded_models = []
     for m in models:
@@ -7238,20 +7239,25 @@ async def _server_records_for_models(env, models: list, owner_user_id: Optional[
             expanded_models.append("web.PeerMessage")
         elif m == "web.PeerMessage" and "web.Message" not in expanded_models:
             expanded_models.append("web.Message")
+
     models = expanded_models
     placeholders = ",".join(["?"] * len(models))
     binds = list(models)
     owner_clause = ""
+
     if owner_user_id is not None:
         owner_clause = " AND user_id=?"
         binds.append(owner_user_id)
+
     limit = max(1, min(500, int(limit or 250)))
+
     # Unpublished stories are dropped after decryption, so read further pages
     # to stop them from using up the limit.
     has_stories = SUCCESS_STORY_MODEL in models
     batch = 250 if has_stories else limit
     pages = 8 if has_stories else 1
     records = []
+
     for page in range(pages):
         try:
             res = await env.DB.prepare(
@@ -7263,26 +7269,38 @@ async def _server_records_for_models(env, models: list, owner_user_id: Optional[
             if _is_no_such_table_error(exc):
                 return []
             raise
+
         rows = res.results or []
+
         for row in rows:
+            if len(records) >= limit:
+                break
+
             try:
                 payload = await decrypt_aes(row.payload or "", env.ENCRYPTION_KEY)
                 record = json.loads(payload) if payload else {}
+
                 if isinstance(record, dict):
                     summary = _legacy_feature_summary(record)
                     fields = record.get("fields") or {}
                     moderated = False
+
                     if summary["model"] == SUCCESS_STORY_MODEL:
                         if not _success_story_is_public(fields):
                             continue
                         moderated = "moderation_status" in fields
+
                     if not moderated and _is_test_success_story_record(summary):
                         continue
+
                     records.append(summary)
+
             except Exception as exc:
                 await capture_exception(exc, where="template_records.decrypt")
+
         if len(rows) < batch or len(records) >= limit:
             break
+
     return records[:limit]
 
 
@@ -10227,8 +10245,12 @@ async def _count_pending_stories(env, user_id: str) -> int:
     return len(pending)
 
 
-async def _remove_story_row(env, row_id: str):
-    await env.DB.prepare("DELETE FROM legacy_records WHERE id=?").bind(row_id).run()
+async def _remove_story_row(env, row_id: str, payload: str) -> bool:
+    """Delete the row only if it is unchanged. True means it was removed."""
+    result = await env.DB.prepare(
+        "DELETE FROM legacy_records WHERE id=? AND payload=?"
+    ).bind(row_id, payload).run()
+    return getattr(getattr(result, "meta", None), "changes", None) != 0
 
 
 async def api_create_success_story(req, env):
@@ -10247,9 +10269,9 @@ async def api_create_success_story(req, env):
         return err(error)
     if image and not getattr(env, "MY_BUCKET", None):
         return err("Image upload is not available. Use an image URL instead.", 503)
-
     image_key = ""
-    inserted_id = ""
+    story_id = new_id()
+    inserted_payload = ""
     try:
         account = await env.DB.prepare("SELECT role FROM users WHERE id=?").bind(user["id"]).first()
         if not account or account.role == "deleted":
@@ -10257,7 +10279,6 @@ async def api_create_success_story(req, env):
         if await _count_pending_stories(env, user["id"]) >= _STORY_MAX_PENDING:
             return err("You already have several stories awaiting review", 429)
 
-        story_id = new_id()
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
         fields = {
             "title": clean["title"],
@@ -10275,30 +10296,37 @@ async def api_create_success_story(req, env):
         elif clean.get("image_url"):
             fields["cover_image"] = clean["image_url"]
         record = {"model": SUCCESS_STORY_MODEL, "pk": story_id, "fields": fields}
+        payload = await encrypt_aes(json.dumps(record), env.ENCRYPTION_KEY)
         await env.DB.prepare(
             "INSERT INTO legacy_records (id, legacy_model, legacy_pk, user_id, payload, created_at, updated_at)"
             " VALUES (?, ?, ?, ?, ?, datetime('now'), datetime('now'))"
         ).bind(
-            story_id, SUCCESS_STORY_MODEL, story_id, user["id"],
-            await encrypt_aes(json.dumps(record), env.ENCRYPTION_KEY),
+            story_id, SUCCESS_STORY_MODEL, story_id, user["id"], payload,
         ).run()
-        inserted_id = story_id
+        inserted_payload = payload
         # Concurrent requests can both pass the check above, so count again
         # now that this row is saved, and undo it if the limit is exceeded.
         if await _count_pending_stories(env, user["id"]) > _STORY_MAX_PENDING:
-            await _remove_story_row(env, story_id)
-            await _delete_story_image(env, image_key)
-            return err("You already have several stories awaiting review", 429)
+            # If the row changed (e.g. a moderator decided on it), keep it.
+            if await _remove_story_row(env, story_id, payload):
+                await _delete_story_image(env, image_key)
+                return err("You already have several stories awaiting review", 429)
     except Exception as exc:
-        if inserted_id:
+        # The image may only be deleted once no record refers to it.
+        removed = True
+        if inserted_payload:
             try:
-                await _remove_story_row(env, inserted_id)
+                removed = await _remove_story_row(env, story_id, inserted_payload)
             except Exception as cleanup_exc:
-                await capture_exception(cleanup_exc, req, env, "api_create_success_story.cleanup")
-        await _delete_story_image(env, image_key)
+                removed = False
+                await capture_exception(cleanup_exc, req, env,
+                                        f"api_create_success_story.cleanup story_id={story_id}")
+        if removed:
+            await _delete_story_image(env, image_key)
         await capture_exception(exc, req, env, "api_create_success_story")
-        return err("Could not save your story. Please try again.", 500)
+        return err("Could not save your story. Check your submissions before trying again.", 500)
     return json_resp({"success": True, "data": {"id": story_id, "status": "pending"}}, 201)
+
 
 async def api_my_success_stories(req, env):
     """GET /api/success-stories/mine"""
@@ -10412,9 +10440,11 @@ async def api_moderate_success_stories(req, env, story_id: str = ""):
         # The moderator must be deciding on the version they actually saw.
         stale = fields.get("updated_at") and body.get("updated_at") != fields["updated_at"]
         if not stale:
+            now = datetime.datetime.now(datetime.timezone.utc).isoformat()
             fields["moderation_status"] = status
+            fields["updated_at"] = now
             if status == "published":
-                fields.setdefault("published_at", datetime.datetime.now(datetime.timezone.utc).isoformat())
+                fields.setdefault("published_at", now)
             record["fields"] = fields
         if stale or not await _write_success_story(env, row, record):
             return err("The story changed. Reload and review it again.", 409)

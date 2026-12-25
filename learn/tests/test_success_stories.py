@@ -347,3 +347,47 @@ class TestReviewFixes:
         first = await call(env, "PATCH", path, {"description": "D1", "updated_at": old}, auth(env))
         second = await call(env, "PATCH", path, {"description": "D0", "updated_at": old}, auth(env))
         assert (first.status, second.status) == (200, 409)
+
+    async def test_second_decision_on_same_version_rejected(self, env):
+        sid = await create(env)
+        seen = await version(env)
+        admin = auth(env, "mod", "admin")
+        path = f"/api/admin/success-stories/{sid}"
+        first = await call(env, "PATCH", path, {"status": "published", "updated_at": seen}, admin)
+        second = await call(env, "PATCH", path, {"status": "rejected", "updated_at": seen}, admin)
+        assert (first.status, second.status) == (200, 409)
+
+    async def test_failed_rollback_keeps_image(self, env, monkeypatch):
+        calls = []
+
+        async def failing_count(env_, uid):
+            calls.append(uid)
+            if len(calls) == 2:
+                raise RuntimeError("recount failed")
+            return 0
+
+        async def failing_remove(*args):
+            raise RuntimeError("delete failed")
+
+        monkeypatch.setattr(worker, "_count_pending_stories", failing_count)
+        monkeypatch.setattr(worker, "_remove_story_row", failing_remove)
+        res = await call(env, "POST", "/api/success-stories",
+                         story(image_data=PNG, image_type="image/png"), auth(env))
+        assert res.status == 500
+        assert len(env.DB.rows) == 1 and len(env.MY_BUCKET.objects) == 1
+
+    async def test_rollback_keeps_a_moderated_story(self, env, monkeypatch):
+        calls = []
+
+        async def moderated_meanwhile(env_, uid):
+            calls.append(uid)
+            if len(calls) == 2:
+                env_.DB.rows[0].payload += " "
+                return 6
+            return 0
+
+        monkeypatch.setattr(worker, "_count_pending_stories", moderated_meanwhile)
+        res = await call(env, "POST", "/api/success-stories",
+                         story(image_data=PNG, image_type="image/png"), auth(env))
+        assert res.status == 201
+        assert len(env.DB.rows) == 1 and len(env.MY_BUCKET.objects) == 1
