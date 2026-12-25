@@ -118,7 +118,6 @@
       form.elements.description.value = story.description;
       form.elements.category.value = story.category || 'Other';
       form.elements.url.value = story.url;
-      form.elements.image_url.value = story.external_image_url;
     }
     form.classList.remove('hidden');
     form.scrollIntoView({ behavior: 'smooth' });
