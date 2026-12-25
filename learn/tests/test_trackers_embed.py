@@ -10,6 +10,7 @@ Covers:
 
 import json
 import re
+import tomllib
 from pathlib import Path
 
 from tests.helpers import MockDB, MockRequest, MockRow, load_worker, make_env, make_stmt, set_static_content
@@ -93,10 +94,10 @@ class TestEmbedApi:
         # codes that are not even made of letters, digits and dashes must not
         # fall through to the generic "API endpoint not found" answer
         db = SqlRecordingDB([make_stmt(first=_public_row())])
-        for bad in ("abc", "not_a_uuid", "a.b", "%24x"):
+        for bad in ("abc", "not_a_uuid", "a.b", "%24x", "", "abc/def", CODE + "/"):
             r = await worker._dispatch(_get(f"/api/trackers/embed/{bad}"), make_env(db=db))
-            assert r.status == 404
-            assert _parse(r)["error"] == "Tracker not found"
+            assert r.status == 404, bad
+            assert _parse(r)["error"] == "Tracker not found", bad
         assert db.sql == []
 
     async def test_percentage_is_capped_at_100(self):
@@ -158,6 +159,10 @@ class TestEmbedPage:
         # The server renders {{ }} and {% %} in html files; this page has none.
         html = (PUBLIC_DIR / "tracker-embed.html").read_text(encoding="utf-8")
         assert not re.search(r"\{%|\{\{", html)
+
+    def test_embed_page_address_is_served_by_the_worker(self):
+        config = tomllib.loads((PUBLIC_DIR.parent / "wrangler.toml").read_text(encoding="utf-8"))
+        assert "/trackers/embed" in config["assets"]["run_worker_first"]
 
     def test_dark_mode_rules_come_after_the_base_rules(self):
         # Same specificity: the later rule wins, so the dark block must be last.
