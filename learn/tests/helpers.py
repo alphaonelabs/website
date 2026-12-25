@@ -110,6 +110,18 @@ class MockDB:
         return stmt
 
 
+class RecordingDB(MockDB):
+    """MockDB that also keeps the SQL text of every prepared statement in ``sql``."""
+
+    def __init__(self, stmts=None):
+        super().__init__(stmts)
+        self.sql = []
+
+    def prepare(self, sql):
+        self.sql.append(sql)
+        return super().prepare(sql)
+
+
 # ---------------------------------------------------------------------------
 # Mock Env
 # ---------------------------------------------------------------------------

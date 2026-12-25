@@ -14,6 +14,8 @@ API Routes
   POST /api/join              – join an activity
   GET  /api/dashboard         – personal dashboard
   POST /api/sessions          – add a session to activity    [host]
+  PATCH /api/sessions/:id     – edit or reschedule a session [host]
+  POST /api/sessions/:id/cancel – cancel a session           [host]
   GET  /api/tags              – list all tags
   POST /api/activity-tags     – add tags to an activity      [host]
 
@@ -1255,6 +1257,11 @@ async def init_db(env):
         "ALTER TABLE activities ADD COLUMN legacy_metadata TEXT",
         "ALTER TABLE sessions ADD COLUMN legacy_session_id TEXT",
         "ALTER TABLE sessions ADD COLUMN legacy_metadata TEXT",
+        "ALTER TABLE sessions ADD COLUMN status TEXT NOT NULL DEFAULT 'scheduled'",
+        "ALTER TABLE sessions ADD COLUMN cancel_reason TEXT",
+        "ALTER TABLE sessions ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE sessions ADD COLUMN sequence INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE sessions ADD COLUMN updated_at TEXT",
         "ALTER TABLE enrollments ADD COLUMN legacy_enrollment_id TEXT",
         "ALTER TABLE enrollments ADD COLUMN completion_date TEXT",
         "ALTER TABLE enrollments ADD COLUMN legacy_metadata TEXT",
@@ -2558,12 +2565,14 @@ async def api_get_activity(activity_ref: str, req, env):
     is_host = bool(user and act.host_uid == user["id"])
 
     ses_res = await env.DB.prepare(
-        "SELECT id,title,description,start_time,end_time,location,created_at"
+        "SELECT id,title,description,start_time,end_time,location,created_at,status,cancel_reason,hidden"
         " FROM sessions WHERE activity_id=? ORDER BY start_time"
     ).bind(act_id).all()
 
     sessions = []
     for s in ses_res.results or []:
+        if getattr(s, "hidden", 0) and not is_host:
+            continue
         sessions.append({
             "id":          s.id,
             "title":       s.title,
@@ -2571,6 +2580,10 @@ async def api_get_activity(activity_ref: str, req, env):
             "start_time":  s.start_time,
             "end_time":    s.end_time,
             "location":    await decrypt_aes(s.location or "", enc) if (is_enrolled or is_host) else None,
+            "status":      getattr(s, "status", None) or "scheduled",
+            "cancel_reason": (
+                await decrypt_aes(getattr(s, "cancel_reason", None) or "", enc) if (is_enrolled or is_host) else None
+            ),
         })
 
     t_res = await env.DB.prepare(
@@ -3929,6 +3942,179 @@ async def api_create_session(req, env):
     })
 
     return ok({"id": sid}, "Session created")
+
+
+_SESSION_TEXT_LIMITS = {"title": 200, "description": 5000, "location": 500}
+_SESSION_TIME_FIELDS = ("start_time", "end_time")
+_SESSION_TIME_RE = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}[ T](?:[01][0-9]|2[0-3]):[0-5][0-9](?::[0-5][0-9])?"
+    r"(?:Z|[+-](?:0[0-9]|1[0-4]):[0-5][0-9])?"
+)
+
+
+def _parse_session_time(value: str) -> Optional[datetime.datetime]:
+    """Strictly parse a session time; None unless the whole string is a real date and time.
+
+    The offset is kept as sent, so a time with no offset stays naive.
+    """
+    if not _SESSION_TIME_RE.fullmatch(value):
+        return None
+    try:
+        return datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _same_session_time(old: str, new: str) -> bool:
+    """True when both strings mean the same time, e.g. "2030-01-01 10:00" and "2030-01-01T10:00"."""
+    if old == new:
+        return True
+    old_time = _parse_session_time(old)
+    return old_time is not None and old_time == _parse_session_time(new)
+
+
+def _update_matched_no_rows(result) -> bool:
+    """True when D1 reports that an UPDATE changed nothing."""
+    meta = getattr(result, "meta", None)
+    changes = meta.get("changes") if isinstance(meta, dict) else getattr(meta, "changes", None)
+    return changes == 0
+
+
+async def _load_hosted_session(session_id: str, user, env):
+    """Return (session, None) when the caller hosts it, else (None, 404 or 403 response)."""
+    session = await env.DB.prepare(
+        "SELECT s.id,s.title,s.description,s.start_time,s.end_time,s.location,s.status,a.host_id"
+        " FROM sessions s JOIN activities a ON a.id=s.activity_id WHERE s.id=?"
+    ).bind(session_id).first()
+    if not session:
+        return None, err("Session not found", 404)
+    if session.host_id != user["id"]:
+        return None, err("Only the host can change this session", 403)
+    return session, None
+
+
+async def api_update_session(session_id: str, req, env):
+    """PATCH /api/sessions/:id — edit a session the caller hosts (only the fields sent are changed)."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+
+    values = {}
+    for field in (*_SESSION_TEXT_LIMITS, *_SESSION_TIME_FIELDS):
+        if field not in body:
+            continue
+        value = body[field]
+        if not isinstance(value, str):
+            return err(f"{field} must be a string")
+        value = value.strip()
+        if field == "title" and not value:
+            return err("title cannot be empty")
+        limit = _SESSION_TEXT_LIMITS.get(field)
+        if limit and len(value) > limit:
+            return err(f"{field} must be at most {limit} characters")
+        if field in _SESSION_TIME_FIELDS and value and _parse_session_time(value) is None:
+            return err(f"{field} must be a valid date and time, like 2030-01-31 18:30")
+        values[field] = value
+    if not values:
+        return err("No editable fields provided")
+
+    enc = env.ENCRYPTION_KEY
+    cancelled_msg = "This session is cancelled and can no longer be edited"
+    try:
+        session, denied = await _load_hosted_session(session_id, user, env)
+        if denied:
+            return denied
+        status = getattr(session, "status", None) or "scheduled"
+        if status == "cancelled":
+            return err(cancelled_msg, 409)
+
+        changed = []
+        for field, value in values.items():
+            current = getattr(session, field, None) or ""
+            if field in ("description", "location"):
+                current = await decrypt_aes(current, enc)
+            same = _same_session_time(current, value) if field in _SESSION_TIME_FIELDS else current == value
+            if not same:
+                changed.append(field)
+        if not changed:
+            return ok({"id": session.id, "status": status, "changed": []}, "No changes")
+
+        time_changed = any(field in _SESSION_TIME_FIELDS for field in changed)
+        if time_changed:
+            start = _parse_iso_datetime(values.get("start_time", session.start_time))
+            end = _parse_iso_datetime(values.get("end_time", session.end_time))
+            if start and end and end <= start:
+                return err("end_time must be after start_time")
+
+        sets = []
+        binds = []
+        for field in changed:
+            value = values[field]
+            if field in ("description", "location"):
+                value = await encrypt_aes(value, enc)
+            sets.append(f"{field}=?")
+            binds.append(value)
+        if time_changed:
+            status = "rescheduled"
+            sets.append("status='rescheduled'")
+        sets += ["sequence=sequence+1", "updated_at=datetime('now')"]
+
+        result = await env.DB.prepare(
+            "UPDATE sessions SET " + ", ".join(sets) + " WHERE id=? AND status<>'cancelled'"
+        ).bind(*binds, session.id).run()
+        if _update_matched_no_rows(result):  # cancelled after we loaded it
+            return err(cancelled_msg, 409)
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_update_session")
+        return err("Could not update session — please try again", 500)
+
+    return ok({"id": session.id, "status": status, "changed": changed}, "Session updated")
+
+
+async def api_cancel_session(session_id: str, req, env):
+    """POST /api/sessions/:id/cancel — cancel a session the caller hosts. The row is kept."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+
+    reason = body.get("reason", "")
+    if not isinstance(reason, str):
+        return err("reason must be a string")
+    reason = reason.strip()
+    if len(reason) > 500:
+        return err("reason must be at most 500 characters")
+    hide = body.get("hide", False)
+    if not isinstance(hide, bool):
+        return err("hide must be true or false")
+
+    try:
+        session, denied = await _load_hosted_session(session_id, user, env)
+        if denied:
+            return denied
+        data = {"id": session.id, "status": "cancelled"}
+        if getattr(session, "status", None) == "cancelled":
+            return ok(data, "Session is already cancelled")
+
+        result = await env.DB.prepare(
+            "UPDATE sessions SET status='cancelled', cancel_reason=?, hidden=?,"
+            " sequence=sequence+1, updated_at=datetime('now')"
+            " WHERE id=? AND status<>'cancelled'"
+        ).bind(await encrypt_aes(reason, env.ENCRYPTION_KEY), 1 if hide else 0, session.id).run()
+        if _update_matched_no_rows(result):  # another request cancelled it first
+            return ok(data, "Session is already cancelled")
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_cancel_session")
+        return err("Could not cancel session — please try again", 500)
+
+    return ok(data, "Session cancelled")
 
 
 async def api_list_tags(_req, env):
@@ -7098,10 +7284,12 @@ async def _server_activity_detail_payload(env, activity_ref: str) -> Optional[Di
         return None
 
     ses_res = await env.DB.prepare(
-        "SELECT id,title,description,start_time,end_time,location,created_at FROM sessions WHERE activity_id=? ORDER BY start_time"
+        "SELECT id,title,description,start_time,end_time,location,created_at,status,hidden FROM sessions WHERE activity_id=? ORDER BY start_time"
     ).bind(act.id).all()
     sessions = []
     for s in ses_res.results or []:
+        if getattr(s, "hidden", 0):
+            continue
         sessions.append({
             "id": s.id,
             "title": s.title,
@@ -7109,6 +7297,8 @@ async def _server_activity_detail_payload(env, activity_ref: str) -> Optional[Di
             "start_time": s.start_time,
             "end_time": s.end_time,
             "location": None,
+            "status": getattr(s, "status", None) or "scheduled",
+            "cancel_reason": None,
         })
 
     t_res = await env.DB.prepare(
@@ -10140,6 +10330,12 @@ async def _dispatch(request, env):
 
         if path == "/api/sessions" and method == "POST":
             return await api_create_session(request, env)
+        m_session_item = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]+)", path)
+        if m_session_item and method == "PATCH":
+            return await api_update_session(m_session_item.group(1), request, env)
+        m_session_cancel = re.fullmatch(r"/api/sessions/([A-Za-z0-9_-]+)/cancel", path)
+        if m_session_cancel and method == "POST":
+            return await api_cancel_session(m_session_cancel.group(1), request, env)
 
         if path == "/api/subjects" and method == "GET":
             return await api_list_subjects(request, env)
@@ -10765,7 +10961,8 @@ async def run_scheduled_reminders(env):
             " FROM sessions s JOIN activities a ON a.id=s.activity_id"
             " JOIN enrollments e ON e.activity_id=a.id AND e.status='active'"
             " JOIN users u ON u.id=e.user_id"
-            " WHERE s.start_time IS NOT NULL AND datetime(s.start_time) BETWEEN datetime('now') AND datetime('now', '+26 hours')"
+            " WHERE s.status<>'cancelled'"
+            " AND s.start_time IS NOT NULL AND datetime(s.start_time) BETWEEN datetime('now') AND datetime('now', '+26 hours')"
             " ORDER BY s.start_time ASC LIMIT 500"
         ).all()
     except Exception as exc:
