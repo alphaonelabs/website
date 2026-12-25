@@ -15,12 +15,13 @@ def _fake_cipher(text):
 
 
 class FakeDB:
-    """Small stateful stand-in for the statements the story handlers use."""
+    """In-memory stand-in that honours the story handlers' WHERE clauses."""
 
     def __init__(self):
         self.rows = []
+        self.roles = {"mod": "admin"}
         self.fail = False
-        self.sql = []
+        self.commit_then_fail = False
 
     def prepare(self, sql):
         return _Stmt(self, sql)
@@ -35,43 +36,57 @@ class _Stmt:
         return self
 
     def _check(self):
-        self.db.sql.append(self.sql)
         if self.db.fail:
             raise RuntimeError("D1 exploded: secret detail")
 
     async def first(self):
         self._check()
-        return MockRow(role="v1:member")
+        role = self.db.roles.get(self.args[0], "member")
+        return MockRow(role=role if role == "deleted" else _fake_cipher(role))
 
     async def all(self):
         self._check()
-        result = MockRow(results=[])
         if "FROM users" in self.sql:
-            result.results = [MockRow(id=uid, name=_fake_cipher("Ada"), role="x", avatar_url="") for uid in self.args]
-        elif "legacy_records" in self.sql:
-            rows = self.db.rows
-            if "user_id=?" in self.sql:
-                rows = [r for r in rows if r.user_id == self.args[-3]]
-            if "legacy_pk=?" in self.sql:
-                rows = [r for r in rows if r.legacy_pk == self.args[-3]]
-            limit, offset = self.args[-2:]
-            result.results = rows[offset:offset + limit]
-        return result
+            return MockRow(results=[
+                MockRow(id=uid, name=_fake_cipher("Ada"), role="x", avatar_url="") for uid in self.args])
+        args = list(self.args)
+        limit, offset = args[-2:]
+        args = args[:-2]
+        count = self.sql.count("?", 0, self.sql.index("ORDER BY"))
+        models, extra = args[:count], None
+        if "user_id=?" in self.sql or "legacy_pk=?" in self.sql:
+            models, extra = args[:count - 1], args[count - 1]
+        rows = [r for r in self.db.rows if r.legacy_model in models]
+        if "user_id=?" in self.sql:
+            rows = [r for r in rows if r.user_id == extra]
+        if "legacy_pk=?" in self.sql:
+            rows = [r for r in rows if r.legacy_pk == extra]
+        return MockRow(results=[MockRow(**vars(r)) for r in rows[offset:offset + limit]])
 
     async def run(self):
         self._check()
-        a = self.args
+        a, changes = self.args, 0
         if self.sql.startswith("INSERT"):
-            self.db.rows.append(MockRow(id=a[0], legacy_model=a[1], legacy_pk=a[2], user_id=a[3],
-                                        payload=a[4], created_at="2026-01-01", updated_at="2026-01-01"))
-        elif self.sql.startswith("UPDATE"):
-            for row in self.db.rows:
-                if row.id == a[1]:
-                    row.payload = a[0]
-        elif self.sql.startswith("DELETE"):
-            if "payload=?" in self.sql and not any(r.id == a[0] and r.payload == a[1] for r in self.db.rows):
-                return MockRow(meta=MockRow(changes=0))
-            self.db.rows = [r for r in self.db.rows if r.id != a[0]]
+            pending = [r for r in self.db.rows if r.legacy_model == a[5] and r.user_id == a[6]]
+            if len(pending) < a[7]:
+                self.db.rows.append(MockRow(id=a[0], legacy_model=a[1], legacy_pk=a[2], user_id=a[3],
+                                            payload=a[4], created_at="2026-01-01", updated_at="2026-01-01"))
+                changes = 1
+        else:
+            where = self.sql.split(" WHERE ")[1]
+            row_id = a[-2] if "payload=?" in where else a[-1]
+            for row in list(self.db.rows):
+                if row.id != row_id or ("payload=?" in where and row.payload != a[-1]):
+                    continue
+                if self.sql.startswith("UPDATE"):
+                    row.legacy_model, row.payload = a[0], a[1]
+                else:
+                    self.db.rows.remove(row)
+                changes += 1
+        if self.db.commit_then_fail:
+            raise RuntimeError("lost the acknowledgement")
+        return MockRow(meta=MockRow(changes=changes))
+
 
 class FakeBucket:
     def __init__(self):
@@ -99,6 +114,10 @@ def auth(env, uid="alice", role="member"):
     return {"Authorization": "Bearer " + worker.create_token(uid, uid, role, env.JWT_SECRET)}
 
 
+def admin_auth(env):
+    return auth(env, "mod", "admin")
+
+
 def story(**extra):
     return {"title": "I shipped it", "description": "Details", "category": "Project", **extra}
 
@@ -119,26 +138,36 @@ async def create(env, uid="alice", **extra):
 def seed_legacy(env, pk="7", user_id="alice", **fields):
     record = {"model": "web.SuccessStory", "pk": pk,
               "fields": {"title": "Old win", "content": "From before", **fields}}
-    payload = _fake_cipher(json.dumps(record))
     env.DB.rows.append(MockRow(id="old-" + pk, legacy_model="web.SuccessStory", legacy_pk=pk,
-                               user_id=user_id, payload=payload, created_at="2020-01-01",
-                               updated_at="2020-01-01"))
+                               user_id=user_id, payload=_fake_cipher(json.dumps(record)),
+                               created_at="2020-01-01", updated_at="2020-01-01"))
 
 
-async def approve(env, sid, status="published"):
-    admin = auth(env, "mod", "admin")
-    queue = (await call(env, "GET", "/api/admin/success-stories", headers=admin)).json()
-    version = next(s["updated_at"] for s in queue["data"]["stories"] if s["id"] == sid)
-    return await call(env, "PATCH", f"/api/admin/success-stories/{sid}",
-                      {"status": status, "updated_at": version}, admin)
-
-async def version(env, uid="alice"):
+async def version(env, sid, uid="alice"):
     res = await call(env, "GET", "/api/success-stories/mine", headers=auth(env, uid))
-    return res.json()["data"]["stories"][0]["updated_at"]
+    return next(s["updated_at"] for s in res.json()["data"]["stories"] if s["id"] == sid)
 
 
-async def public_titles(env):
-    res = await call(env, "GET", "/api/features?group=community&models=web.SuccessStory")
+async def decide(env, sid, status="published", seen=None):
+    seen = seen or await version(env, sid)
+    return await call(env, "PATCH", f"/api/admin/success-stories/{sid}",
+                      {"status": status, "updated_at": seen}, admin_auth(env))
+
+
+async def edit(env, sid, seen=None, **changes):
+    seen = seen or await version(env, sid)
+    return await call(env, "PATCH", f"/api/success-stories/{sid}",
+                      {"updated_at": seen, **changes}, auth(env))
+
+
+async def delete(env, sid, seen=None, headers=None):
+    seen = seen or await version(env, sid)
+    return await call(env, "DELETE", f"/api/success-stories/{sid}",
+                      {"updated_at": seen}, headers or auth(env))
+
+
+async def public_titles(env, query=""):
+    res = await call(env, "GET", "/api/features?group=community&models=web.SuccessStory" + query)
     return [r["title"] for r in res.json()["records"]]
 
 
@@ -163,7 +192,7 @@ class TestCreation:
     @pytest.mark.parametrize("body", [
         story(title=""), story(description="  "), story(title=None), story(title="x" * 121),
         story(description="x" * 5001), story(category="Nope"), story(url="javascript:alert(1)"),
-        story(url="data:text/html,x"), story(url="//evil.example"), story(image_url="http://a.example/x.png"),
+        story(url="data:text/html,x"), story(url="//evil.example"), story(image_url="https://a.example/x.png"),
         story(image_data=base64.b64encode(b"<svg/>").decode(), image_type="image/png"),
         "not json", "[1]",
     ])
@@ -172,33 +201,51 @@ class TestCreation:
         assert res.status == 400
         assert env.DB.rows == []
 
-    async def test_pending_cap(self, env):
+    async def test_pending_cap_leaves_no_orphan_image(self, env):
         for _ in range(5):
             await create(env)
-        res = await call(env, "POST", "/api/success-stories", story(), auth(env))
+        res = await call(env, "POST", "/api/success-stories",
+                         story(image_data=PNG, image_type="image/png"), auth(env))
         assert res.status == 429
+        assert len(env.DB.rows) == 5 and env.MY_BUCKET.objects == {}
 
 
 class TestVisibility:
+    async def test_model_name_follows_status(self, env):
+        sid = await create(env)
+        assert env.DB.rows[0].legacy_model == "web.SuccessStoryPending"
+        await decide(env, sid, "rejected")
+        assert env.DB.rows[0].legacy_model == "web.SuccessStoryRejected"
+        await edit(env, sid, title="Again")
+        await decide(env, sid)
+        assert env.DB.rows[0].legacy_model == "web.SuccessStory"
+
     async def test_pending_hidden_until_approved(self, env):
         sid = await create(env)
         assert await public_titles(env) == []
         assert "I shipped it" not in await page(env)
-        assert (await approve(env, sid)).status == 200
+        assert (await decide(env, sid)).status == 200
         assert await public_titles(env) == ["I shipped it"]
         html = await page(env)
         assert f'data-story-id="{sid}"' in html
         assert ">Ada<" in html
 
-    async def test_rejected_stays_hidden(self, env):
-        sid = await create(env)
-        await approve(env, sid, "rejected")
-        assert await public_titles(env) == []
-
     async def test_legacy_story_stays_visible(self, env):
         seed_legacy(env, status="draft")
         assert await public_titles(env) == ["Old win"]
         assert "Old win" in await page(env)
+
+    async def test_small_limit_finds_older_published_story(self, env):
+        seed_legacy(env, user_id="bob")
+        for _ in range(5):
+            await create(env)
+        assert await public_titles(env, "&limit=1") == ["Old win"]
+
+    async def test_test_records_do_not_use_up_the_cap(self, env):
+        seed_legacy(env, pk="1", title="Test story")
+        seed_legacy(env, pk="2")
+        stories = await worker._load_success_stories(env, listed=worker._is_listed_story, limit=1)
+        assert [row.legacy_pk for row, _, _ in stories] == ["2"]
 
     async def test_mine_only_returns_own_stories(self, env):
         await create(env)
@@ -211,7 +258,7 @@ class TestVisibility:
     async def test_html_and_template_injection_are_inert(self, env):
         sid = await create(env, title="<script>alert(1)</script>",
                            description='{% records_list models="web.SuccessStory" %} {{ path }}')
-        await approve(env, sid)
+        await decide(env, sid)
         html = await page(env)
         assert "<script>" not in html
         assert "{" not in html
@@ -220,9 +267,8 @@ class TestVisibility:
 class TestAuthorization:
     async def test_owner_edit_returns_story_to_review(self, env):
         sid = await create(env)
-        await approve(env, sid)
-        res = await call(env, "PATCH", f"/api/success-stories/{sid}",
-                         {"title": "New", "updated_at": await version(env)}, auth(env))
+        await decide(env, sid)
+        res = await edit(env, sid, title="New")
         assert res.json()["data"]["status"] == "pending"
         assert await public_titles(env) == []
 
@@ -235,13 +281,27 @@ class TestAuthorization:
 
     async def test_other_user_cannot_probe_pending(self, env):
         sid = await create(env)
-        res = await call(env, "DELETE", f"/api/success-stories/{sid}", headers=auth(env, "bob"))
+        res = await delete(env, sid, await version(env, sid), auth(env, "bob"))
         assert res.status == 404
 
     async def test_owner_delete(self, env):
         sid = await create(env)
-        assert (await call(env, "DELETE", f"/api/success-stories/{sid}", headers=auth(env))).status == 200
+        assert (await delete(env, sid)).status == 200
         assert env.DB.rows == []
+
+    async def test_delete_from_outdated_view_rejected(self, env):
+        sid = await create(env, image_data=PNG, image_type="image/png")
+        seen = await version(env, sid)
+        await edit(env, sid, title="Newer")
+        assert (await delete(env, sid, seen)).status == 409
+        assert len(env.DB.rows) == 1 and len(env.MY_BUCKET.objects) == 1
+
+    async def test_outdated_edit_rejected(self, env):
+        sid = await create(env)
+        seen = await version(env, sid)
+        first = await edit(env, sid, seen, description="D1")
+        second = await edit(env, sid, seen, description="D0")
+        assert (first.status, second.status) == (200, 409)
 
     async def test_moderation_requires_moderator(self, env):
         sid = await create(env)
@@ -251,15 +311,54 @@ class TestAuthorization:
         assert (await call(env, "PATCH", path, body, auth(env))).status == 403
         assert (await call(env, "GET", "/api/admin/success-stories", headers=auth(env))).status == 403
 
+    @pytest.mark.parametrize("role", ["deleted", "member"])
+    async def test_old_admin_token_loses_access(self, env, role):
+        sid = await create(env, image_data=PNG, image_type="image/png")
+        env.DB.roles["mod"] = role
+        assert (await call(env, "GET", "/api/admin/success-stories", headers=admin_auth(env))).status == 403
+        assert (await decide(env, sid)).status == 403
+        res = await call(env, "GET", f"/api/success-stories/{sid}/image", headers=admin_auth(env))
+        assert res.status == 404
+
     async def test_basic_auth_admin_can_list(self, env):
         headers = {"Authorization": basic_auth_header("admin", "adminpass")}
         assert (await call(env, "GET", "/api/admin/success-stories", headers=headers)).status == 200
 
-    async def test_stale_approval_rejected(self, env):
+    async def test_second_decision_on_same_version_rejected(self, env):
         sid = await create(env)
-        res = await call(env, "PATCH", f"/api/admin/success-stories/{sid}",
-                         {"status": "published", "updated_at": "old"}, auth(env, "mod", "admin"))
+        seen = await version(env, sid)
+        first = await decide(env, sid, "published", seen)
+        second = await decide(env, sid, "rejected", seen)
+        assert (first.status, second.status) == (200, 409)
+
+    async def test_conditional_write_protects_concurrent_change(self, env, monkeypatch):
+        sid = await create(env)
+        real = worker._find_success_story
+        changed = _fake_cipher("concurrent change")
+
+        async def change_after_read(env_, pk):
+            found = await real(env_, pk)
+            env_.DB.rows[0].payload = changed
+            return found
+
+        seen = await version(env, sid)
+        monkeypatch.setattr(worker, "_find_success_story", change_after_read)
+        res = await decide(env, sid, seen=seen)
         assert res.status == 409
+        assert env.DB.rows[0].payload == changed
+
+
+class TestModerationQueue:
+    async def test_queue_ignores_other_stories_and_pages(self, env):
+        for i in range(60):
+            seed_legacy(env, pk=str(i))
+        for i in range(51):
+            await create(env, f"user{i}")
+        headers = admin_auth(env)
+        first = (await call(env, "GET", "/api/admin/success-stories", headers=headers)).json()["data"]
+        assert len(first["stories"]) == 50 and first["next_offset"] == 50
+        rest = (await call(env, "GET", "/api/admin/success-stories?offset=50", headers=headers)).json()["data"]
+        assert len(rest["stories"]) == 1 and rest["next_offset"] is None
 
 
 class TestImagesAndErrors:
@@ -270,13 +369,31 @@ class TestImagesAndErrors:
         assert (await call(env, "GET", path)).status == 404
         assert (await call(env, "GET", path, headers=auth(env, "bob"))).status == 404
         assert (await call(env, "GET", path, headers=auth(env))).status == 200
-        await approve(env, sid)
+        await decide(env, sid)
         assert (await call(env, "GET", path)).status == 200
 
-    async def test_delete_removes_image(self, env):
+    async def test_delete_and_remove_clean_up_images(self, env):
         sid = await create(env, image_data=PNG, image_type="image/png")
-        await call(env, "DELETE", f"/api/success-stories/{sid}", headers=auth(env))
+        await edit(env, sid, remove_image=True)
         assert env.MY_BUCKET.objects == {}
+        await edit(env, sid, image_data=PNG, image_type="image/png")
+        await delete(env, sid)
+        assert env.MY_BUCKET.objects == {}
+
+    async def test_lost_acknowledgement_on_create_keeps_image(self, env):
+        env.DB.commit_then_fail = True
+        res = await call(env, "POST", "/api/success-stories",
+                         story(image_data=PNG, image_type="image/png"), auth(env))
+        assert res.status == 500
+        assert len(env.DB.rows) == 1 and len(env.MY_BUCKET.objects) == 1
+
+    async def test_lost_acknowledgement_on_edit_keeps_new_image(self, env):
+        sid = await create(env)
+        seen = await version(env, sid)
+        env.DB.commit_then_fail = True
+        res = await edit(env, sid, seen, image_data=PNG, image_type="image/png")
+        assert res.status == 500
+        assert len(env.MY_BUCKET.objects) == 1
 
     @pytest.mark.parametrize("sid", ["../x", "a%20b", "x" * 65])
     async def test_invalid_identifier(self, env, sid):
@@ -288,106 +405,3 @@ class TestImagesAndErrors:
         res = await call(env, "POST", "/api/success-stories", story(), auth(env))
         assert res.status == 500
         assert "secret detail" not in res.body
-
-class TestReviewFixes:
-    async def test_small_limit_still_finds_older_published_story(self, env):
-        seed_legacy(env, user_id="bob")
-        for _ in range(5):
-            await create(env)
-        for _ in range(5):
-            await create(env, "carol")
-        env.DB.rows.sort(key=lambda r: r.legacy_pk == "7")  # published story is oldest
-        res = await call(env, "GET", "/api/features?group=community&models=web.SuccessStory&limit=1")
-        assert [r["title"] for r in res.json()["records"]] == ["Old win"]
-
-    async def test_test_records_do_not_use_up_the_cap(self, env):
-        seed_legacy(env, pk="1", title="Test story")
-        seed_legacy(env, pk="2")
-        stories = await worker._load_success_stories(env, listed=worker._is_listed_story, limit=1)
-        assert [row.legacy_pk for row, _, _ in stories] == ["2"]
-
-    async def test_concurrent_create_cannot_exceed_pending_limit(self, env, monkeypatch):
-        for _ in range(4):
-            await create(env)
-        real = worker._count_pending_stories
-        calls = []
-
-        async def racing(env_, uid):
-            count = await real(env_, uid)
-            calls.append(uid)
-            if len(calls) == 1:  # another request saves after our first check
-                await create(env_)
-            return count
-
-        monkeypatch.setattr(worker, "_count_pending_stories", racing)
-        res = await call(env, "POST", "/api/success-stories", story(), auth(env))
-        assert res.status == 429
-        assert len(env.DB.rows) == 5
-
-    async def test_delete_of_changed_story_keeps_image(self, env, monkeypatch):
-        sid = await create(env, image_data=PNG, image_type="image/png")
-        real = worker._find_success_story
-
-        async def changed_after_read(env_, pk):
-            found = await real(env_, pk)
-            row = found[0]
-            snapshot = MockRow(**vars(row))
-            row.payload += " "
-            return snapshot, found[1], found[2]
-
-        monkeypatch.setattr(worker, "_find_success_story", changed_after_read)
-        res = await call(env, "DELETE", f"/api/success-stories/{sid}", headers=auth(env))
-        assert res.status == 409
-        assert len(env.DB.rows) == 1 and len(env.MY_BUCKET.objects) == 1
-
-    async def test_outdated_edit_rejected(self, env):
-        sid = await create(env)
-        old = await version(env)
-        path = f"/api/success-stories/{sid}"
-        first = await call(env, "PATCH", path, {"description": "D1", "updated_at": old}, auth(env))
-        second = await call(env, "PATCH", path, {"description": "D0", "updated_at": old}, auth(env))
-        assert (first.status, second.status) == (200, 409)
-
-    async def test_second_decision_on_same_version_rejected(self, env):
-        sid = await create(env)
-        seen = await version(env)
-        admin = auth(env, "mod", "admin")
-        path = f"/api/admin/success-stories/{sid}"
-        first = await call(env, "PATCH", path, {"status": "published", "updated_at": seen}, admin)
-        second = await call(env, "PATCH", path, {"status": "rejected", "updated_at": seen}, admin)
-        assert (first.status, second.status) == (200, 409)
-
-    async def test_failed_rollback_keeps_image(self, env, monkeypatch):
-        calls = []
-
-        async def failing_count(env_, uid):
-            calls.append(uid)
-            if len(calls) == 2:
-                raise RuntimeError("recount failed")
-            return 0
-
-        async def failing_remove(*args):
-            raise RuntimeError("delete failed")
-
-        monkeypatch.setattr(worker, "_count_pending_stories", failing_count)
-        monkeypatch.setattr(worker, "_remove_story_row", failing_remove)
-        res = await call(env, "POST", "/api/success-stories",
-                         story(image_data=PNG, image_type="image/png"), auth(env))
-        assert res.status == 500
-        assert len(env.DB.rows) == 1 and len(env.MY_BUCKET.objects) == 1
-
-    async def test_rollback_keeps_a_moderated_story(self, env, monkeypatch):
-        calls = []
-
-        async def moderated_meanwhile(env_, uid):
-            calls.append(uid)
-            if len(calls) == 2:
-                env_.DB.rows[0].payload += " "
-                return 6
-            return 0
-
-        monkeypatch.setattr(worker, "_count_pending_stories", moderated_meanwhile)
-        res = await call(env, "POST", "/api/success-stories",
-                         story(image_data=PNG, image_type="image/png"), auth(env))
-        assert res.status == 201
-        assert len(env.DB.rows) == 1 and len(env.MY_BUCKET.objects) == 1

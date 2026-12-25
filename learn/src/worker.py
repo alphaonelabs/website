@@ -9968,6 +9968,11 @@ async def api_classroom_breakouts(req, env, room_id: str):
 # ---------------------------------------------------------------------------
 
 SUCCESS_STORY_MODEL = "web.SuccessStory"
+# Unpublished rows use other model names, so a reader that knows nothing about
+# moderation (such as the previous release after a rollback) never sees them.
+STORY_PENDING_MODEL = "web.SuccessStoryPending"
+STORY_REJECTED_MODEL = "web.SuccessStoryRejected"
+STORY_ROW_MODELS = (SUCCESS_STORY_MODEL, STORY_PENDING_MODEL, STORY_REJECTED_MODEL)
 SUCCESS_STORY_CATEGORIES = (
     "Course completion", "Certification", "Project", "Career",
     "Competition", "Teaching", "Other",
@@ -10016,39 +10021,54 @@ def _story_upload_url(pk: str, fields: Dict[str, Any]) -> str:
     version = key.rsplit("/", 1)[-1].split(".")[0]
     return f"/api/success-stories/{quote(str(pk))}/image?v={quote(version)}"
 
-
 def _validate_story(body: Dict[str, Any], partial: bool = False):
     """Return (clean_values, error_message). Unknown keys (e.g. author) are ignored."""
     clean: Dict[str, str] = {}
-    for key, label, max_len in (("title", "Title", 120), ("description", "Description", 5000),
-                                ("category", "Category", 40)):
+
+    for key, label, max_len in (
+        ("title", "Title", 120),
+        ("description", "Description", 5000),
+        ("category", "Category", 40),
+    ):
         if key not in body:
             if partial:
                 continue
             return None, f"{label} is required"
+
         value = body[key]
+
         if not isinstance(value, str) or "\x00" in value:
             return None, f"{label} must be text"
+
         value = value.strip()
+
         if not value:
             return None, f"{label} is required"
+
         if len(value) > max_len:
             return None, f"{label} must be {max_len} characters or fewer"
+
         clean[key] = value
+
     if "category" in clean and clean["category"] not in SUCCESS_STORY_CATEGORIES:
         return None, "Choose a valid category"
-    for key, label, schemes in (("url", "Link", ("http", "https")),
-                                ("image_url", "Image URL", ("https",))):
-        if key not in body:
-            continue
-        value = body[key]
-        if not isinstance(value, str):
-            return None, f"{label} must be text"
-        if value.strip() and not _story_safe_url(value, schemes):
-            return None, f"{label} must be a valid {'/'.join(schemes)} URL (max 500 characters)"
-        clean[key] = value.strip()
-    return clean, None
 
+    # A linked image can change after approval, so only uploads are accepted.
+    if body.get("image_url"):
+        return None, "Image links are not supported. Upload the image instead."
+
+    if "url" in body:
+        value = body["url"]
+
+        if not isinstance(value, str):
+            return None, "Link must be text"
+
+        if value.strip() and not _story_safe_url(value):
+            return None, "Link must be a valid http/https URL (max 500 characters)"
+
+        clean["url"] = value.strip()
+
+    return clean, None
 
 def _decode_story_image(body: Dict[str, Any]):
     """Return ((bytes, mime) or None, error_message)."""
@@ -10095,37 +10115,43 @@ async def _delete_story_image(env, key: str):
     except Exception as exc:
         await capture_exception(exc, where="success_story.image_delete")
 
-async def _load_success_stories(env, where: str = "", binds=(), keep=None, listed=None,
-                                limit: int = 250) -> list:
+
+async def _load_success_stories(env, models=STORY_ROW_MODELS, where: str = "", binds=(),
+                                keep=None, listed=None, limit: int = 250) -> list:
     """Return [(row, record, fields)] accepted by keep(fields) and listed(story)."""
     stories = []
     batch = 250
-    # Payloads are encrypted, so filtering happens here; page so hidden rows
-    # cannot crowd visible ones out of the result.
+    placeholders = ",".join(["?"] * len(models))
     for offset in range(0, 2000, batch):
         try:
             res = await env.DB.prepare(
                 "SELECT id,legacy_pk,user_id,payload,created_at,updated_at FROM legacy_records"
-                " WHERE legacy_model=?" + where + " ORDER BY updated_at DESC LIMIT ? OFFSET ?"
-            ).bind(SUCCESS_STORY_MODEL, *binds, batch, offset).all()
+                f" WHERE legacy_model IN ({placeholders})" + where +
+                " ORDER BY updated_at DESC LIMIT ? OFFSET ?"
+            ).bind(*models, *binds, batch, offset).all()
         except Exception as exc:
             if _is_no_such_table_error(exc):
                 return []
             raise
         rows = res.results or []
-        for row in rows:
-            try:
-                record = json.loads(await decrypt_aes(row.payload or "", env.ENCRYPTION_KEY))
-                fields = record.get("fields") or {}
-            except Exception as exc:
-                await capture_exception(exc, where="success_story.decrypt")
-                continue
-            story = (row, record, fields)
+        for story in await _decrypt_story_rows(env, rows):
+            fields = story[2]
             if (keep is None or keep(fields)) and (listed is None or listed(story)):
                 stories.append(story)
         if len(rows) < batch or len(stories) >= limit:
             break
     return stories[:limit]
+
+
+async def _decrypt_story_rows(env, rows) -> list:
+    stories = []
+    for row in rows:
+        try:
+            record = json.loads(await decrypt_aes(row.payload or "", env.ENCRYPTION_KEY))
+            stories.append((row, record, record.get("fields") or {}))
+        except Exception as exc:
+            await capture_exception(exc, where="success_story.decrypt")
+    return stories
 
 async def _success_story_authors(env, user_ids) -> Dict[str, Dict[str, str]]:
     ids = sorted({uid for uid in user_ids if uid})
@@ -10166,7 +10192,6 @@ async def _success_story_views(env, stories) -> list:
             "category": str(fields.get("category") or ""),
             "url": _story_display_url(summary["url"]),
             "image_url": _story_display_url(summary["image_url"]),
-            "external_image_url": _story_safe_url(fields.get("cover_image"), ("https",)),
             "status": fields.get("moderation_status", "published"),
             "date": (summary["created_at"] or str(row.created_at or ""))[:10],
             "updated_at": fields.get("updated_at", ""),
@@ -10214,43 +10239,46 @@ def _is_listed_story(story) -> bool:
         return False
     return "moderation_status" in fields or not _is_test_success_story_record(_legacy_feature_summary(record))
 
-
 async def _public_success_stories(env) -> list:
-    stories = await _load_success_stories(env, listed=_is_listed_story)
+    stories = await _load_success_stories(env, (SUCCESS_STORY_MODEL,), listed=_is_listed_story)
     return await _success_story_views(env, stories)
 
 
 async def _find_success_story(env, pk: str):
-    found = await _load_success_stories(env, " AND legacy_pk=?", (pk,), limit=1)
+    found = await _load_success_stories(env, where=" AND legacy_pk=?", binds=(pk,), limit=1)
     return found[0] if found else None
+
+
+def _story_row_model(fields: Dict[str, Any]) -> str:
+    return {"pending": STORY_PENDING_MODEL, "rejected": STORY_REJECTED_MODEL}.get(
+        fields.get("moderation_status"), SUCCESS_STORY_MODEL)
 
 
 async def _write_success_story(env, row, record) -> bool:
     """Save an updated story. False means it changed since it was read."""
     payload = await encrypt_aes(json.dumps(record), env.ENCRYPTION_KEY)
     result = await env.DB.prepare(
-        "UPDATE legacy_records SET payload=?, updated_at=datetime('now') WHERE id=? AND payload=?"
-    ).bind(payload, row.id, row.payload).run()
+        "UPDATE legacy_records SET legacy_model=?, payload=?, updated_at=datetime('now')"
+        " WHERE id=? AND payload=?"
+    ).bind(_story_row_model(record["fields"]), payload, row.id, row.payload).run()
     return getattr(getattr(result, "meta", None), "changes", None) != 0
 
 
-def _is_story_moderator(req, env, user) -> bool:
-    return bool(user and user.get("role") == "admin") or _is_basic_auth_valid(req, env)
+async def _current_role(env, user) -> str:
+    """The account's role now, or "" if it is missing or deleted."""
+    if not user:
+        return ""
+    account = await env.DB.prepare("SELECT role FROM users WHERE id=?").bind(user["id"]).first()
+    if not account or account.role == "deleted":
+        return ""
+    return await decrypt_aes(account.role or "", env.ENCRYPTION_KEY)
 
-async def _count_pending_stories(env, user_id: str) -> int:
-    pending = await _load_success_stories(
-        env, " AND user_id=?", (user_id,),
-        keep=lambda f: f.get("moderation_status") == "pending",
-    )
-    return len(pending)
 
-
-async def _remove_story_row(env, row_id: str, payload: str) -> bool:
-    """Delete the row only if it is unchanged. True means it was removed."""
-    result = await env.DB.prepare(
-        "DELETE FROM legacy_records WHERE id=? AND payload=?"
-    ).bind(row_id, payload).run()
-    return getattr(getattr(result, "meta", None), "changes", None) != 0
+async def _is_story_moderator(req, env, user) -> bool:
+    if _is_basic_auth_valid(req, env):
+        return True
+    # A token outlives account deletion and demotion, so check the account too.
+    return bool(user and user.get("role") == "admin") and await _current_role(env, user) == "admin"
 
 
 async def api_create_success_story(req, env):
@@ -10268,17 +10296,14 @@ async def api_create_success_story(req, env):
     if error:
         return err(error)
     if image and not getattr(env, "MY_BUCKET", None):
-        return err("Image upload is not available. Use an image URL instead.", 503)
-    image_key = ""
-    story_id = new_id()
-    inserted_payload = ""
-    try:
-        account = await env.DB.prepare("SELECT role FROM users WHERE id=?").bind(user["id"]).first()
-        if not account or account.role == "deleted":
-            return err("Authentication required", 401)
-        if await _count_pending_stories(env, user["id"]) >= _STORY_MAX_PENDING:
-            return err("You already have several stories awaiting review", 429)
+        return err("Image upload is not available.", 503)
 
+    image_key = ""
+    write_attempted = False
+    try:
+        if not await _current_role(env, user):
+            return err("Authentication required", 401)
+        story_id = new_id()
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
         fields = {
             "title": clean["title"],
@@ -10293,37 +10318,26 @@ async def api_create_success_story(req, env):
         if image:
             image_key = await _put_story_image(env, image)
             fields["image_key"] = image_key
-        elif clean.get("image_url"):
-            fields["cover_image"] = clean["image_url"]
         record = {"model": SUCCESS_STORY_MODEL, "pk": story_id, "fields": fields}
         payload = await encrypt_aes(json.dumps(record), env.ENCRYPTION_KEY)
-        await env.DB.prepare(
+        write_attempted = True
+        # One statement, so concurrent requests cannot both take the last slot.
+        result = await env.DB.prepare(
             "INSERT INTO legacy_records (id, legacy_model, legacy_pk, user_id, payload, created_at, updated_at)"
-            " VALUES (?, ?, ?, ?, ?, datetime('now'), datetime('now'))"
+            " SELECT ?, ?, ?, ?, ?, datetime('now'), datetime('now')"
+            " WHERE (SELECT COUNT(*) FROM legacy_records WHERE legacy_model=? AND user_id=?) < ?"
         ).bind(
-            story_id, SUCCESS_STORY_MODEL, story_id, user["id"], payload,
+            story_id, STORY_PENDING_MODEL, story_id, user["id"], payload,
+            STORY_PENDING_MODEL, user["id"], _STORY_MAX_PENDING,
         ).run()
-        inserted_payload = payload
-        # Concurrent requests can both pass the check above, so count again
-        # now that this row is saved, and undo it if the limit is exceeded.
-        if await _count_pending_stories(env, user["id"]) > _STORY_MAX_PENDING:
-            # If the row changed (e.g. a moderator decided on it), keep it.
-            if await _remove_story_row(env, story_id, payload):
-                await _delete_story_image(env, image_key)
-                return err("You already have several stories awaiting review", 429)
-    except Exception as exc:
-        # The image may only be deleted once no record refers to it.
-        removed = True
-        if inserted_payload:
-            try:
-                removed = await _remove_story_row(env, story_id, inserted_payload)
-            except Exception as cleanup_exc:
-                removed = False
-                await capture_exception(cleanup_exc, req, env,
-                                        f"api_create_success_story.cleanup story_id={story_id}")
-        if removed:
+        if getattr(getattr(result, "meta", None), "changes", None) == 0:
             await _delete_story_image(env, image_key)
-        await capture_exception(exc, req, env, "api_create_success_story")
+            return err("You already have several stories awaiting review", 429)
+    except Exception as exc:
+        # After a write was attempted the row may exist, so keep its image.
+        if not write_attempted:
+            await _delete_story_image(env, image_key)
+        await capture_exception(exc, req, env, f"api_create_success_story image_key={image_key}")
         return err("Could not save your story. Check your submissions before trying again.", 500)
     return json_resp({"success": True, "data": {"id": story_id, "status": "pending"}}, 201)
 
@@ -10334,7 +10348,9 @@ async def api_my_success_stories(req, env):
     if not user:
         return err("Authentication required", 401)
     try:
-        stories = await _load_success_stories(env, " AND user_id=?", (user["id"],))
+        if not await _current_role(env, user):
+            return err("Authentication required", 401)
+        stories = await _load_success_stories(env, where=" AND user_id=?", binds=(user["id"],))
         return ok({"stories": await _success_story_views(env, stories),
                    "categories": list(SUCCESS_STORY_CATEGORIES)})
     except Exception as exc:
@@ -10348,7 +10364,11 @@ async def api_change_success_story(req, env, story_id: str):
     if not user:
         return err("Authentication required", 401)
     new_key = ""
+    write_attempted = False
     try:
+        role = await _current_role(env, user)
+        if not role:
+            return err("Authentication required", 401)
         story = await _find_success_story(env, story_id)
         if not story:
             return err("Story not found", 404)
@@ -10359,51 +10379,52 @@ async def api_change_success_story(req, env, story_id: str):
                 return err("You can only change your own stories", 403)
             return err("Story not found", 404)
 
+        body, bad_resp = await parse_json_object(req)
+        if bad_resp:
+            return bad_resp
+        # Both edit and delete must be based on the version that is stored now.
+        if str(body.get("updated_at") or "") != str(fields.get("updated_at") or ""):
+            return err("This story changed since you opened it. Copy any new text, reload and try again.", 409)
+
         old_key = str(fields.get("image_key") or "")
         if req.method.upper() == "DELETE":
             result = await env.DB.prepare(
                 "DELETE FROM legacy_records WHERE id=? AND payload=?"
             ).bind(row.id, row.payload).run()
             if getattr(getattr(result, "meta", None), "changes", None) == 0:
-                return err("This story changed while you were deleting it. Try again.", 409)
+                return err("This story changed while you were deleting it. Reload and try again.", 409)
             await _delete_story_image(env, old_key)
             return ok(None, "Story deleted")
 
-        body, bad_resp = await parse_json_object(req)
-        if bad_resp:
-            return bad_resp
-                # The edit must be based on the version that is stored now.
-        if str(body.get("updated_at") or "") != str(fields.get("updated_at") or ""):
-            return err("This story changed since you opened it. Copy your text, reload and try again.", 409)
         clean, error = _validate_story(body, partial=True)
         if error:
             return err(error)
         image, error = _decode_story_image(body)
         if error:
             return err(error)
-        if not clean and not image:
+        remove_image = body.get("remove_image") is True
+        if not clean and not image and not remove_image:
             return err("Nothing to update")
         if image and not getattr(env, "MY_BUCKET", None):
-            return err("Image upload is not available. Use an image URL instead.", 503)
+            return err("Image upload is not available.", 503)
 
         for key in ("title", "description", "category", "url"):
             if key in clean:
                 fields[key] = clean[key]
         if "description" in clean and "content" in fields:
             fields["content"] = clean["description"]
-        if image or "image_url" in clean:
+        if image or remove_image:
             for key in _STORY_IMAGE_FIELDS + ("image_key",):
                 fields.pop(key, None)
             if image:
                 new_key = await _put_story_image(env, image)
                 fields["image_key"] = new_key
-            elif clean["image_url"]:
-                fields["cover_image"] = clean["image_url"]
         fields["updated_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
         # Edited content goes back to review, so approval cannot be bypassed.
-        if user.get("role") != "admin":
+        if not (user.get("role") == "admin" and role == "admin"):
             fields["moderation_status"] = "pending"
         record["fields"] = fields
+        write_attempted = True
         if not await _write_success_story(env, row, record):
             await _delete_story_image(env, new_key)
             return err("This story changed while you were editing. Reload and try again.", 409)
@@ -10411,21 +10432,33 @@ async def api_change_success_story(req, env, story_id: str):
             await _delete_story_image(env, old_key)
         return ok({"id": story_id, "status": fields.get("moderation_status", "published")}, "Story updated")
     except Exception as exc:
-        await _delete_story_image(env, new_key)
-        await capture_exception(exc, req, env, "api_change_success_story")
-        return err("Could not change the story. Please try again.", 500)
+        # After a write was attempted the row may use the new image, so keep it.
+        if not write_attempted:
+            await _delete_story_image(env, new_key)
+        await capture_exception(exc, req, env, f"api_change_success_story image_key={new_key}")
+        return err("Could not change the story. Reload before trying again.", 500)
 
 
 async def api_moderate_success_stories(req, env, story_id: str = ""):
     """GET /api/admin/success-stories and PATCH /api/admin/success-stories/{id}."""
     user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
-    if not _is_story_moderator(req, env, user):
-        return err("Moderator access required", 403) if user else err("Authentication required", 401)
     try:
+        if not await _is_story_moderator(req, env, user):
+            return err("Moderator access required", 403) if user else err("Authentication required", 401)
+
         if req.method.upper() == "GET":
-            pending = await _load_success_stories(
-                env, keep=lambda f: f.get("moderation_status") == "pending")
-            return ok({"stories": await _success_story_views(env, pending)})
+            raw = (parse_qs(urlparse(req.url).query).get("offset") or ["0"])[0]
+            offset = int(raw) if re.fullmatch(r"[0-9]{1,7}", raw) else 0
+            size = 50
+            # Only pending rows carry this model, so nothing else can hide them.
+            res = await env.DB.prepare(
+                "SELECT id,legacy_pk,user_id,payload,created_at,updated_at FROM legacy_records"
+                " WHERE legacy_model=? ORDER BY created_at ASC, id ASC LIMIT ? OFFSET ?"
+            ).bind(STORY_PENDING_MODEL, size + 1, offset).all()
+            rows = res.results or []
+            stories = await _decrypt_story_rows(env, rows[:size])
+            return ok({"stories": await _success_story_views(env, stories),
+                       "next_offset": offset + size if len(rows) > size else None})
 
         body, bad_resp = await parse_json_object(req)
         if bad_resp:
@@ -10465,8 +10498,8 @@ async def api_success_story_image(req, env, story_id: str):
         public = _success_story_is_public(fields)
         if not public:
             user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
-            owner = bool(user and user["id"] == row.user_id)
-            if not owner and not _is_story_moderator(req, env, user):
+            owner = bool(user and user["id"] == row.user_id and await _current_role(env, user))
+            if not owner and not await _is_story_moderator(req, env, user):
                 return err("Image not found", 404)
         key = str(fields.get("image_key") or "")
         obj = await bucket.get(key) if key else None

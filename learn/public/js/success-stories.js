@@ -140,16 +140,17 @@
     count.textContent = String(Math.max(0, Number(count.textContent) - 1));
   }
 
-  async function deleteStory(story) {
+    async function deleteStory(story) {
     if (!window.confirm('Delete "' + story.title + '"? This cannot be undone.')) return;
     try {
-      await api('/api/success-stories/' + encodeURIComponent(story.id), 'DELETE');
+      await api('/api/success-stories/' + encodeURIComponent(story.id), 'DELETE', { updated_at: story.updated_at });
       removePublicCard(story.id);
       if (editing && editing.id === story.id) closeForm();
       showMessage('Story deleted.');
       await loadMine();
     } catch (err) {
       showMessage(err.message, true);
+      await loadMine().catch(() => {});
     }
   }
 
@@ -179,10 +180,12 @@
     holder.classList.toggle('hidden', !unlisted.length);
   }
 
-  async function loadModeration() {
-    const data = await api('/api/admin/success-stories');
+   async function loadModeration(offset = 0) {
+    const data = await api('/api/admin/success-stories?offset=' + offset);
     const holder = document.getElementById('story-moderation');
-    holder.replaceChildren(el('h3', 'text-xl font-bold text-gray-900 dark:text-gray-100', 'Awaiting review'));
+    if (!offset) {
+      holder.replaceChildren(el('h3', 'text-xl font-bold text-gray-900 dark:text-gray-100', 'Awaiting review'));
+    }
     data.stories.forEach((story) => {
       const decide = (status) => async (event) => {
         event.target.disabled = true;
@@ -196,7 +199,20 @@
       };
       holder.append(storyCard(story, [button('Approve', decide('published')), button('Reject', decide('rejected'))]));
     });
-    holder.classList.toggle('hidden', !data.stories.length);
+    if (data.next_offset !== null) {
+      const more = button('Load more', async () => {
+        more.disabled = true;
+        try {
+          await loadModeration(data.next_offset);
+          more.remove();
+        } catch (err) {
+          more.disabled = false;
+          showMessage(err.message, true);
+        }
+      });
+      holder.append(more);
+    }
+    holder.classList.toggle('hidden', holder.children.length === 1);
   }
 
   function readImage(file) {
@@ -225,20 +241,17 @@
     if (body.url && !/^https?:\/\//i.test(body.url)) return showMessage('The link must start with http:// or https://', true);
 
     const file = fields.image_file.files[0];
-    const imageUrl = fields.image_url.value.trim();
     if (file && file.size > MAX_IMAGE_BYTES) return showMessage('Image must be 2 MB or smaller.', true);
 
     submitButton.disabled = true;
     submitButton.textContent = 'Submitting…';
     try {
-      if (file) {
-        body.image_data = await readImage(file);
-        body.image_type = file.type;
-      } else if (fields.remove_image.checked) {
-        body.image_url = '';
-      } else if (imageUrl !== (target ? target.external_image_url : '')) {
-        body.image_url = imageUrl;
-      }
+        if (file) {
+            body.image_data = await readImage(file);
+            body.image_type = file.type;
+            } else if (fields.remove_image.checked) {
+            body.remove_image = true;
+        }
       if (target) body.updated_at = target.updated_at;
       const path = '/api/success-stories' + (target ? '/' + encodeURIComponent(target.id) : '');
       const result = await api(path, target ? 'PATCH' : 'POST', body);
