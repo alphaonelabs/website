@@ -1,6 +1,6 @@
 import base64
 import json
-
+from urllib.parse import urlencode
 import pytest
 
 from tests.helpers import MockRequest, MockRow, basic_auth_header, load_worker, make_env
@@ -49,6 +49,12 @@ class _Stmt:
         if "FROM users" in self.sql:
             return MockRow(results=[
                 MockRow(id=uid, name=_fake_cipher("Ada"), role="x", avatar_url="") for uid in self.args])
+        if "created_at>?" in self.sql:
+            model, created, _, after_id, limit = self.args
+            rows = sorted((r for r in self.db.rows if r.legacy_model == model
+                           and (r.created_at, r.id) > (created, after_id)),
+                          key=lambda r: (r.created_at, r.id))
+            return MockRow(results=[MockRow(**vars(r)) for r in rows[:limit]])
         args = list(self.args)
         limit, offset = args[-2:]
         args = args[:-2]
@@ -67,26 +73,51 @@ class _Stmt:
         self._check()
         a, changes = self.args, 0
         if self.sql.startswith("INSERT"):
-            pending = [r for r in self.db.rows if r.legacy_model == a[5] and r.user_id == a[6]]
+            pending = [
+                r for r in self.db.rows
+                if r.legacy_model == a[5] and r.user_id == a[6]
+           ]
             if len(pending) < a[7]:
-                self.db.rows.append(MockRow(id=a[0], legacy_model=a[1], legacy_pk=a[2], user_id=a[3],
-                                            payload=a[4], created_at="2026-01-01", updated_at="2026-01-01"))
+                self.db.rows.append(
+                    MockRow(
+                        id=a[0],
+                        legacy_model=a[1],
+                        legacy_pk=a[2],
+                        user_id=a[3],
+                        payload=a[4],
+                        created_at="2026-01-01",
+                        updated_at="2026-01-01"
+                    )
+                )
                 changes = 1
+
         else:
+            update = self.sql.startswith("UPDATE")
             where = self.sql.split(" WHERE ")[1]
-            row_id = a[-2] if "payload=?" in where else a[-1]
+            key = a[2:] if update else a
             for row in list(self.db.rows):
-                if row.id != row_id or ("payload=?" in where and row.payload != a[-1]):
+                if row.id != key[0] or ("payload=?" in where and row.payload != key[1]):
                     continue
-                if self.sql.startswith("UPDATE"):
+
+                if "COUNT(*)" in where and row.legacy_model != key[2]:
+                    pending = [
+                        r for r in self.db.rows
+                        if r.legacy_model == key[3] and r.user_id == key[4]
+                    ]
+
+                    if len(pending) >= key[5]:
+                        continue
+
+                if update:
                     row.legacy_model, row.payload = a[0], a[1]
                 else:
                     self.db.rows.remove(row)
+
                 changes += 1
         if self.db.commit_then_fail:
             raise RuntimeError("lost the acknowledgement")
-        return MockRow(meta=MockRow(changes=changes))
 
+        return MockRow(meta=MockRow(changes=changes))
 
 class FakeBucket:
     def __init__(self):
@@ -347,19 +378,40 @@ class TestAuthorization:
         assert res.status == 409
         assert env.DB.rows[0].payload == changed
 
-
 class TestModerationQueue:
-    async def test_queue_ignores_other_stories_and_pages(self, env):
+    async def queue(self, env, cursor=None):
+        query = "?" + urlencode(cursor) if cursor else ""
+        res = await call(env, "GET", "/api/admin/success-stories" + query, headers=admin_auth(env))
+        return res.json()["data"]
+
+    async def test_decisions_do_not_shift_later_pages(self, env):
         for i in range(60):
             seed_legacy(env, pk=str(i))
-        for i in range(51):
-            await create(env, f"user{i}")
-        headers = admin_auth(env)
-        first = (await call(env, "GET", "/api/admin/success-stories", headers=headers)).json()["data"]
-        assert len(first["stories"]) == 50 and first["next_offset"] == 50
-        rest = (await call(env, "GET", "/api/admin/success-stories?offset=50", headers=headers)).json()["data"]
-        assert len(rest["stories"]) == 1 and rest["next_offset"] is None
+        ids = [await create(env, f"user{i}") for i in range(51)]
+        first = await self.queue(env)
+        assert len(first["stories"]) == 50 and first["next_cursor"]
+        decided = first["stories"][0]
+        await decide(env, decided["id"], seen=decided["updated_at"])
+        rest = await self.queue(env, first["next_cursor"])
+        assert rest["next_cursor"] is None
+        seen = {s["id"] for s in first["stories"] + rest["stories"]}
+        assert len(rest["stories"]) == 1 and seen == set(ids)
 
+
+class TestPendingCapOnEdit:
+    async def test_edit_cannot_add_a_sixth_pending_story(self, env):
+        sid = await create(env)
+        await decide(env, sid)
+        for _ in range(5):
+            await create(env)
+        res = await edit(env, sid, title="Changed", image_data=PNG, image_type="image/png")
+        assert res.status == 429
+        assert await public_titles(env) == ["I shipped it"]
+        assert env.MY_BUCKET.objects == {}
+
+    async def test_pending_story_stays_editable_at_the_cap(self, env):
+        ids = [await create(env) for _ in range(5)]
+        assert (await edit(env, ids[0], title="Fixed typo")).status == 200
 
 class TestImagesAndErrors:
     async def test_pending_image_is_private(self, env):

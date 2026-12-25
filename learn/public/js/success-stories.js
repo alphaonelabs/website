@@ -11,6 +11,7 @@
   try { user = JSON.parse(localStorage.getItem('edu_user') || 'null'); } catch (e) { /* ignore */ }
   let editing = null;
   let editorId = 0;
+  let queueGeneration = 0;
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -178,11 +179,15 @@
     unlisted.forEach((story) => holder.append(storyCard(story, ownerActions(story))));
     holder.classList.toggle('hidden', !unlisted.length);
   }
-
-   async function loadModeration(offset = 0) {
-    const data = await api('/api/admin/success-stories?offset=' + offset);
+  async function loadModeration(cursor) {
+    // A refresh from the first page makes all earlier requests obsolete.
+    if (!cursor) queueGeneration += 1;
+    const generation = queueGeneration;
+    const query = cursor ? '?' + new URLSearchParams(cursor) : '';
+    const data = await api('/api/admin/success-stories' + query);
+    if (generation !== queueGeneration) return;
     const holder = document.getElementById('story-moderation');
-    if (!offset) {
+    if (!cursor) {
       holder.replaceChildren(el('h3', 'text-xl font-bold text-gray-900 dark:text-gray-100', 'Awaiting review'));
     }
     data.stories.forEach((story) => {
@@ -198,11 +203,13 @@
       };
       holder.append(storyCard(story, [button('Approve', decide('published')), button('Reject', decide('rejected'))]));
     });
-    if (data.next_offset !== null) {
+    if (data.next_cursor) {
       const more = button('Load more', async () => {
+        // This button is stale if a refresh started after it was drawn.
+        if (generation !== queueGeneration) return;
         more.disabled = true;
         try {
-          await loadModeration(data.next_offset);
+          await loadModeration(data.next_cursor);
           more.remove();
         } catch (err) {
           more.disabled = false;

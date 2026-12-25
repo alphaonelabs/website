@@ -10255,14 +10255,19 @@ def _story_row_model(fields: Dict[str, Any]) -> str:
 
 
 async def _write_success_story(env, row, record) -> bool:
-    """Save an updated story. False means it changed since it was read."""
+    """Save an updated story. False means it changed or there is no free slot."""
     payload = await encrypt_aes(json.dumps(record), env.ENCRYPTION_KEY)
-    result = await env.DB.prepare(
-        "UPDATE legacy_records SET legacy_model=?, payload=?, updated_at=datetime('now')"
-        " WHERE id=? AND payload=?"
-    ).bind(_story_row_model(record["fields"]), payload, row.id, row.payload).run()
+    model = _story_row_model(record["fields"])
+    sql = ("UPDATE legacy_records SET legacy_model=?, payload=?, updated_at=datetime('now')"
+           " WHERE id=? AND payload=?")
+    binds = [model, payload, row.id, row.payload]
+    if model == STORY_PENDING_MODEL:
+        # Entering review needs a free slot. An already pending row keeps its own.
+        sql += (" AND (legacy_model=? OR"
+                " (SELECT COUNT(*) FROM legacy_records WHERE legacy_model=? AND user_id=?) < ?)")
+        binds += [STORY_PENDING_MODEL, STORY_PENDING_MODEL, row.user_id, _STORY_MAX_PENDING]
+    result = await env.DB.prepare(sql).bind(*binds).run()
     return getattr(getattr(result, "meta", None), "changes", None) != 0
-
 
 async def _current_role(env, user) -> str:
     """The account's role now, or "" if it is missing or deleted."""
@@ -10387,6 +10392,7 @@ async def api_change_success_story(req, env, story_id: str):
             return err("This story changed since you opened it. Copy any new text, reload and try again.", 409)
 
         old_key = str(fields.get("image_key") or "")
+        was_pending = fields.get("moderation_status") == "pending"
         if req.method.upper() == "DELETE":
             result = await env.DB.prepare(
                 "DELETE FROM legacy_records WHERE id=? AND payload=?"
@@ -10427,6 +10433,11 @@ async def api_change_success_story(req, env, story_id: str):
         write_attempted = True
         if not await _write_success_story(env, row, record):
             await _delete_story_image(env, new_key)
+            if not was_pending and fields.get("moderation_status") == "pending":
+                pending = await _load_success_stories(
+                    env, (STORY_PENDING_MODEL,), " AND user_id=?", (user["id"],))
+                if len(pending) >= _STORY_MAX_PENDING:
+                    return err("You already have several stories awaiting review", 429)
             return err("This story changed while you were editing. Reload and try again.", 409)
         if old_key and old_key != fields.get("image_key"):
             await _delete_story_image(env, old_key)
@@ -10447,19 +10458,26 @@ async def api_moderate_success_stories(req, env, story_id: str = ""):
             return err("Moderator access required", 403) if user else err("Authentication required", 401)
 
         if req.method.upper() == "GET":
-            raw = (parse_qs(urlparse(req.url).query).get("offset") or ["0"])[0]
-            offset = int(raw) if re.fullmatch(r"[0-9]{1,7}", raw) else 0
+            params = parse_qs(urlparse(req.url).query)
+            after_created = (params.get("after_created") or [""])[0][:40]
+            after_id = (params.get("after_id") or [""])[0][:100]
             size = 50
-            # Only pending rows carry this model, so nothing else can hide them.
+            # Continue after the last row seen, so decisions made in the
+            # meantime cannot shift a pending story past the next page.
             res = await env.DB.prepare(
                 "SELECT id,legacy_pk,user_id,payload,created_at,updated_at FROM legacy_records"
-                " WHERE legacy_model=? ORDER BY created_at ASC, id ASC LIMIT ? OFFSET ?"
-            ).bind(STORY_PENDING_MODEL, size + 1, offset).all()
+                " WHERE legacy_model=? AND (created_at>? OR (created_at=? AND id>?))"
+                " ORDER BY created_at ASC, id ASC LIMIT ?"
+            ).bind(STORY_PENDING_MODEL, after_created, after_created, after_id, size + 1).all()
             rows = res.results or []
+            next_cursor = None
+            if len(rows) > size:
+                last = rows[size - 1]
+                next_cursor = {"after_created": last.created_at, "after_id": last.id}
             stories = await _decrypt_story_rows(env, rows[:size])
             return ok({"stories": await _success_story_views(env, stories),
-                       "next_offset": offset + size if len(rows) > size else None})
-
+                       "next_cursor": next_cursor})
+    
         body, bad_resp = await parse_json_object(req)
         if bad_resp:
             return bad_resp
