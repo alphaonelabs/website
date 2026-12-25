@@ -164,6 +164,8 @@ http://localhost:3000
 | POST | /api/activities | Create activity |
 | GET | /api/activities/:id | Get activity details |
 | POST | /api/join | Join activity |
+| PATCH | /api/sessions/:id | Edit or reschedule a session (host only) |
+| POST | /api/sessions/:id/cancel | Cancel a session (host only) |
 
 ### Dashboard
 

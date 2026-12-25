@@ -458,6 +458,7 @@ class TestApiGetActivity:
         assert sessions["ses-cancelled"]["status"] == "cancelled"
         assert sessions["ses-cancelled"]["cancel_reason"] == "I am ill"
         assert sessions["ses-hidden"]["cancel_reason"] == "Private"
+        assert [s["hidden"] for s in sessions.values()] == [False, False, True]
 
     async def test_learner_sees_reason_but_not_hidden_sessions(self):
         enrollment = MockRow(id="enr-1", role="participant", status="active")
@@ -465,6 +466,7 @@ class TestApiGetActivity:
         assert list(sessions) == ["ses-old", "ses-cancelled"]
         assert sessions["ses-cancelled"]["status"] == "cancelled"
         assert sessions["ses-cancelled"]["cancel_reason"] == "I am ill"
+        assert all("hidden" not in s for s in sessions.values())
 
     @pytest.mark.parametrize("uid", [None, "outsider"])
     async def test_outsider_never_gets_reason_or_hidden_sessions(self, uid):
@@ -474,6 +476,7 @@ class TestApiGetActivity:
         assert sessions["ses-cancelled"]["cancel_reason"] is None
         assert "I am ill" not in r.body
         assert _enc("I am ill") not in r.body
+        assert all("hidden" not in s for s in sessions.values())
 
     async def test_public_page_payload_has_status_but_no_reason_or_hidden_sessions(self):
         db = RecordingDB([

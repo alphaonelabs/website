@@ -36,6 +36,7 @@ Security model
 Static HTML pages (public/) are served via Workers Sites (KV binding).
 """
 
+import asyncio
 import base64
 import html as _html
 import datetime
@@ -2261,7 +2262,7 @@ async def _activity_list_payload(req, env):
         " AS participant_count,"
         "(SELECT COUNT(*) FROM activity_interest WHERE activity_id=a.id AND status='interested')"
         " AS interest_count,"
-        "(SELECT COUNT(*) FROM sessions WHERE activity_id=a.id) AS session_count"
+        "(SELECT COUNT(*) FROM sessions WHERE activity_id=a.id AND status<>'cancelled') AS session_count"
         " FROM activities a JOIN users u ON a.host_id=u.id"
     )
 
@@ -2468,6 +2469,7 @@ async def api_classes_near_me(req, env):
         " JOIN sessions s ON s.activity_id=a.id"
         " WHERE COALESCE(a.status,'published')='published'"
         " AND s.location IS NOT NULL AND trim(s.location)<>''"
+        " AND s.status<>'cancelled'"
         " ORDER BY a.created_at DESC,s.start_time"
     ).all()
 
@@ -2571,7 +2573,8 @@ async def api_get_activity(activity_ref: str, req, env):
 
     sessions = []
     for s in ses_res.results or []:
-        if getattr(s, "hidden", 0) and not is_host:
+        hidden = bool(getattr(s, "hidden", 0))
+        if hidden and not is_host:
             continue
         sessions.append({
             "id":          s.id,
@@ -2584,6 +2587,7 @@ async def api_get_activity(activity_ref: str, req, env):
             "cancel_reason": (
                 await decrypt_aes(getattr(s, "cancel_reason", None) or "", enc) if (is_enrolled or is_host) else None
             ),
+            **({"hidden": hidden} if is_host else {}),
         })
 
     t_res = await env.DB.prepare(
@@ -2865,9 +2869,12 @@ def _generate_vcalendar(
         lines.append("BEGIN:VEVENT")
         lines.append(f"UID:{ev.get('uid', str(uuid.uuid4()) + '@alphaonelabs.com')}")
 
-        dtstamp = _parse_iso_datetime(ev.get("created_at"))
+        updated = _parse_iso_datetime(ev.get("updated_at"))
+        dtstamp = updated or _parse_iso_datetime(ev.get("created_at"))
         dtstamp_str = dtstamp.strftime("%Y%m%dT%H%M%SZ") if dtstamp else now_utc_str
         lines.append(f"DTSTAMP:{dtstamp_str}")
+        if updated:
+            lines.append(f"LAST-MODIFIED:{dtstamp_str}")
 
         start_dt = _parse_iso_datetime(ev.get("start_time"))
         end_dt = _parse_iso_datetime(ev.get("end_time"))
@@ -2889,8 +2896,8 @@ def _generate_vcalendar(
         if ev.get("url"):
             lines.append(f"URL:{ev['url']}")
 
-        lines.append("STATUS:CONFIRMED")
-        lines.append("SEQUENCE:0")
+        lines.append("STATUS:CANCELLED" if ev.get("status") == "cancelled" else "STATUS:CONFIRMED")
+        lines.append(f"SEQUENCE:{int(ev.get('sequence') or 0)}")
         lines.append("END:VEVENT")
 
     lines.append("END:VCALENDAR")
@@ -2947,7 +2954,8 @@ async def api_activity_calendar_ics(activity_ref: str, req, env):
     has_full_access = is_host or is_enrolled
 
     ses_res = await env.DB.prepare(
-        "SELECT id, title, description, start_time, end_time, location, created_at"
+        "SELECT id, title, description, start_time, end_time, location, created_at,"
+        " status, hidden, sequence, updated_at"
         " FROM sessions WHERE activity_id=? ORDER BY start_time ASC"
     ).bind(act_id).all()
 
@@ -2959,6 +2967,8 @@ async def api_activity_calendar_ics(activity_ref: str, req, env):
 
     if sessions_list:
         for s in sessions_list:
+            if getattr(s, "hidden", 0) and not is_host:
+                continue
             s_desc = ""
             s_loc = ""
             if has_full_access:
@@ -2987,6 +2997,9 @@ async def api_activity_calendar_ics(activity_ref: str, req, env):
                 "start_time": s.start_time,
                 "end_time": s.end_time,
                 "created_at": getattr(s, "created_at", None),
+                "updated_at": getattr(s, "updated_at", None),
+                "status": getattr(s, "status", None),
+                "sequence": getattr(s, "sequence", 0),
                 "url": act_url,
             })
     else:
@@ -3044,6 +3057,8 @@ async def api_user_calendar_ics(req, env):
         "SELECT DISTINCT"
         " s.id AS session_id, s.title AS session_title, s.description AS session_desc,"
         " s.start_time, s.end_time, s.location AS session_loc, s.created_at AS session_created,"
+        " s.status AS session_status, s.hidden AS session_hidden, s.sequence AS session_sequence,"
+        " s.updated_at AS session_updated,"
         " a.id AS activity_id, a.slug AS activity_slug, a.title AS activity_title, a.description AS activity_desc,"
         " CASE WHEN a.host_id = ? THEN 'host' ELSE 'participant' END AS user_role"
         " FROM activities a"
@@ -3078,6 +3093,9 @@ async def api_user_calendar_ics(req, env):
                     "created_at": None,
                     "url": f"{origin}/activity/{r.activity_slug or r.activity_id}",
                 })
+            continue
+
+        if getattr(r, "session_hidden", 0) and r.user_role != "host":
             continue
 
         uid = f"session-{r.session_id}@alphaonelabs.com"
@@ -3115,6 +3133,9 @@ async def api_user_calendar_ics(req, env):
             "start_time": r.start_time,
             "end_time": r.end_time,
             "created_at": r.session_created,
+            "updated_at": getattr(r, "session_updated", None),
+            "status": getattr(r, "session_status", None),
+            "sequence": getattr(r, "session_sequence", 0),
             "url": f"{origin}/activity/{r.activity_slug or r.activity_id}",
         })
 
@@ -3428,7 +3449,7 @@ async def api_dashboard(req, env):
         "SELECT a.id,a.title,a.description,a.slug,a.type,a.format,a.schedule_type,a.created_at,"
         "(SELECT COUNT(*) FROM enrollments WHERE activity_id=a.id AND status='active')"
         " AS participant_count,"
-        "(SELECT COUNT(*) FROM sessions WHERE activity_id=a.id) AS session_count"
+        "(SELECT COUNT(*) FROM sessions WHERE activity_id=a.id AND status<>'cancelled') AS session_count"
         " FROM activities a WHERE a.host_id=? ORDER BY a.created_at DESC"
     ).bind(user["id"]).all()
 
@@ -3983,7 +4004,8 @@ def _update_matched_no_rows(result) -> bool:
 async def _load_hosted_session(session_id: str, user, env):
     """Return (session, None) when the caller hosts it, else (None, 404 or 403 response)."""
     session = await env.DB.prepare(
-        "SELECT s.id,s.title,s.description,s.start_time,s.end_time,s.location,s.status,a.host_id"
+        "SELECT s.id,s.title,s.description,s.start_time,s.end_time,s.location,s.status,"
+        "a.host_id,a.id AS activity_id,a.title AS activity_title,a.slug AS activity_slug"
         " FROM sessions s JOIN activities a ON a.id=s.activity_id WHERE s.id=?"
     ).bind(session_id).first()
     if not session:
@@ -3991,6 +4013,32 @@ async def _load_hosted_session(session_id: str, user, env):
     if session.host_id != user["id"]:
         return None, err("Only the host can change this session", 403)
     return session, None
+
+
+async def _save_session_change(env, update, session_id: str, reset_reminders: bool) -> bool:
+    """Run the UPDATE; False when it matched no rows. Optionally clear sent reminders in the same batch."""
+    stmts = [update]
+    if reset_reminders:
+        stmts.append(
+            env.DB.prepare(
+                "DELETE FROM notifications WHERE type='session_reminder' AND related_id=?"
+            ).bind(session_id)
+        )
+    results = await env.DB.batch(stmts)
+    return not _update_matched_no_rows(results[0])
+
+
+def _session_event_payload(session, env, req) -> dict:
+    """Fields shared by the SESSION_UPDATED and SESSION_CANCELLED events."""
+    return {
+        "session_id":     session.id,
+        "session_title":  session.title,
+        "activity_id":    session.activity_id,
+        "activity_title": session.activity_title,
+        "activity_ref":   session.activity_slug or session.activity_id,
+        "host_id":        session.host_id,
+        "frontend_url":   _frontend_url(env, req),
+    }
 
 
 async def api_update_session(session_id: str, req, env):
@@ -4063,14 +4111,24 @@ async def api_update_session(session_id: str, req, env):
             sets.append("status='rescheduled'")
         sets += ["sequence=sequence+1", "updated_at=datetime('now')"]
 
-        result = await env.DB.prepare(
+        update = env.DB.prepare(
             "UPDATE sessions SET " + ", ".join(sets) + " WHERE id=? AND status<>'cancelled'"
-        ).bind(*binds, session.id).run()
-        if _update_matched_no_rows(result):  # cancelled after we loaded it
-            return err(cancelled_msg, 409)
+        ).bind(*binds, session.id)
+        if not await _save_session_change(env, update, session.id, reset_reminders=time_changed):
+            return err(cancelled_msg, 409)  # cancelled after we loaded it
     except Exception as exc:
         await capture_exception(exc, req, env, "api_update_session")
         return err("Could not update session — please try again", 500)
+
+    if time_changed or "location" in changed:
+        await emit_event(env, "SESSION_UPDATED", {
+            **_session_event_payload(session, env, req),
+            "session_title":    values.get("title", session.title),
+            "start_time":       values.get("start_time", session.start_time),
+            "end_time":         values.get("end_time", session.end_time),
+            "time_changed":     time_changed,
+            "location_changed": "location" in changed,
+        })
 
     return ok({"id": session.id, "status": status, "changed": changed}, "Session updated")
 
@@ -4103,16 +4161,21 @@ async def api_cancel_session(session_id: str, req, env):
         if getattr(session, "status", None) == "cancelled":
             return ok(data, "Session is already cancelled")
 
-        result = await env.DB.prepare(
+        update = env.DB.prepare(
             "UPDATE sessions SET status='cancelled', cancel_reason=?, hidden=?,"
             " sequence=sequence+1, updated_at=datetime('now')"
             " WHERE id=? AND status<>'cancelled'"
-        ).bind(await encrypt_aes(reason, env.ENCRYPTION_KEY), 1 if hide else 0, session.id).run()
-        if _update_matched_no_rows(result):  # another request cancelled it first
-            return ok(data, "Session is already cancelled")
+        ).bind(await encrypt_aes(reason, env.ENCRYPTION_KEY), 1 if hide else 0, session.id)
+        if not await _save_session_change(env, update, session.id, reset_reminders=True):
+            return ok(data, "Session is already cancelled")  # another request cancelled it first
     except Exception as exc:
         await capture_exception(exc, req, env, "api_cancel_session")
         return err("Could not cancel session — please try again", 500)
+
+    await emit_event(env, "SESSION_CANCELLED", {
+        **_session_event_payload(session, env, req),
+        "reason": reason,
+    })
 
     return ok(data, "Session cancelled")
 
@@ -7105,7 +7168,7 @@ async def _server_list_activities(env, *, limit: int = 1000, atype: str = "", fm
         "a.max_students,a.level,a.is_featured,u.name AS host_name_enc,"
         "(SELECT COUNT(*) FROM enrollments WHERE activity_id=a.id AND status='active') AS participant_count,"
         "(SELECT COUNT(*) FROM activity_interest WHERE activity_id=a.id AND status='interested') AS interest_count,"
-        "(SELECT COUNT(*) FROM sessions WHERE activity_id=a.id) AS session_count"
+        "(SELECT COUNT(*) FROM sessions WHERE activity_id=a.id AND status<>'cancelled') AS session_count"
         " FROM activities a JOIN users u ON a.host_id=u.id"
     )
 
@@ -10661,6 +10724,86 @@ async def _on_session_created(env, p: dict) -> None:
             f"A new session was added to '{p['activity_title']}'.",
             related_id=p["session_id"], category="session", skip_pref_check=True,
         )
+
+
+_SESSION_EMAIL_GROUP_SIZE = 10
+
+
+async def _notify_session_learners(env, p: dict, type_: str, title: str, message: str, subject: str) -> None:
+    """Notify every active learner who wants session messages: first in-app, then by email.
+
+    `message` is plain text and reads on from "Hi <name>, "; it is escaped here for the email.
+    """
+    rows = await env.DB.prepare(
+        "SELECT u.id AS user_id,u.email,u.username"
+        " FROM enrollments e JOIN users u ON u.id=e.user_id"
+        " LEFT JOIN notification_preferences p ON p.user_id=e.user_id"
+        " WHERE e.activity_id=? AND e.status='active' AND e.user_id<>?"
+        " AND COALESCE(p.session_notify,1)<>0"
+    ).bind(p["activity_id"], p["host_id"]).all()
+    learners = list(rows.results or [])
+
+    for learner in learners:
+        await _create_notification(
+            env, learner.user_id, type_, title, message[:1].upper() + message[1:],
+            related_id=p["session_id"], category="session", skip_pref_check=True,
+        )
+
+    enc = env.ENCRYPTION_KEY
+    link = p["frontend_url"] + "/activity/" + quote(str(p["activity_ref"]), safe="")
+
+    async def send(learner):
+        email = await decrypt_aes(learner.email or "", enc)
+        if "@" not in email:
+            return
+        username = await decrypt_aes(learner.username or "", enc)
+        html = _branded_email_html(
+            p["frontend_url"],
+            subject,
+            f"Hi <strong>{_html_escape(username or 'there')}</strong>, {_html_escape(message)}",
+            "Open activity",
+            link,
+            "You can manage notification preferences from your Alpha One Labs account.",
+        )
+        await _send_email(email, subject, html, env)
+
+    for i in range(0, len(learners), _SESSION_EMAIL_GROUP_SIZE):
+        group = learners[i:i + _SESSION_EMAIL_GROUP_SIZE]
+        for result in await asyncio.gather(*(send(row) for row in group), return_exceptions=True):
+            if isinstance(result, Exception):
+                # Only the type: the exception text could contain the address.
+                print(json.dumps({"level": "error", "where": "_notify_session_learners.email",
+                                  "error": type(result).__name__}))
+
+
+@_event_handler("SESSION_UPDATED")
+async def _on_session_updated(env, p: dict) -> None:
+    name = p["session_title"] or "Session"
+    parts = [f"the session '{name}' in '{p['activity_title']}' has been updated."]
+    if p["time_changed"]:
+        start, end = p["start_time"], p["end_time"]
+        if start and end:
+            parts.append(f"New time: {start} to {end}.")
+        elif start:
+            parts.append(f"It now starts at {start}.")
+        elif end:
+            parts.append(f"It now ends at {end}.")
+        else:
+            parts.append("It no longer has a set time.")
+    if p["location_changed"]:
+        parts.append("The location has changed. Open the activity to see it.")
+    heading = "Session Rescheduled" if p["time_changed"] else "Session Updated"
+    message = " ".join(parts)
+    await _notify_session_learners(env, p, "info", f"{heading}: {name}", message, heading)
+
+
+@_event_handler("SESSION_CANCELLED")
+async def _on_session_cancelled(env, p: dict) -> None:
+    name = p["session_title"] or "Session"
+    message = f"the session '{name}' in '{p['activity_title']}' has been cancelled."
+    if p["reason"]:
+        message += f" Reason: {p['reason']}"
+    await _notify_session_learners(env, p, "warning", f"Session Cancelled: {name}", message, "Session Cancelled")
 
 
 @_event_handler("ACTIVITY_CREATED")

@@ -47,9 +47,15 @@ def _session_row(**overrides):
         "location": _enc("Room 1"),
         "status": "scheduled",
         "host_id": "host-1",
+        "activity_id": "act-1",
+        "activity_title": "Python 101",
+        "activity_slug": "python-101",
     }
     row.update(overrides)
     return MockRow(**row)
+
+
+REMINDER_RESET = "DELETE FROM notifications WHERE type='session_reminder' AND related_id=?"
 
 
 def _session_env(row, changes=1):
@@ -310,7 +316,8 @@ class TestApiUpdateSession:
         )
         assert update.bind.call_args[0] == (_enc("Room 2"), "ses-1")
         update.bind.return_value.run.assert_awaited_once()
-        assert len(db.sql) == 2
+        assert sum("UPDATE" in sql for sql in db.sql) == 1
+        assert REMINDER_RESET not in db.sql
 
     async def test_description_is_encrypted(self):
         env, db, update = _session_env(_session_row())
@@ -332,7 +339,8 @@ class TestApiUpdateSession:
             " WHERE id=? AND status<>'cancelled'"
         )
         assert update.bind.call_args[0] == ("Intro 2", "2030-01-01 10:30", "ses-1")
-        assert len(db.sql) == 2
+        assert sum("UPDATE" in sql for sql in db.sql) == 1
+        assert db.sql[2] == REMINDER_RESET
 
     @pytest.mark.parametrize("failing", ["lookup", "update"])
     async def test_db_error_returns_generic_500(self, failing, monkeypatch):
@@ -417,7 +425,8 @@ class TestApiCancelSession:
         )
         assert update.bind.call_args[0] == binds
         update.bind.return_value.run.assert_awaited_once()
-        assert len(db.sql) == 2
+        assert sum("UPDATE" in sql for sql in db.sql) == 1
+        assert db.sql[2] == REMINDER_RESET
 
     @pytest.mark.parametrize("payload", [
         {"reason": 5},

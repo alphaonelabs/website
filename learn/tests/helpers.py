@@ -5,7 +5,9 @@ Shared test helpers: mock Request, mock Env, mock D1 database.
 import base64
 import importlib.util
 import json
+import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, AsyncMock
 
 
@@ -109,6 +111,9 @@ class MockDB:
         self._idx += 1
         return stmt
 
+    async def batch(self, stmts):
+        return [await stmt.run() for stmt in stmts]
+
 
 class RecordingDB(MockDB):
     """MockDB that also keeps the SQL text of every prepared statement in ``sql``."""
@@ -120,6 +125,63 @@ class RecordingDB(MockDB):
     def prepare(self, sql):
         self.sql.append(sql)
         return super().prepare(sql)
+
+
+class _SqliteStmt:
+    def __init__(self, con, sql, args=()):
+        self._con, self._sql, self._args = con, sql, args
+
+    def bind(self, *args):
+        if len(args) > 100:
+            raise RuntimeError("D1 allows at most 100 bound parameters per query")
+        return _SqliteStmt(self._con, self._sql, args)
+
+    def _execute(self):
+        cur = self._con.execute(self._sql, self._args)
+        rows = [MockRow(**dict(row)) for row in cur.fetchall()]
+        return SimpleNamespace(results=rows, meta=SimpleNamespace(changes=max(cur.rowcount, 0)))
+
+    async def all(self):
+        return self._execute()
+
+    async def run(self):
+        return self._execute()
+
+    async def first(self):
+        rows = self._execute().results
+        return rows[0] if rows else None
+
+
+class SqliteDB:
+    """D1 look-alike on in-memory SQLite, built from the real migrations."""
+
+    def __init__(self):
+        self.con = sqlite3.connect(":memory:", isolation_level=None)
+        self.con.row_factory = sqlite3.Row
+        for path in sorted((_WORKER_PATH.parent.parent / "migrations").glob("*.sql")):
+            self.con.executescript(path.read_text(encoding="utf-8"))
+
+    def prepare(self, sql):
+        return _SqliteStmt(self.con, sql)
+
+    async def batch(self, stmts):
+        self.con.execute("BEGIN")
+        try:
+            results = [stmt._execute() for stmt in stmts]
+        except Exception:
+            self.con.execute("ROLLBACK")
+            raise
+        self.con.execute("COMMIT")
+        return results
+
+    def insert(self, table, **values):
+        self.con.execute(
+            f"INSERT INTO {table} ({','.join(values)}) VALUES ({','.join('?' * len(values))})",
+            tuple(values.values()),
+        )
+
+    def rows(self, sql, *args):
+        return [tuple(row) for row in self.con.execute(sql, args)]
 
 
 # ---------------------------------------------------------------------------
