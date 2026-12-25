@@ -9,6 +9,7 @@ Covers:
 
 import json
 import re
+import tomllib
 from pathlib import Path
 
 from tests.helpers import MockDB, MockRequest, MockRow, load_worker, make_env, make_stmt, set_static_content
@@ -71,6 +72,14 @@ class TestWriteRoute:
         set_static_content(env, "<html>write</html>")
         r = await worker._dispatch(_get("/write"), env)
         assert r.status == 200
+
+
+class TestWorkerFirstRouting:
+    def test_write_is_served_by_the_worker_not_the_raw_asset(self):
+        # write.html extends base.html. If /write is not worker-first,
+        # Cloudflare serves the raw file with the template tags in it.
+        config = tomllib.loads((PUBLIC.parent / "wrangler.toml").read_text(encoding="utf-8"))
+        assert "/write" in config["assets"]["run_worker_first"]
 
 
 class TestWritePageFile:
