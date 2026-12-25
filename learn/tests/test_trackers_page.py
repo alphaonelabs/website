@@ -8,6 +8,7 @@ escaping of user-supplied text.
 """
 
 import re
+import tomllib
 from pathlib import Path
 
 from tests.helpers import MockRequest, load_worker, make_env, set_static_content
@@ -39,6 +40,14 @@ class TestTrackersRoute:
             req = MockRequest(method="GET", url="http://localhost/trackers" + query)
             r = await worker._dispatch(req, env)
             assert r.status == 200
+
+
+class TestWorkerFirstRouting:
+    def test_trackers_is_served_by_the_worker_not_the_raw_asset(self):
+        # trackers.html extends base.html. If /trackers is not worker-first,
+        # Cloudflare serves the raw file with the template tags in it.
+        config = tomllib.loads((Path(__file__).parent.parent / "wrangler.toml").read_text(encoding="utf-8"))
+        assert "/trackers" in config["assets"]["run_worker_first"]
 
 
 class TestTrackersPageFile:
