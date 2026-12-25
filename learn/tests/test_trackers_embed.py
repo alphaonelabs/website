@@ -89,6 +89,16 @@ class TestEmbedApi:
             assert r.status == 404
         assert db.sql == []
 
+    async def test_malformed_code_gets_the_same_404_through_the_dispatcher(self):
+        # codes that are not even made of letters, digits and dashes must not
+        # fall through to the generic "API endpoint not found" answer
+        db = SqlRecordingDB([make_stmt(first=_public_row())])
+        for bad in ("abc", "not_a_uuid", "a.b", "%24x"):
+            r = await worker._dispatch(_get(f"/api/trackers/embed/{bad}"), make_env(db=db))
+            assert r.status == 404
+            assert _parse(r)["error"] == "Tracker not found"
+        assert db.sql == []
+
     async def test_percentage_is_capped_at_100(self):
         stmt = make_stmt(first=_public_row(current_value=250, target_value=100))
         r = await worker.api_get_tracker_embed(_get(f"/api/trackers/embed/{CODE}"), make_env(db=MockDB([stmt])), CODE)
@@ -148,6 +158,13 @@ class TestEmbedPage:
         # The server renders {{ }} and {% %} in html files; this page has none.
         html = (PUBLIC_DIR / "tracker-embed.html").read_text(encoding="utf-8")
         assert not re.search(r"\{%|\{\{", html)
+
+    def test_dark_mode_rules_come_after_the_base_rules(self):
+        # Same specificity: the later rule wins, so the dark block must be last.
+        html = (PUBLIC_DIR / "tracker-embed.html").read_text(encoding="utf-8")
+        dark = html.index("@media (prefers-color-scheme: dark)")
+        assert html.index(".track {") < dark
+        assert html.index(".meta {") < dark
 
     def test_page_colors_match_the_api(self):
         html = (PUBLIC_DIR / "tracker-embed.html").read_text(encoding="utf-8")

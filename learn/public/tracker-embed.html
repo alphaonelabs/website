@@ -9,7 +9,6 @@
     :root { color-scheme: light dark; }
     * { box-sizing: border-box; }
     body { margin: 0; padding: 12px; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: transparent; color: #111827; }
-    @media (prefers-color-scheme: dark) { body { color: #f3f4f6; } .track { background: #374151; } .meta { color: #9ca3af; } }
     .card { max-width: 420px; }
     .title { margin: 0 0 8px; font-size: 16px; font-weight: 600; overflow-wrap: anywhere; }
     .track { height: 12px; border-radius: 6px; background: #e5e7eb; overflow: hidden; }
@@ -17,6 +16,8 @@
     .meta { margin: 6px 0 0; font-size: 13px; color: #6b7280; display: flex; justify-content: space-between; gap: 8px; }
     .meta a { color: inherit; }
     .error { font-size: 14px; color: #b91c1c; }
+    /* After the base rules, so the dark values win (same specificity, later rule wins). */
+    @media (prefers-color-scheme: dark) { body { color: #f3f4f6; } .track { background: #374151; } .meta { color: #9ca3af; } }
   </style>
 </head>
 <body>

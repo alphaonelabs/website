@@ -10502,7 +10502,7 @@ async def _dispatch(request, env):
             return await api_create_tracker(request, env)
         if path == "/api/trackers" and method == "GET":
             return await api_list_trackers(request, env)
-        m_tracker_embed = re.fullmatch(r"/api/trackers/embed/([A-Za-z0-9-]+)", path)
+        m_tracker_embed = re.fullmatch(r"/api/trackers/embed/([^/]+)", path)
         if m_tracker_embed and method == "GET":
             return await api_get_tracker_embed(request, env, m_tracker_embed.group(1))
         m_tracker_item = re.fullmatch(r"/api/trackers/([A-Za-z0-9_-]+)", path)
