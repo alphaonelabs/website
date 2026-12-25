@@ -953,12 +953,22 @@
       } else {
         ul.innerHTML = data.sessions.map(s => {
           const locked = !data.is_enrolled && !data.is_host;
+          const status = String(s.status || 'scheduled').toLowerCase();
+          const statusLabel = status === 'cancelled'
+            ? '<span class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300">Cancelled</span>'
+            : (status === 'rescheduled'
+              ? '<span class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold bg-yellow-100 text-yellow-800 dark:bg-yellow-900/40 dark:text-yellow-300">Rescheduled</span>'
+              : '');
           return '<li class="px-6 py-4 hover:bg-gray-50 dark:hover:bg-gray-700/50 transition">' +
+            '<div class="flex items-center justify-between gap-2">' +
             '<p class="font-semibold text-gray-800 dark:text-gray-200 text-sm">' + esc(s.title || 'Session') + '</p>' +
+            statusLabel +
+            '</div>' +
             (s.start_time ? '<p class="text-xs text-gray-500 dark:text-gray-400 mt-1.5">📅 ' + esc(s.start_time) + (s.end_time ? ' – ' + esc(s.end_time) : '') + '</p>' : '') +
             (locked ? '<p class="text-xs text-gray-400 dark:text-gray-500 mt-1.5">🔒 Join to see location and details</p>' :
               (s.location ? '<p class="text-xs text-teal-600 dark:text-teal-400 mt-1.5">📍 ' + esc(s.location) + '</p>' : '') +
-              (s.description ? '<p class="text-xs text-gray-500 dark:text-gray-400 mt-1.5">' + esc(s.description) + '</p>' : '')) +
+              (s.description ? '<p class="text-xs text-gray-500 dark:text-gray-400 mt-1.5">' + esc(s.description) + '</p>' : '') +
+              (status === 'cancelled' && s.cancel_reason ? '<p class="text-xs text-red-600 dark:text-red-400 mt-1.5">' + esc(s.cancel_reason) + '</p>' : '')) +
             '</li>';
         }).join('');
       }

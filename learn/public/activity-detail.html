@@ -433,18 +433,28 @@
       icsBtn.href = icsUrl;
     }
 
-    const firstSession = data.sessions[0];
+    const firstSession = data.sessions.find(s => String(s.status || 'scheduled').toLowerCase() !== 'cancelled' && s.start_time);
     const gcalBtn = document.getElementById('btn-google-calendar');
     if (gcalBtn && firstSession) {
       const gcalTitle = `${data.title || 'Activity'} - ${firstSession.title || 'Session'}`;
       const gcalDetails = `${data.description ? data.description.slice(0, 300) : ''}\n\nView on Alpha One Labs: ${window.location.origin}/activity/${encodeURIComponent(data.slug || data.id)}`;
       const gcalLoc = firstSession.location || 'Alpha One Labs';
       gcalBtn.href = formatGoogleCalendarUrl(gcalTitle, firstSession.start_time, firstSession.end_time, gcalDetails, gcalLoc);
+      gcalBtn.classList.remove('hidden');
+    } else if (gcalBtn) {
+      gcalBtn.href = '#';
+      gcalBtn.classList.add('hidden');
     }
 
     ul.innerHTML = data.sessions.map(s => {
       const locked = !data.is_enrolled && !data.is_host;
-      const sessionGcalUrl = s.start_time ? formatGoogleCalendarUrl(
+      const status = String(s.status || 'scheduled').toLowerCase();
+      const statusLabel = status === 'cancelled'
+        ? '<span class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300">Cancelled</span>'
+        : (status === 'rescheduled'
+          ? '<span class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold bg-yellow-100 text-yellow-800 dark:bg-yellow-900/40 dark:text-yellow-300">Rescheduled</span>'
+          : '');
+      const sessionGcalUrl = status !== 'cancelled' && s.start_time ? formatGoogleCalendarUrl(
         `${data.title || 'Activity'} - ${s.title || 'Session'}`,
         s.start_time,
         s.end_time,
@@ -455,11 +465,12 @@
       return '<li class="px-5 py-4">' +
         '<div class="flex items-start justify-between gap-3">' +
           '<div class="min-w-0 flex-1">' +
-            '<p class="font-extrabold text-sm m-0">' + esc(s.title || 'Session') + '</p>' +
+            '<div class="flex items-center justify-between gap-2"><p class="font-extrabold text-sm m-0">' + esc(s.title || 'Session') + '</p>' + statusLabel + '</div>' +
             (s.start_time ? '<p class="ad-session-meta"><i class="far fa-clock" aria-hidden="true"></i>' + esc(s.start_time) + (s.end_time ? ' - ' + esc(s.end_time) : '') + '</p>' : '') +
             (locked ? '<p class="ad-session-meta"><i class="fas fa-lock" aria-hidden="true"></i>Join to see location and details</p>' :
               (s.location ? '<p class="ad-session-meta"><i class="fas fa-location-dot" aria-hidden="true"></i>' + esc(s.location) + '</p>' : '') +
-              (s.description ? '<p class="ad-session-meta">' + esc(s.description) + '</p>' : '')) +
+              (s.description ? '<p class="ad-session-meta">' + esc(s.description) + '</p>' : '') +
+              (status === 'cancelled' && s.cancel_reason ? '<p class="text-xs text-red-600 dark:text-red-400 mt-1.5">' + esc(s.cancel_reason) + '</p>' : '')) +
           '</div>' +
           (sessionGcalUrl ? '<a href="' + esc(sessionGcalUrl) + '" target="_blank" rel="noopener noreferrer" class="a1-btn a1-btn--sm shrink-0" style="min-height:32px" title="Add this session to Google Calendar"><i class="fab fa-google" aria-hidden="true"></i><span>Add</span></a>' : '') +
         '</div>' +

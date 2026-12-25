@@ -145,6 +145,16 @@ class TestApiRouting:
         r = await worker._dispatch(req, make_env())
         assert r.status == 401  # no auth
 
+    async def test_patch_session_routed(self):
+        req = json_request("/api/sessions/ses-1", {"title": "New"}, method="PATCH")
+        r = await worker._dispatch(req, make_env())
+        assert r.status == 401  # no auth
+
+    async def test_cancel_session_routed(self):
+        req = json_request("/api/sessions/ses-1/cancel", {})
+        r = await worker._dispatch(req, make_env())
+        assert r.status == 401  # no auth
+
     async def test_get_tags_routed(self):
         env = make_env(db=MockDB([make_stmt(all_results=[])]))
         req = MockRequest(method="GET", url="http://localhost/api/tags")
