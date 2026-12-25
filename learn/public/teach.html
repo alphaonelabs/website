@@ -293,6 +293,9 @@
       const API = '';
 const token = localStorage.getItem('edu_token');
 const user = JSON.parse(localStorage.getItem('edu_user') || 'null');
+let manageSelectionInitialized = false;
+let managedSessionsRequestId = 0;
+let managedSessionsAbort = null;
 
 // Utility functions
 function esc(s) {
@@ -371,6 +374,7 @@ async function loadHostedActivities() {
         const sel = document.getElementById('s-activity');
         const manageSel = document.getElementById('manage-activity');
         const previousManageId = manageSel ? manageSel.value : '';
+        const previousCreateId = sel ? sel.value : '';
         const activityOptions = '<option value="">Select one of your activities...</option>' +
             hostedActivities.map(a =>
                 `<option value="${esc(a.id)}">${esc(a.title)}</option>`
@@ -381,17 +385,27 @@ async function loadHostedActivities() {
         // Render activity list
         renderActivityList();
 
-        // Check for URL params to pre-select activity
         const params = new URLSearchParams(location.search);
-        const preselect = params.get('activity_id') || previousManageId;
-        if (preselect) {
-            const opt = sel.querySelector(`option[value="${esc(preselect)}"]`);
+        const urlActivityId = params.get('activity_id') || '';
+        const validIds = new Set(hostedActivities.map(a => String(a.id)));
+        let manageId = previousManageId && validIds.has(previousManageId) ? previousManageId : '';
+        if (!manageSelectionInitialized) {
+            manageId = manageId || (urlActivityId && validIds.has(urlActivityId) ? urlActivityId : '');
+            manageSelectionInitialized = true;
+        }
+        const createId = previousCreateId && validIds.has(previousCreateId)
+            ? previousCreateId
+            : manageId;
+        if (createId) {
+            const opt = sel.querySelector(`option[value="${esc(createId)}"]`);
             if (opt) opt.selected = true;
-            if (manageSel) {
-                const manageOpt = manageSel.querySelector(`option[value="${esc(preselect)}"]`);
+        }
+        if (manageSel) {
+            if (manageId) {
+                const manageOpt = manageSel.querySelector(`option[value="${esc(manageId)}"]`);
                 if (manageOpt) manageOpt.selected = true;
-                await loadManagedSessions(preselect);
             }
+            await loadManagedSessions(manageId);
         }
     } catch (err) {
         console.error('Error loading activities:', err);
@@ -561,9 +575,26 @@ document.getElementById('form-session').addEventListener('submit', async e => {
     }
 });
 
+function parseSessionInstant(value) {
+    if (!value) return null;
+    const text = String(value).trim();
+    if (!text) return null;
+    const normalized = text.includes('T') ? text : text.replace(' ', 'T');
+    const hasZone = /(?:Z|[+-]\d{2}:\d{2})$/.test(normalized);
+    const parsed = new Date(hasZone ? normalized : `${normalized}Z`);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
 function toDateTimeLocal(value) {
+    const parsed = parseSessionInstant(value);
+    if (!parsed) return '';
+    const pad = n => String(n).padStart(2, '0');
+    return `${parsed.getUTCFullYear()}-${pad(parsed.getUTCMonth() + 1)}-${pad(parsed.getUTCDate())}T${pad(parsed.getUTCHours())}:${pad(parsed.getUTCMinutes())}`;
+}
+
+function utcStampFromLocalInput(value) {
     if (!value) return '';
-    return String(value).trim().replace(' ', 'T').slice(0, 16);
+    return `${value.replace('T', ' ')}`;
 }
 
 function sessionStatusBadge(status) {
@@ -580,6 +611,9 @@ function sessionStatusBadge(status) {
 async function loadManagedSessions(activityId) {
     const list = document.getElementById('manage-sessions-list');
     if (!list) return;
+    const requestId = ++managedSessionsRequestId;
+    if (managedSessionsAbort) managedSessionsAbort.abort();
+    managedSessionsAbort = new AbortController();
     if (!activityId) {
         list.innerHTML = '<p class="text-sm text-gray-500 dark:text-gray-400">Choose an activity to manage its sessions.</p>';
         return;
@@ -587,9 +621,11 @@ async function loadManagedSessions(activityId) {
     list.innerHTML = '<p class="text-sm text-gray-500 dark:text-gray-400">Loading sessions...</p>';
     try {
         const res = await fetch(`${API}/api/activities/${encodeURIComponent(activityId)}`, {
-            headers: { Authorization: `Bearer ${token}` }
+            headers: { Authorization: `Bearer ${token}` },
+            signal: managedSessionsAbort.signal
         });
         const data = await res.json();
+        if (requestId !== managedSessionsRequestId) return;
         if (!res.ok) throw new Error(data.error || 'Failed to load sessions');
         const sessions = data.sessions || [];
         if (!sessions.length) {
@@ -598,8 +634,9 @@ async function loadManagedSessions(activityId) {
         }
         list.innerHTML = sessions.map(s => {
             const cancelled = String(s.status || '').toLowerCase() === 'cancelled';
+            const fieldId = name => `ses-${esc(s.id)}-${name}`;
             return `
-                <div class="rounded-lg border border-gray-200 dark:border-gray-700 p-4 space-y-3" data-session-id="${esc(s.id)}">
+                <div class="rounded-lg border border-gray-200 dark:border-gray-700 p-4 space-y-3" data-session-id="${esc(s.id)}" data-activity-id="${esc(activityId)}" data-start-time="${esc(s.start_time || '')}" data-end-time="${esc(s.end_time || '')}">
                     <div class="flex items-center justify-between gap-2">
                         <p class="font-semibold text-sm text-gray-800 dark:text-gray-200">${esc(s.title || 'Session')}</p>
                         ${sessionStatusBadge(s.status)}
@@ -609,30 +646,30 @@ async function loadManagedSessions(activityId) {
                         ${s.cancel_reason ? `<p class="text-xs text-red-600 dark:text-red-400">${esc(s.cancel_reason)}</p>` : ''}
                     ` : `
                         <div>
-                            <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Title</label>
-                            <input data-field="title" type="text" value="${esc(s.title || '')}" class="w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg focus:ring-2 focus:ring-blue-500 dark:bg-gray-700 dark:text-white text-sm" />
+                            <label for="${fieldId('title')}" class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Title</label>
+                            <input id="${fieldId('title')}" data-field="title" type="text" value="${esc(s.title || '')}" class="w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg focus:ring-2 focus:ring-blue-500 dark:bg-gray-700 dark:text-white text-sm" />
                         </div>
                         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                             <div>
-                                <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Start Time</label>
-                                <input data-field="start_time" type="datetime-local" value="${esc(toDateTimeLocal(s.start_time))}" class="w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg focus:ring-2 focus:ring-blue-500 dark:bg-gray-700 dark:text-white text-sm" />
+                                <label for="${fieldId('start')}" class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Start Time</label>
+                                <input id="${fieldId('start')}" data-field="start_time" data-original="${esc(toDateTimeLocal(s.start_time))}" type="datetime-local" value="${esc(toDateTimeLocal(s.start_time))}" class="w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg focus:ring-2 focus:ring-blue-500 dark:bg-gray-700 dark:text-white text-sm" />
                             </div>
                             <div>
-                                <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">End Time</label>
-                                <input data-field="end_time" type="datetime-local" value="${esc(toDateTimeLocal(s.end_time))}" class="w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg focus:ring-2 focus:ring-blue-500 dark:bg-gray-700 dark:text-white text-sm" />
+                                <label for="${fieldId('end')}" class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">End Time</label>
+                                <input id="${fieldId('end')}" data-field="end_time" data-original="${esc(toDateTimeLocal(s.end_time))}" type="datetime-local" value="${esc(toDateTimeLocal(s.end_time))}" class="w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg focus:ring-2 focus:ring-blue-500 dark:bg-gray-700 dark:text-white text-sm" />
                             </div>
                         </div>
                         <div>
-                            <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Location</label>
-                            <input data-field="location" type="text" value="${esc(s.location || '')}" class="w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg focus:ring-2 focus:ring-blue-500 dark:bg-gray-700 dark:text-white text-sm" />
+                            <label for="${fieldId('location')}" class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Location</label>
+                            <input id="${fieldId('location')}" data-field="location" type="text" value="${esc(s.location || '')}" class="w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg focus:ring-2 focus:ring-blue-500 dark:bg-gray-700 dark:text-white text-sm" />
                         </div>
                         <div>
-                            <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Description</label>
-                            <textarea data-field="description" rows="2" class="w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg focus:ring-2 focus:ring-blue-500 dark:bg-gray-700 dark:text-white text-sm">${esc(s.description || '')}</textarea>
+                            <label for="${fieldId('description')}" class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Description</label>
+                            <textarea id="${fieldId('description')}" data-field="description" rows="2" class="w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg focus:ring-2 focus:ring-blue-500 dark:bg-gray-700 dark:text-white text-sm">${esc(s.description || '')}</textarea>
                         </div>
                         <div>
-                            <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Cancellation reason (optional)</label>
-                            <input data-field="reason" type="text" maxlength="500" class="w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg focus:ring-2 focus:ring-blue-500 dark:bg-gray-700 dark:text-white text-sm" />
+                            <label for="${fieldId('reason')}" class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Cancellation reason (optional)</label>
+                            <input id="${fieldId('reason')}" data-field="reason" type="text" maxlength="500" class="w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg focus:ring-2 focus:ring-blue-500 dark:bg-gray-700 dark:text-white text-sm" />
                         </div>
                         <label class="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
                             <input data-field="cancelled_visible" type="checkbox" checked class="rounded border-gray-300 dark:border-gray-600" />
@@ -647,6 +684,8 @@ async function loadManagedSessions(activityId) {
             `;
         }).join('');
     } catch (err) {
+        if (err && err.name === 'AbortError') return;
+        if (requestId !== managedSessionsRequestId) return;
         list.innerHTML = '';
         showMsg('manage-ses-err', err.message, true);
     }
@@ -664,27 +703,32 @@ document.getElementById('manage-sessions-list').addEventListener('click', async 
     const card = btn.closest('[data-session-id]');
     if (!card) return;
     const sessionId = card.getAttribute('data-session-id');
-    const activityId = document.getElementById('manage-activity').value;
     document.getElementById('manage-ses-err').classList.add('hidden');
     document.getElementById('manage-ses-ok').classList.add('hidden');
     const field = name => card.querySelector(`[data-field="${name}"]`);
-    const fmt = v => v ? v.replace('T', ' ') : '';
     btn.disabled = true;
     try {
         if (btn.getAttribute('data-action') === 'save') {
+            const payload = {
+                title: field('title').value.trim(),
+                description: field('description').value.trim(),
+                location: field('location').value.trim()
+            };
+            const startInput = field('start_time');
+            const endInput = field('end_time');
+            if (startInput.value !== (startInput.getAttribute('data-original') || '')) {
+                payload.start_time = utcStampFromLocalInput(startInput.value);
+            }
+            if (endInput.value !== (endInput.getAttribute('data-original') || '')) {
+                payload.end_time = utcStampFromLocalInput(endInput.value);
+            }
             const res = await fetch(`${API}/api/sessions/${encodeURIComponent(sessionId)}`, {
                 method: 'PATCH',
                 headers: {
                     'Content-Type': 'application/json',
                     Authorization: `Bearer ${token}`
                 },
-                body: JSON.stringify({
-                    title: field('title').value.trim(),
-                    description: field('description').value.trim(),
-                    start_time: fmt(field('start_time').value),
-                    end_time: fmt(field('end_time').value),
-                    location: field('location').value.trim()
-                })
+                body: JSON.stringify(payload)
             });
             const data = await res.json();
             if (!res.ok) throw new Error(data.error || 'Failed to update session');
@@ -706,7 +750,6 @@ document.getElementById('manage-sessions-list').addEventListener('click', async 
             showMsg('manage-ses-ok', 'Session cancelled.', false);
         }
         await loadHostedActivities();
-        await loadManagedSessions(activityId);
     } catch (err) {
         showMsg('manage-ses-err', err.message, true);
     } finally {

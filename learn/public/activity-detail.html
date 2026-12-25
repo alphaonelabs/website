@@ -433,13 +433,17 @@
       icsBtn.href = icsUrl;
     }
 
-    const firstSession = data.sessions[0];
+    const firstSession = data.sessions.find(s => String(s.status || 'scheduled').toLowerCase() !== 'cancelled' && s.start_time);
     const gcalBtn = document.getElementById('btn-google-calendar');
     if (gcalBtn && firstSession) {
       const gcalTitle = `${data.title || 'Activity'} - ${firstSession.title || 'Session'}`;
       const gcalDetails = `${data.description ? data.description.slice(0, 300) : ''}\n\nView on Alpha One Labs: ${window.location.origin}/activity/${encodeURIComponent(data.slug || data.id)}`;
       const gcalLoc = firstSession.location || 'Alpha One Labs';
       gcalBtn.href = formatGoogleCalendarUrl(gcalTitle, firstSession.start_time, firstSession.end_time, gcalDetails, gcalLoc);
+      gcalBtn.classList.remove('hidden');
+    } else if (gcalBtn) {
+      gcalBtn.href = '#';
+      gcalBtn.classList.add('hidden');
     }
 
     ul.innerHTML = data.sessions.map(s => {

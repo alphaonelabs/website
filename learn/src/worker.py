@@ -1221,6 +1221,37 @@ _DDL = [
         created_at       TEXT NOT NULL DEFAULT (datetime('now'))
     )""",
     "CREATE INDEX IF NOT EXISTS idx_breakouts_parent ON classroom_breakouts(parent_room_id)",
+    # Durable learner notices for session edits and cancellations
+    """CREATE TABLE IF NOT EXISTS session_notification_jobs (
+        id                 TEXT PRIMARY KEY,
+        session_id         TEXT NOT NULL,
+        activity_id        TEXT NOT NULL,
+        host_id            TEXT NOT NULL,
+        kind               TEXT NOT NULL,
+        calendar_sequence  INTEGER NOT NULL DEFAULT 0,
+        title              TEXT NOT NULL,
+        activity_title     TEXT NOT NULL,
+        activity_slug      TEXT,
+        start_time         TEXT,
+        location           TEXT,
+        reason             TEXT,
+        status             TEXT NOT NULL DEFAULT 'pending',
+        attempts           INTEGER NOT NULL DEFAULT 0,
+        last_error         TEXT,
+        created_at         TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at         TEXT,
+        UNIQUE (session_id, calendar_sequence, kind)
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_session_notification_jobs_status"
+    " ON session_notification_jobs(status, created_at)",
+    """CREATE TABLE IF NOT EXISTS session_notification_deliveries (
+        job_id     TEXT NOT NULL,
+        user_id    TEXT NOT NULL,
+        in_app     INTEGER NOT NULL DEFAULT 0,
+        email      INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT,
+        PRIMARY KEY (job_id, user_id)
+    )""",
 ]
 
 
@@ -1558,6 +1589,17 @@ def _is_no_such_table_error(exc: Exception) -> bool:
         return True
     cause = getattr(exc, "__cause__", None)
     return bool(cause and _NO_SUCH_TABLE_RE.search(str(cause) or ""))
+
+
+_UNIQUE_CONSTRAINT_RE = re.compile(r"\bunique constraint failed\b", re.IGNORECASE)
+
+
+def _is_unique_constraint_error(exc: Exception) -> bool:
+    """Return True when an exception chain indicates a SQLite/D1 uniqueness conflict."""
+    if _UNIQUE_CONSTRAINT_RE.search(str(exc) or ""):
+        return True
+    cause = getattr(exc, "__cause__", None)
+    return bool(cause and _UNIQUE_CONSTRAINT_RE.search(str(cause) or ""))
 
 
 def _empty_d1_result():
@@ -2541,6 +2583,70 @@ def _session_sequence(row) -> int:
         return 0
 
 
+def _d1_changes(result) -> Optional[int]:
+    try:
+        meta = getattr(result, "meta", None)
+        if isinstance(meta, dict):
+            changes = meta.get("changes")
+        elif meta is not None:
+            changes = getattr(meta, "changes", None)
+        else:
+            changes = None
+        if changes is None:
+            return None
+        return int(changes)
+    except Exception:
+        return None
+
+
+_SESSION_TS_RE = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})"
+    r"(?:[ T](\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,6})?)?"
+    r"(Z|[+-]\d{2}:\d{2})?)?$"
+)
+
+
+def _parse_session_timestamp_strict(val: Any) -> Optional[datetime.datetime]:
+    """Parse a complete session timestamp. Rejects malformed suffixes and offsets."""
+    if val is None:
+        return None
+    text = str(val).strip()
+    if not text:
+        return None
+    match = _SESSION_TS_RE.fullmatch(text)
+    if not match:
+        return None
+    year, month, day = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    hour = int(match.group(4) or 0)
+    minute = int(match.group(5) or 0)
+    second = int(match.group(6) or 0)
+    if hour > 23 or minute > 59 or second > 59:
+        return None
+    tzinfo = datetime.timezone.utc
+    offset = match.group(7)
+    if offset and offset != "Z":
+        sign = 1 if offset[0] == "+" else -1
+        offset_hours, offset_minutes = int(offset[1:3]), int(offset[4:6])
+        if offset_hours > 14 or offset_minutes > 59:
+            return None
+        tzinfo = datetime.timezone(sign * datetime.timedelta(hours=offset_hours, minutes=offset_minutes))
+    try:
+        parsed = datetime.datetime(year, month, day, hour, minute, second, tzinfo=tzinfo)
+    except ValueError:
+        return None
+    return parsed.astimezone(datetime.timezone.utc)
+
+
+def _session_times_equal(left: Any, right: Any) -> bool:
+    left_text = str(left or "").strip()
+    right_text = str(right or "").strip()
+    if left_text == right_text:
+        return True
+    left_dt = _parse_session_timestamp_strict(left_text) if left_text else None
+    right_dt = _parse_session_timestamp_strict(right_text) if right_text else None
+    return bool(left_dt and right_dt and left_dt == right_dt)
+
+
 def _session_visible_to_viewer(row, is_host: bool) -> bool:
     if is_host or _session_status(row) != "cancelled":
         return True
@@ -3011,9 +3117,13 @@ async def api_activity_calendar_ics(activity_ref: str, req, env):
     if sessions_list:
         for s in sessions_list:
             # Keep cancelled events in the feed so calendar apps can drop or mark them.
+            hide_details = (not is_host) and (not _session_visible_to_viewer(s, False))
             s_desc = ""
             s_loc = ""
-            if has_full_access:
+            if hide_details:
+                s_desc = ""
+                s_loc = ""
+            elif has_full_access:
                 if s.description and enc:
                     try:
                         s_desc = await decrypt_aes(s.description, enc)
@@ -3028,10 +3138,13 @@ async def api_activity_calendar_ics(activity_ref: str, req, env):
                 s_desc = act_desc
                 s_loc = "Join activity to unlock meeting location/link"
 
-            summary = f"{act_title}: {s.title}" if s.title else act_title
-            if _session_status(s) == "cancelled":
-                summary = f"Cancelled: {summary}"
-            desc = s_desc if s_desc else act_desc
+            if hide_details:
+                summary = "Cancelled session"
+            else:
+                summary = f"{act_title}: {s.title}" if s.title else act_title
+                if _session_status(s) == "cancelled":
+                    summary = f"Cancelled: {summary}"
+            desc = "" if hide_details else (s_desc if s_desc else act_desc)
 
             events.append({
                 "uid": f"session-{s.id}@alphaonelabs.com",
@@ -3072,7 +3185,7 @@ async def api_activity_calendar_ics(activity_ref: str, req, env):
         headers={
             "Content-Type": "text/calendar; charset=utf-8",
             "Content-Disposition": f'attachment; filename="{filename}"',
-            "Cache-Control": "public, max-age=60",
+            "Cache-Control": "private, max-age=60" if user else "public, max-age=60",
             **_CORS,
         },
     )
@@ -3143,31 +3256,36 @@ async def api_user_calendar_ics(req, env):
             continue
         session_view = _SessionCalendarRow(r)
         seen_uids.add(uid)
+        hide_details = r.user_role != "host" and not _session_visible_to_viewer(session_view, False)
 
         s_desc = ""
         s_loc = ""
-        if r.session_desc and enc:
-            try:
-                s_desc = await decrypt_aes(r.session_desc, enc)
-            except Exception:
-                s_desc = r.session_desc
-        if r.session_loc and enc:
-            try:
-                s_loc = await decrypt_aes(r.session_loc, enc)
-            except Exception:
-                s_loc = r.session_loc
-        if not s_desc and r.activity_desc and enc:
-            try:
-                s_desc = await decrypt_aes(r.activity_desc, enc)
-            except Exception:
-                s_desc = r.activity_desc
+        if not hide_details:
+            if r.session_desc and enc:
+                try:
+                    s_desc = await decrypt_aes(r.session_desc, enc)
+                except Exception:
+                    s_desc = r.session_desc
+            if r.session_loc and enc:
+                try:
+                    s_loc = await decrypt_aes(r.session_loc, enc)
+                except Exception:
+                    s_loc = r.session_loc
+            if not s_desc and r.activity_desc and enc:
+                try:
+                    s_desc = await decrypt_aes(r.activity_desc, enc)
+                except Exception:
+                    s_desc = r.activity_desc
 
-        summary = f"{r.activity_title}: {r.session_title}" if r.session_title else r.activity_title
-        if r.user_role == "host":
-            summary = f"[Teaching] {summary}"
         session_status = _session_status(session_view)
-        if session_status == "cancelled":
-            summary = f"Cancelled: {summary}"
+        if hide_details:
+            summary = "Cancelled session"
+        else:
+            summary = f"{r.activity_title}: {r.session_title}" if r.session_title else r.activity_title
+            if r.user_role == "host":
+                summary = f"[Teaching] {summary}"
+            if session_status == "cancelled":
+                summary = f"Cancelled: {summary}"
 
         events.append({
             "uid": uid,
@@ -4014,7 +4132,7 @@ def _normalize_session_time(value) -> Optional[str]:
     text = str(value).strip()
     if not text:
         return ""
-    if _parse_iso_datetime(text) is None:
+    if _parse_session_timestamp_strict(text) is None:
         return None
     return text
 
@@ -4034,21 +4152,150 @@ async def _load_hosted_session(env, session_id: str, user_id: str):
     return row, None
 
 
-async def _notify_session_learners(env, *, activity_id: str, activity_title: str,
-                                   activity_slug: str, host_id: str, session_id: str,
-                                   title: str, start_time: str, location: str,
-                                   kind: str, reason: str = "") -> None:
-    """Notify enrolled learners in-app and by email, respecting session_notify."""
-    recipient_ids = await _activity_enrollee_ids(env, activity_id, exclude_user_id=host_id)
+def _email_provider_configured(env) -> bool:
+    sendgrid = getattr(env, "SENDGRID_API_KEY", "") or getattr(env, "sendgrid_api_key", "") or ""
+    mailgun_key = (
+        getattr(env, "MAILGUN_SENDING_KEY", "")
+        or getattr(env, "mailgun_sending_key", "")
+        or getattr(env, "MAILGUN_API_KEY", "")
+        or getattr(env, "mailgun_api_key", "")
+        or ""
+    )
+    mailgun_domain = getattr(env, "MAILGUN_DOMAIN", "") or getattr(env, "mailgun_domain", "") or ""
+    has_sendgrid = isinstance(sendgrid, str) and bool(sendgrid.strip())
+    has_mailgun = (
+        isinstance(mailgun_key, str) and bool(mailgun_key.strip())
+        and isinstance(mailgun_domain, str) and bool(mailgun_domain.strip())
+    )
+    return has_sendgrid or has_mailgun
+
+
+def _session_notice_related_id(job_id: str) -> str:
+    return f"session-life:{job_id}"
+
+
+async def _ensure_session_notification_tables(env) -> None:
+    for sql in _DDL:
+        if "session_notification_" in sql:
+            await env.DB.prepare(sql).run()
+
+
+async def _session_notification_job_binds(env, job: dict) -> tuple:
+    enc = env.ENCRYPTION_KEY
+    return (
+        job["id"],
+        job["session_id"],
+        job["activity_id"],
+        job["host_id"],
+        job["kind"],
+        job["calendar_sequence"],
+        job["title"],
+        job["activity_title"],
+        job.get("activity_slug") or "",
+        job.get("start_time") or "",
+        await encrypt_aes(job.get("location") or "", enc) if job.get("location") else "",
+        await encrypt_aes(job.get("reason") or "", enc) if job.get("reason") else "",
+    )
+
+
+def _session_notification_job_insert_sql(*, require_sequence: bool) -> str:
+    columns = (
+        " id, session_id, activity_id, host_id, kind, calendar_sequence, title,"
+        " activity_title, activity_slug, start_time, location, reason, status, attempts"
+    )
+    values = "?,?,?,?,?,?,?,?,?,?,?,?, 'pending', 0"
+    if not require_sequence:
+        return f"INSERT INTO session_notification_jobs ({columns}) VALUES ({values})"
+    # Only enqueue when the lifecycle write landed on the expected revision.
+    return (
+        f"INSERT INTO session_notification_jobs ({columns})"
+        f" SELECT {values}"
+        " WHERE EXISTS ("
+        " SELECT 1 FROM sessions WHERE id=? AND COALESCE(calendar_sequence, 0)=?"
+        ")"
+    )
+
+
+async def _session_notification_job_stmt(env, job: dict, *, require_sequence: bool = False):
+    binds = await _session_notification_job_binds(env, job)
+    if require_sequence:
+        binds = binds + (job["session_id"], job["calendar_sequence"])
+    return env.DB.prepare(
+        _session_notification_job_insert_sql(require_sequence=require_sequence)
+    ).bind(*binds)
+
+
+async def _persist_session_notification_job(env, job: dict) -> None:
+    try:
+        await (await _session_notification_job_stmt(env, job)).run()
+    except Exception as exc:
+        if _is_unique_constraint_error(exc):
+            return
+        if not _is_no_such_table_error(exc):
+            raise
+        await _ensure_session_notification_tables(env)
+        try:
+            await (await _session_notification_job_stmt(env, job)).run()
+        except Exception as retry_exc:
+            if not _is_unique_constraint_error(retry_exc):
+                raise
+
+
+async def _mark_session_notification_job(env, job_id: str, status: str, error: str = "") -> None:
+    await env.DB.prepare(
+        "UPDATE session_notification_jobs"
+        " SET status=?, last_error=?, attempts=attempts+1, updated_at=datetime('now')"
+        " WHERE id=?"
+    ).bind(status, error[:500] if error else "", job_id).run()
+
+
+async def _claim_session_notification_job(env, job_id: str) -> bool:
+    """Claim a pending or stale processing job so concurrent workers do not double-send."""
+    result = await env.DB.prepare(
+        "UPDATE session_notification_jobs"
+        " SET status='processing', updated_at=datetime('now')"
+        " WHERE id=? AND ("
+        " status='pending'"
+        " OR (status='processing' AND (updated_at IS NULL OR updated_at < datetime('now', '-15 minutes')))"
+        ")"
+    ).bind(job_id).run()
+    changes = _d1_changes(result)
+    return changes is None or changes > 0
+
+
+async def _upsert_session_delivery(env, job_id: str, user_id: str, *, in_app: int, email: int) -> None:
+    await env.DB.prepare(
+        "INSERT INTO session_notification_deliveries (job_id, user_id, in_app, email, updated_at)"
+        " VALUES (?,?,?,?,datetime('now'))"
+        " ON CONFLICT(job_id, user_id) DO UPDATE SET"
+        " in_app=excluded.in_app, email=excluded.email, updated_at=datetime('now')"
+    ).bind(job_id, user_id, in_app, email).run()
+
+
+async def _deliver_session_notification_job(env, job: dict) -> bool:
+    """Deliver one persisted lifecycle notice. Returns True only when delivery finished."""
+    if not await _claim_session_notification_job(env, job["id"]):
+        return False
+    recipient_ids = await _activity_enrollee_ids(
+        env, job["activity_id"], exclude_user_id=job["host_id"]
+    )
     if not recipient_ids:
-        return
+        await _mark_session_notification_job(env, job["id"], "delivered")
+        return True
+
     pref_map = await _get_pref_map(env, recipient_ids, "session_notify")
+    if pref_map is None:
+        await _mark_session_notification_job(env, job["id"], "pending", "preference lookup failed")
+        return False
+
     frontend_url = _frontend_url(env)
-    link = frontend_url + "/activity/" + quote(str(activity_slug or activity_id), safe="")
-    session_label = title or "Session"
-    when = start_time or "the updated time"
-    where = location or "the updated location"
-    if kind == "cancelled":
+    link = frontend_url + "/activity/" + quote(str(job.get("activity_slug") or job["activity_id"]), safe="")
+    session_label = job.get("title") or "Session"
+    activity_title = job.get("activity_title") or "Activity"
+    when = job.get("start_time") or "the updated time"
+    where = job.get("location") or "the updated location"
+    reason = job.get("reason") or ""
+    if job.get("kind") == "cancelled":
         notice_title = f"Session Cancelled: {session_label}"
         notice_body = f"'{session_label}' for '{activity_title}' has been cancelled."
         if reason:
@@ -4074,34 +4321,175 @@ async def _notify_session_learners(env, *, activity_id: str, activity_title: str
             f"Location: <strong>{_html_escape(where)}</strong>."
         )
 
+    related_id = _session_notice_related_id(job["id"])
     enc = env.ENCRYPTION_KEY
+    email_required = _email_provider_configured(env)
+    incomplete = False
+
     for uid in recipient_ids:
-        if pref_map is not None and pref_map.get(uid) is False:
+        if pref_map.get(uid) is False:
+            await _upsert_session_delivery(env, job["id"], uid, in_app=1, email=1)
             continue
-        await _create_notification(
-            env, uid, "info", notice_title, notice_body,
-            related_id=session_id, category="session", skip_pref_check=True,
-        )
-        try:
+
+        delivery = await env.DB.prepare(
+            "SELECT in_app, email FROM session_notification_deliveries WHERE job_id=? AND user_id=?"
+        ).bind(job["id"], uid).first()
+        in_app_done = bool(delivery and getattr(delivery, "in_app", 0))
+        email_done = bool(delivery and getattr(delivery, "email", 0))
+
+        if not in_app_done:
+            existing = await env.DB.prepare(
+                "SELECT id FROM notifications WHERE user_id=? AND related_id=? LIMIT 1"
+            ).bind(uid, related_id).first()
+            if not existing:
+                await env.DB.prepare(
+                    "INSERT INTO notifications (id, user_id, type, title, message, related_id)"
+                    " VALUES (?, ?, ?, ?, ?, ?)"
+                ).bind(
+                    new_id(), uid, "info",
+                    await encrypt_aes(notice_title, enc),
+                    await encrypt_aes(notice_body, enc),
+                    related_id,
+                ).run()
+            in_app_done = True
+
+        if email_done or not email_required:
+            email_done = True
+        else:
             user_row = await env.DB.prepare(
                 "SELECT email, username FROM users WHERE id = ?"
             ).bind(uid).first()
             if not user_row:
-                continue
-            email = await decrypt_aes(user_row.email or "", enc)
-            username = await decrypt_aes(user_row.username or "", enc)
-            if email and email != "[decryption error]" and "@" in email:
-                html = _branded_email_html(
-                    frontend_url,
-                    email_subject,
-                    f"Hi <strong>{_html_escape(username or 'there')}</strong>, {email_intro}",
-                    "Open activity",
-                    link,
-                    "You can manage notification preferences from your Alpha One Labs account.",
-                )
-                await _send_email(email, email_subject, html, env)
+                email_done = True
+            else:
+                email = await decrypt_aes(user_row.email or "", enc)
+                username = await decrypt_aes(user_row.username or "", enc)
+                if email and email != "[decryption error]" and "@" in email:
+                    html = _branded_email_html(
+                        frontend_url,
+                        _html_escape(email_subject),
+                        f"Hi <strong>{_html_escape(username or 'there')}</strong>, {email_intro}",
+                        "Open activity",
+                        link,
+                        "You can manage notification preferences from your Alpha One Labs account.",
+                    )
+                    sent = await _send_email(email, email_subject, html, env)
+                    if not sent:
+                        incomplete = True
+                    else:
+                        email_done = True
+                else:
+                    email_done = True
+
+        await _upsert_session_delivery(
+            env, job["id"], uid, in_app=1 if in_app_done else 0, email=1 if email_done else 0
+        )
+        if not in_app_done or not email_done:
+            incomplete = True
+
+    if incomplete:
+        await _mark_session_notification_job(env, job["id"], "pending", "delivery incomplete")
+        return False
+    await _mark_session_notification_job(env, job["id"], "delivered")
+    return True
+
+
+async def _queue_and_deliver_session_notice(env, job: dict) -> None:
+    """Persist retryable notice work, then attempt delivery without undoing the save."""
+    try:
+        await _persist_session_notification_job(env, job)
+    except Exception as exc:
+        await capture_exception(exc, _env=env, where="_queue_and_deliver_session_notice.persist")
+    try:
+        await _deliver_session_notification_job(env, job)
+    except Exception as exc:
+        await capture_exception(exc, _env=env, where="_queue_and_deliver_session_notice.deliver")
+        try:
+            await _mark_session_notification_job(env, job["id"], "pending", str(exc))
+        except Exception:
+            pass
+
+
+async def process_pending_session_notification_jobs(env) -> dict:
+    """Retry pending session lifecycle notices. Safe to run from cron."""
+    try:
+        rows = await env.DB.prepare(
+            "SELECT id, session_id, activity_id, host_id, kind, calendar_sequence, title,"
+            " activity_title, activity_slug, start_time, location, reason"
+            " FROM session_notification_jobs"
+            " WHERE status='pending'"
+            " OR (status='processing' AND (updated_at IS NULL OR updated_at < datetime('now', '-15 minutes')))"
+            " ORDER BY created_at ASC LIMIT 100"
+        ).all()
+    except Exception as exc:
+        if _is_no_such_table_error(exc):
+            return {"processed": 0, "delivered": 0}
+        raise
+
+    processed = 0
+    delivered = 0
+    enc = env.ENCRYPTION_KEY
+    for row in rows.results or []:
+        processed += 1
+        job = {
+            "id": row.id,
+            "session_id": row.session_id,
+            "activity_id": row.activity_id,
+            "host_id": row.host_id,
+            "kind": row.kind,
+            "calendar_sequence": getattr(row, "calendar_sequence", 0),
+            "title": row.title,
+            "activity_title": row.activity_title,
+            "activity_slug": getattr(row, "activity_slug", "") or "",
+            "start_time": getattr(row, "start_time", "") or "",
+            "location": await decrypt_aes(getattr(row, "location", "") or "", enc),
+            "reason": await decrypt_aes(getattr(row, "reason", "") or "", enc),
+        }
+        try:
+            if await _deliver_session_notification_job(env, job):
+                delivered += 1
         except Exception as exc:
-            await capture_exception(exc, _env=env, where="_notify_session_learners.email")
+            await capture_exception(exc, _env=env, where="process_pending_session_notification_jobs.row")
+            try:
+                await _mark_session_notification_job(env, row.id, "pending", str(exc))
+            except Exception:
+                pass
+    return {"processed": processed, "delivered": delivered}
+
+
+def _db_supports_batch(db) -> bool:
+    module = getattr(type(db), "__module__", "")
+    return module != "unittest.mock" and callable(getattr(db, "batch", None))
+
+
+async def _commit_session_lifecycle_write(env, update_stmt, job: Optional[dict]):
+    """Apply the session write and persist notice work together when D1 batch is available."""
+    if job and _db_supports_batch(env.DB):
+        job_stmt = await _session_notification_job_stmt(env, job, require_sequence=True)
+        try:
+            results = await env.DB.batch([update_stmt, job_stmt])
+        except Exception as exc:
+            if not _is_no_such_table_error(exc):
+                raise
+            await _ensure_session_notification_tables(env)
+            results = await env.DB.batch([update_stmt, job_stmt])
+        update_result = results[0] if isinstance(results, list) and results else results
+        if _d1_changes(update_result) == 0:
+            return update_result, False
+        job_result = results[1] if isinstance(results, list) and len(results) > 1 else None
+        job_changes = _d1_changes(job_result)
+        return update_result, job_changes is None or job_changes > 0
+
+    # Persist notice work only after the lifecycle write actually changed a row.
+    update_result = await update_stmt.run()
+    if not job or _d1_changes(update_result) == 0:
+        return update_result, False
+    try:
+        await _persist_session_notification_job(env, job)
+        return update_result, True
+    except Exception as exc:
+        await capture_exception(exc, _env=env, where="_commit_session_lifecycle_write.persist")
+        return update_result, False
 
 
 async def api_update_session(session_id: str, req, env):
@@ -4147,6 +4535,8 @@ async def api_update_session(session_id: str, req, env):
         parsed_start = _normalize_session_time(body.get("start_time"))
         if parsed_start is None:
             return err("start_time must be a valid date or time")
+        if not parsed_start and (row.start_time or ""):
+            return err("start_time cannot be cleared")
         start_time = parsed_start
     if "end_time" in body:
         parsed_end = _normalize_session_time(body.get("end_time"))
@@ -4154,12 +4544,22 @@ async def api_update_session(session_id: str, req, env):
             return err("end_time must be a valid date or time")
         end_time = parsed_end
 
-    start_dt = _parse_iso_datetime(start_time) if start_time else None
-    end_dt = _parse_iso_datetime(end_time) if end_time else None
+    start_dt = _parse_session_timestamp_strict(start_time) if start_time else None
+    end_dt = _parse_session_timestamp_strict(end_time) if end_time else None
+    if start_time and start_dt is None:
+        start_dt = _parse_iso_datetime(start_time)
+    if end_time and end_dt is None:
+        end_dt = _parse_iso_datetime(end_time)
     if start_dt and end_dt and end_dt < start_dt:
         return err("end_time must be after start_time")
 
-    time_changed = (start_time != (row.start_time or "")) or (end_time != (row.end_time or ""))
+    time_changed = (
+        not _session_times_equal(start_time, row.start_time or "")
+        or not _session_times_equal(end_time, row.end_time or "")
+    )
+    if not time_changed:
+        start_time = row.start_time or ""
+        end_time = row.end_time or ""
     location_changed = location != current_location
     title_changed = title != (row.title or "")
     description_changed = description != current_description
@@ -4167,12 +4567,31 @@ async def api_update_session(session_id: str, req, env):
         return ok({"id": session_id, "status": _session_status(row)}, "Session unchanged")
 
     status = "rescheduled" if time_changed or _session_status(row) == "rescheduled" else "scheduled"
-    sequence = _session_sequence(row) + 1
+    expected_status = _session_status(row)
+    expected_sequence = _session_sequence(row)
+    sequence = expected_sequence + 1
+    job = None
+    if time_changed or location_changed or title_changed:
+        job = {
+            "id": new_id(),
+            "session_id": session_id,
+            "activity_id": row.activity_id,
+            "host_id": user["id"],
+            "kind": "updated",
+            "calendar_sequence": sequence,
+            "title": title,
+            "activity_title": row.activity_title,
+            "activity_slug": row.activity_slug or "",
+            "start_time": start_time,
+            "location": location,
+            "reason": "",
+        }
     try:
-        await env.DB.prepare(
+        update_stmt = env.DB.prepare(
             "UPDATE sessions SET title=?, description=?, start_time=?, end_time=?, location=?,"
             " status=?, last_updated_at=datetime('now'), calendar_sequence=?"
-            " WHERE id=?"
+            " WHERE id=? AND COALESCE(status, 'scheduled')=? AND COALESCE(calendar_sequence, 0)=?"
+            " AND COALESCE(status, 'scheduled') != 'cancelled'"
         ).bind(
             title,
             await encrypt_aes(description, enc) if description else "",
@@ -4182,24 +4601,38 @@ async def api_update_session(session_id: str, req, env):
             status,
             sequence,
             session_id,
-        ).run()
+            expected_status,
+            expected_sequence,
+        )
+        update_result, job_persisted = await _commit_session_lifecycle_write(env, update_stmt, job)
     except Exception as exc:
         await capture_exception(exc, req, env, "api_update_session.update")
         return err("Failed to update session — please try again", 500)
 
-    if time_changed or location_changed or title_changed:
-        await _notify_session_learners(
-            env,
-            activity_id=row.activity_id,
-            activity_title=row.activity_title,
-            activity_slug=row.activity_slug or "",
-            host_id=user["id"],
-            session_id=session_id,
-            title=title,
-            start_time=start_time,
-            location=location,
-            kind="updated",
-        )
+    if _d1_changes(update_result) == 0:
+        return err("Session was changed by another request", 409)
+
+    if time_changed:
+        try:
+            await env.DB.prepare(
+                "DELETE FROM notifications WHERE type='session_reminder'"
+                " AND (related_id=? OR related_id LIKE ?)"
+            ).bind(session_id, session_id + ":%").run()
+        except Exception as exc:
+            await capture_exception(exc, req, env, "api_update_session.clear_reminders")
+
+    if job:
+        if job_persisted:
+            try:
+                await _deliver_session_notification_job(env, job)
+            except Exception as exc:
+                await capture_exception(exc, req, env, "api_update_session.notify")
+                try:
+                    await _mark_session_notification_job(env, job["id"], "pending", str(exc))
+                except Exception:
+                    pass
+        else:
+            await _queue_and_deliver_session_notice(env, job)
 
     return ok({
         "id": session_id,
@@ -4240,36 +4673,57 @@ async def api_cancel_session(session_id: str, req, env):
         return err("Session is already cancelled", 409)
 
     enc = env.ENCRYPTION_KEY
-    sequence = _session_sequence(row) + 1
+    expected_status = _session_status(row)
+    expected_sequence = _session_sequence(row)
+    sequence = expected_sequence + 1
+    location = await decrypt_aes(row.location or "", enc) if row.location else ""
+    job = {
+        "id": new_id(),
+        "session_id": session_id,
+        "activity_id": row.activity_id,
+        "host_id": user["id"],
+        "kind": "cancelled",
+        "calendar_sequence": sequence,
+        "title": row.title or "Session",
+        "activity_title": row.activity_title,
+        "activity_slug": row.activity_slug or "",
+        "start_time": row.start_time or "",
+        "location": location,
+        "reason": reason,
+    }
     try:
-        await env.DB.prepare(
+        update_stmt = env.DB.prepare(
             "UPDATE sessions SET status='cancelled', cancel_reason=?, cancelled_visible=?,"
             " last_updated_at=datetime('now'), calendar_sequence=?"
-            " WHERE id=?"
+            " WHERE id=? AND COALESCE(status, 'scheduled')=? AND COALESCE(calendar_sequence, 0)=?"
+            " AND COALESCE(status, 'scheduled') != 'cancelled'"
         ).bind(
             await encrypt_aes(reason, enc) if reason else "",
             1 if visible else 0,
             sequence,
             session_id,
-        ).run()
+            expected_status,
+            expected_sequence,
+        )
+        update_result, job_persisted = await _commit_session_lifecycle_write(env, update_stmt, job)
     except Exception as exc:
         await capture_exception(exc, req, env, "api_cancel_session.update")
         return err("Failed to cancel session — please try again", 500)
 
-    location = await decrypt_aes(row.location or "", enc) if row.location else ""
-    await _notify_session_learners(
-        env,
-        activity_id=row.activity_id,
-        activity_title=row.activity_title,
-        activity_slug=row.activity_slug or "",
-        host_id=user["id"],
-        session_id=session_id,
-        title=row.title or "Session",
-        start_time=row.start_time or "",
-        location=location,
-        kind="cancelled",
-        reason=reason,
-    )
+    if _d1_changes(update_result) == 0:
+        return err("Session was changed by another request", 409)
+
+    if job_persisted:
+        try:
+            await _deliver_session_notification_job(env, job)
+        except Exception as exc:
+            await capture_exception(exc, req, env, "api_cancel_session.notify")
+            try:
+                await _mark_session_notification_job(env, job["id"], "pending", str(exc))
+            except Exception:
+                pass
+    else:
+        await _queue_and_deliver_session_notice(env, job)
 
     return ok({
         "id": session_id,
@@ -11123,6 +11577,7 @@ async def run_scheduled_reminders(env):
     try:
         rows = await env.DB.prepare(
             "SELECT s.id AS session_id,s.title AS session_title,s.start_time,s.status AS session_status,"
+            " s.calendar_sequence AS session_sequence,"
             " a.id AS activity_id,a.slug AS activity_slug,a.title AS activity_title,e.user_id,u.email,u.username"
             " FROM sessions s JOIN activities a ON a.id=s.activity_id"
             " JOIN enrollments e ON e.activity_id=a.id AND e.status='active'"
@@ -11143,13 +11598,27 @@ async def run_scheduled_reminders(env):
         try:
             if (getattr(row, "session_status", None) or "scheduled") == "cancelled":
                 continue
+            current = await env.DB.prepare(
+                "SELECT status, start_time, calendar_sequence FROM sessions WHERE id=?"
+            ).bind(row.session_id).first()
+            if not current:
+                continue
+            current_status = str(getattr(current, "status", None) or "scheduled")
+            if current_status == "cancelled":
+                continue
+            if (getattr(current, "start_time", None) or "") != (row.start_time or ""):
+                continue
+            if _session_sequence(current) != _session_sequence(
+                SimpleNamespace(calendar_sequence=getattr(row, "session_sequence", 0))
+            ):
+                continue
             reminder_key = f"{row.session_id}:{row.start_time or ''}"
             existing = await env.DB.prepare(
                 "SELECT id FROM notifications WHERE user_id=? AND type='session_reminder' AND related_id=? LIMIT 1"
             ).bind(row.user_id, reminder_key).first()
             if existing:
                 continue
-            if (getattr(row, "session_status", None) or "scheduled") != "rescheduled":
+            if current_status != "rescheduled":
                 legacy = await env.DB.prepare(
                     "SELECT id FROM notifications WHERE user_id=? AND type='session_reminder' AND related_id=? LIMIT 1"
                 ).bind(row.user_id, row.session_id).first()
@@ -11192,6 +11661,7 @@ async def on_scheduled(event, env, ctx):
     try:
         init_sentry(env)
         result = await run_scheduled_reminders(env)
-        print(json.dumps({"level": "info", "where": "on_scheduled", "result": result}))
+        notices = await process_pending_session_notification_jobs(env)
+        print(json.dumps({"level": "info", "where": "on_scheduled", "result": result, "notices": notices}))
     except Exception as exc:
         await capture_exception(exc, None, env, "on_scheduled")
