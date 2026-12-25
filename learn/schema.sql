@@ -35,14 +35,19 @@ CREATE TABLE IF NOT EXISTS activities (
 -- SESSIONS (optional scheduled instances of an activity)
 -- description and location are encrypted at rest.
 CREATE TABLE IF NOT EXISTS sessions (
-    id          TEXT PRIMARY KEY,
-    activity_id TEXT NOT NULL,
-    title       TEXT,
-    description TEXT,                     -- encrypted
-    start_time  TEXT,
-    end_time    TEXT,
-    location    TEXT,                     -- encrypted
-    created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+    id                 TEXT PRIMARY KEY,
+    activity_id        TEXT NOT NULL,
+    title              TEXT,
+    description        TEXT,                     -- encrypted
+    start_time         TEXT,
+    end_time           TEXT,
+    location           TEXT,                     -- encrypted
+    status             TEXT NOT NULL DEFAULT 'scheduled', -- scheduled | rescheduled | cancelled
+    cancel_reason      TEXT,                     -- encrypted, optional
+    cancelled_visible  INTEGER NOT NULL DEFAULT 1,
+    last_updated_at    TEXT,
+    calendar_sequence  INTEGER NOT NULL DEFAULT 0,
+    created_at         TEXT NOT NULL DEFAULT (datetime('now')),
     FOREIGN KEY (activity_id) REFERENCES activities(id)
 );
 

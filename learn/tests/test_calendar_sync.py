@@ -121,6 +121,7 @@ class TestIcsHelpers:
         assert "LOCATION:Zoom Room 42\r\n" in ics
         assert "URL:https://alphaonelabs.com/activity/python-101\r\n" in ics
         assert "STATUS:CONFIRMED\r\n" in ics
+        assert "SEQUENCE:0\r\n" in ics
         assert "END:VEVENT\r\n" in ics
         assert ics.endswith("END:VCALENDAR\r\n")
 
