@@ -7,6 +7,7 @@ These tests run the real SQL on SQLite, built from the real migrations.
 
 import base64
 import json
+from pathlib import Path
 
 import pytest
 
@@ -310,3 +311,11 @@ class TestCancelledSessionsAreNotCounted:
 
         assert [(c["session_count"], c["zip_codes"]) for c in await near("10001")] == [(1, ["10001"])]
         assert await near("02101") == []
+
+
+def test_failed_save_reopens_a_dialog_closed_with_escape():
+    """The browser can close the dialog mid-save, so a failure must reopen it before showing the error."""
+    page = (Path(__file__).parent.parent / "public" / "activity-detail.html").read_text(encoding="utf-8")
+    save = page.split("async function saveSession(", 1)[1].split("} finally {", 1)[0]
+    on_error = save.split("} catch (err) {", 1)[1]
+    assert "if (!dialog.open) dialog.showModal();" in on_error.split("showDialogError(", 1)[0]

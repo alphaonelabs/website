@@ -628,6 +628,7 @@
       status.classList.add('pt-4');
       status.focus();
     } catch (err) {
+      if (!dialog.open) dialog.showModal(); // Chrome lets a second Escape close it while saving
       showDialogError(dialog, err instanceof TypeError ? 'Could not reach the server. Please try again.' : err.message);
     } finally {
       dialogSaving = false;
