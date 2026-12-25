@@ -1,0 +1,263 @@
+{% extends "base.html" %}
+{% block title %}Write a post - Alpha One Labs{% endblock %}
+{% block meta_description %}Write, publish and manage your blog posts, and approve the comments on them.{% endblock %}
+{% block body_class %}min-h-screen flex flex-col bg-white text-gray-900 dark:bg-black dark:text-gray-100{% endblock %}
+{% block content %}
+<main class="flex-1 w-full max-w-[90rem] mx-auto px-0 md:px-0">
+    <div class="flex flex-col lg:flex-row min-h-[calc(100vh-4rem)]">
+      <aside class="w-full lg:w-64 xl:w-72 bg-white dark:bg-gray-800 border-r border-gray-200 dark:border-gray-700 p-4 lg:p-6">
+        <div class="mb-6">
+          <h1 class="text-xl font-bold flex items-center text-gray-800 dark:text-gray-100"><i class="fa-solid fa-layer-group text-teal-500 mr-2"></i>Blog</h1>
+          <p class="text-sm text-gray-600 dark:text-gray-400 mt-1">Write and manage posts</p>
+        </div>
+        <nav class="space-y-2 text-sm">
+          <a href="/forum" class="flex items-center py-2 px-3 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg"><i class="fa-solid fa-comments text-teal-500 mr-2"></i>Forum</a>
+          <a href="/blog" class="flex items-center py-2 px-3 text-teal-700 dark:text-teal-300 bg-teal-50 dark:bg-teal-900/30 rounded-lg font-semibold"><i class="fa-solid fa-blog text-teal-500 mr-2"></i>Blog</a>
+          <a href="/study-groups" class="flex items-center py-2 px-3 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg"><i class="fa-solid fa-users text-teal-500 mr-2"></i>Study Groups</a>
+          <a href="/quizzes" class="flex items-center py-2 px-3 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg"><i class="fa-solid fa-circle-question text-teal-500 mr-2"></i>Quizzes</a>
+          <a href="/surveys" class="flex items-center py-2 px-3 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg"><i class="fa-solid fa-square-poll-vertical text-teal-500 mr-2"></i>Surveys</a>
+          <a href="/challenges" class="flex items-center py-2 px-3 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg"><i class="fa-solid fa-trophy text-teal-500 mr-2"></i>Challenges</a>
+          <a href="/progress" class="flex items-center py-2 px-3 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg"><i class="fa-solid fa-chart-line text-teal-500 mr-2"></i>Progress</a>
+          <a href="/calendar" class="flex items-center py-2 px-3 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg"><i class="fa-solid fa-calendar-days text-teal-500 mr-2"></i>Calendar</a>
+        </nav>
+      </aside>
+      <section class="flex-1 bg-white dark:bg-black p-4 lg:p-6">
+        <div id="write-app"><div class="rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-8 text-center text-gray-500 dark:text-gray-400">Loading&hellip;</div></div>
+      </section>
+    </div>
+  </main>
+<script>
+(function () {
+  const app = document.getElementById('write-app');
+  let token = null;
+  try { token = localStorage.getItem('edu_token'); } catch (e) { /* storage unavailable */ }
+  const authHeaders = token ? { Authorization: 'Bearer ' + token } : {};
+  const MAX_TITLE = 200;
+  const MAX_EXCERPT = 500;
+  const MAX_CONTENT = 50000;
+  const MAX_COMMENT_LIST = 100;
+  const MAX_POST_LIST = 50;
+  const MAX_OFFSET = 10000;
+  const field = 'w-full rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-900 px-3 py-2 text-sm';
+  const label = 'block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-1';
+  const primary = 'rounded-lg bg-teal-600 hover:bg-teal-700 text-white px-4 py-2 text-sm font-semibold';
+  const quiet = 'rounded-lg border border-gray-300 dark:border-gray-600 px-3 py-1.5 text-sm hover:bg-gray-100 dark:hover:bg-gray-700';
+  const card = 'rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-4';
+
+  function esc(value) {
+    return String(value === undefined || value === null ? '' : value)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  function day(value) { return esc(String(value || '').slice(0, 10)); }
+
+  async function api(path, opts) {
+    opts = opts || {};
+    const headers = Object.assign({}, authHeaders, opts.body ? { 'Content-Type': 'application/json' } : {});
+    const res = await fetch(path, Object.assign({}, opts, { headers: headers }));
+    let body = {};
+    try { body = await res.json(); } catch (e) { /* no body */ }
+    if (!res.ok) {
+      const error = new Error(body.error || 'Request failed');
+      error.status = res.status;
+      throw error;
+    }
+    return body;
+  }
+
+  // Load every page of a list: keep asking until a page comes back shorter than the page size.
+  async function fetchAll(path, key, size) {
+    let items = [];
+    for (let offset = 0; offset <= MAX_OFFSET; offset += size) {
+      const body = await api(path + (path.indexOf('?') < 0 ? '?' : '&') + 'limit=' + size + '&offset=' + offset);
+      const page = body[key] || [];
+      items = items.concat(page);
+      if (page.length < size) { break; }
+    }
+    return items;
+  }
+
+  function say(el, text, bad) {
+    el.textContent = text;
+    el.className = 'text-sm mt-2 ' + (bad ? 'text-red-600 dark:text-red-400' : 'text-teal-700 dark:text-teal-300');
+  }
+
+  function signIn() {
+    app.innerHTML = '<div class="' + card + ' text-center"><p class="mb-4">Log in to write a post.</p><a class="' + primary + '" href="/login">Log in</a></div>';
+  }
+
+  function shell() {
+    app.innerHTML =
+      '<div class="flex flex-wrap items-center justify-between gap-3 mb-6"><div><p class="text-sm uppercase tracking-wide text-teal-600 dark:text-teal-300 font-bold">Blog</p>' +
+      '<h2 class="text-3xl font-bold mt-1">Your posts</h2></div><button type="button" id="new-post" class="' + primary + '">New post</button></div>' +
+      '<form id="editor" class="' + card + ' mb-8 hidden space-y-4">' +
+      '<div><label class="' + label + '" for="p-title">Title</label><input id="p-title" maxlength="' + MAX_TITLE + '" required class="' + field + '"></div>' +
+      '<div><label class="' + label + '" for="p-excerpt">Short summary (optional)</label><textarea id="p-excerpt" rows="2" maxlength="' + MAX_EXCERPT + '" class="' + field + '"></textarea></div>' +
+      '<div><label class="' + label + '" for="p-content">Post</label><textarea id="p-content" rows="12" maxlength="' + MAX_CONTENT + '" required class="' + field + '"></textarea></div>' +
+      '<div class="grid gap-4 md:grid-cols-2"><div><label class="' + label + '" for="p-tags">Tags (comma separated, up to 10)</label><input id="p-tags" class="' + field + '"></div>' +
+      '<div><label class="' + label + '" for="p-status">Status</label><select id="p-status" class="' + field + '"><option value="draft">Draft</option><option value="published">Published</option><option value="archived">Archived</option></select></div></div>' +
+      '<div class="flex flex-wrap gap-3"><button type="submit" class="' + primary + '">Save</button><button type="button" id="cancel-edit" class="' + quiet + '">Cancel</button></div>' +
+      '<p id="editor-note" role="status"></p></form>' +
+      '<p id="list-note" role="status" class="mb-3"></p><div id="post-list" class="space-y-4"></div>';
+    document.getElementById('new-post').addEventListener('click', function () { openEditor(null); });
+    document.getElementById('cancel-edit').addEventListener('click', closeEditor);
+    document.getElementById('editor').addEventListener('submit', save);
+    document.getElementById('post-list').addEventListener('click', onListClick);
+  }
+
+  let editingId = null;
+  let editSession = 0; // changes every time the editor is opened or closed
+  let saving = false;
+
+  function openEditor(post) {
+    editSession += 1;
+    editingId = post ? post.id : null;
+    document.getElementById('p-title').value = post ? post.title : '';
+    document.getElementById('p-excerpt').value = post ? post.excerpt : '';
+    document.getElementById('p-content').value = post ? post.content : '';
+    document.getElementById('p-tags').value = post ? (post.tags || []).join(', ') : '';
+    document.getElementById('p-status').value = post ? post.status : 'draft';
+    document.getElementById('editor-note').textContent = '';
+    document.getElementById('editor').classList.remove('hidden');
+    document.getElementById('p-title').focus();
+  }
+
+  function closeEditor() {
+    editSession += 1;
+    editingId = null;
+    document.getElementById('editor').classList.add('hidden');
+  }
+
+  async function save(event) {
+    event.preventDefault();
+    if (saving) { return; } // a second click while the first save is still running
+    saving = true;
+    const session = editSession;
+    const saveButton = document.querySelector('#editor button[type="submit"]');
+    if (saveButton) { saveButton.disabled = true; }
+    const note = document.getElementById('editor-note');
+    const payload = {
+      title: document.getElementById('p-title').value.trim(),
+      excerpt: document.getElementById('p-excerpt').value.trim(),
+      content: document.getElementById('p-content').value.trim(),
+      tags: document.getElementById('p-tags').value,
+      status: document.getElementById('p-status').value
+    };
+    try {
+      if (editingId) {
+        await api('/api/blog/posts/' + encodeURIComponent(editingId), { method: 'PATCH', body: JSON.stringify(payload) });
+      } else {
+        await api('/api/blog/posts', { method: 'POST', body: JSON.stringify(payload) });
+      }
+      if (editSession === session) { closeEditor(); } // not if a newer editor was opened meanwhile
+      await loadPosts();
+    } catch (e) {
+      say(note, e.message, true);
+    } finally {
+      saving = false;
+      if (saveButton) { saveButton.disabled = false; }
+    }
+  }
+
+  function button(act, text) {
+    return '<button type="button" data-act="' + act + '" class="' + quiet + '">' + text + '</button>';
+  }
+
+  function postRow(p) {
+    const published = p.status === 'published';
+    return '<article class="' + card + '" data-id="' + esc(p.id) + '" data-slug="' + esc(p.slug) + '">' +
+      '<div class="flex flex-wrap items-start justify-between gap-3"><div class="min-w-0">' +
+      '<h3 class="font-bold text-lg break-words">' + esc(p.title) + '</h3>' +
+      '<p class="text-xs text-gray-500 dark:text-gray-400">' + esc(p.status) + ' &middot; ' + day(p.updated_at || p.created_at) + '</p></div>' +
+      '<div class="flex flex-wrap gap-2">' + button('edit', 'Edit') +
+      (published ? '<a class="' + quiet + '" href="/blog/' + encodeURIComponent(p.slug) + '">View</a>' + button('draft', 'Move to draft') : button('publish', 'Publish')) +
+      button('comments', 'Comments') + button('delete', 'Delete') + '</div></div>' +
+      '<div class="comments-panel hidden mt-4 space-y-3"></div></article>';
+  }
+
+  async function loadPosts() {
+    const list = document.getElementById('post-list');
+    const note = document.getElementById('list-note');
+    try {
+      const posts = await fetchAll('/api/blog/posts?mine=1', 'posts', MAX_POST_LIST);
+      note.textContent = '';
+      list.innerHTML = posts.length ? posts.map(postRow).join('') : '<p class="text-gray-500 dark:text-gray-400">You have not written any posts yet.</p>';
+    } catch (e) {
+      say(note, e.message, true);
+    }
+  }
+
+  function commentRow(c) {
+    return '<div class="rounded-lg border border-gray-200 dark:border-gray-700 p-3" data-comment="' + esc(c.id) + '">' +
+      '<div class="flex flex-wrap items-center justify-between gap-2 text-sm"><span class="font-semibold">' + esc(c.author) + '</span>' +
+      '<span class="text-xs text-gray-500 dark:text-gray-400">' + day(c.created_at) + (c.parent_id ? ' &middot; reply' : '') + (c.is_approved ? '' : ' &middot; waiting for approval') + '</span></div>' +
+      '<p class="mt-2 text-sm whitespace-pre-wrap">' + esc(c.content) + '</p>' +
+      '<div class="mt-2 flex gap-2">' + (c.is_approved ? '' : button('approve', 'Approve')) + button('remove', 'Delete') + '</div></div>';
+  }
+
+  async function loadComments(article) {
+    const panel = article.querySelector('.comments-panel');
+    panel.classList.remove('hidden');
+    try {
+      const comments = await fetchAll('/api/blog/posts/' + encodeURIComponent(article.dataset.id) + '/comments', 'comments', MAX_COMMENT_LIST);
+      panel.innerHTML = comments.length ? comments.map(commentRow).join('') : '<p class="text-sm text-gray-500 dark:text-gray-400">No comments yet.</p>';
+    } catch (e) {
+      panel.textContent = e.message;
+    }
+  }
+
+  function twoClick(btn, text) {
+    if (btn.dataset.armed) { return true; }
+    btn.dataset.armed = '1';
+    btn.textContent = text;
+    setTimeout(function () { delete btn.dataset.armed; btn.textContent = 'Delete'; }, 4000);
+    return false;
+  }
+
+  async function onListClick(event) {
+    const btn = event.target.closest('button[data-act]');
+    if (!btn) { return; }
+    const note = document.getElementById('list-note');
+    const row = btn.closest('[data-comment]');
+    const article = btn.closest('article');
+    try {
+      if (row) {
+        const id = row.dataset.comment;
+        if (btn.dataset.act === 'approve') {
+          await api('/api/blog/comments/' + encodeURIComponent(id) + '/approve', { method: 'POST' });
+        } else if (btn.dataset.act === 'remove') {
+          if (!twoClick(btn, 'Click again to delete')) { return; }
+          await api('/api/blog/comments/' + encodeURIComponent(id), { method: 'DELETE' });
+        }
+        await loadComments(article);
+        return;
+      }
+      const id = article.dataset.id;
+      if (btn.dataset.act === 'edit') {
+        const body = await api('/api/blog/posts/' + encodeURIComponent(article.dataset.slug));
+        openEditor(body.data);
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      } else if (btn.dataset.act === 'publish' || btn.dataset.act === 'draft') {
+        await api('/api/blog/posts/' + encodeURIComponent(id), { method: 'PATCH', body: JSON.stringify({ status: btn.dataset.act === 'publish' ? 'published' : 'draft' }) });
+        await loadPosts();
+      } else if (btn.dataset.act === 'comments') {
+        await loadComments(article);
+      } else if (btn.dataset.act === 'delete') {
+        if (!twoClick(btn, 'Click again to delete')) { return; }
+        await api('/api/blog/posts/' + encodeURIComponent(id), { method: 'DELETE' });
+        await loadPosts();
+      }
+    } catch (e) {
+      say(note, e.message, true);
+    }
+  }
+
+  if (!token) {
+    signIn();
+  } else {
+    shell();
+    loadPosts();
+  }
+})();
+</script>
+{% endblock %}
