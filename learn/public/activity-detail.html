@@ -20,12 +20,13 @@
   .ad-session-meta { display: flex; align-items: center; gap: 6px; margin-top: 6px; font-size: 12px; color: var(--a1-text-muted); }
   .ad-joined { display: inline-flex; align-items: center; gap: 8px; font: 800 13px/1 var(--a1-font-body, sans-serif); text-transform: uppercase; letter-spacing: .04em; }
   .ad-session-reason { overflow-wrap: anywhere; white-space: pre-line; }
-  .ad-dialog { width: min(520px, calc(100vw - 24px)); max-height: calc(100dvh - 24px); margin: auto; padding: 20px; overflow-y: auto; border: 1px solid var(--a1-border-strong); border-radius: 6px; background: var(--a1-bg); color: var(--a1-text); }
+  .ad-dialog { width: min(580px, calc(100vw - 24px)); max-height: calc(100dvh - 24px); margin: auto; padding: 20px; overflow-y: auto; border: 1px solid var(--a1-border-strong); border-radius: 6px; background: var(--a1-bg); color: var(--a1-text); }
   .ad-dialog::backdrop { background: rgba(0, 0, 0, .6); }
   html.dark .ad-dialog { color-scheme: dark; }
   .ad-dialog label { font-size: 14px; font-weight: 700; }
   .ad-dialog label:not(.flex) { display: block; margin-bottom: 6px; }
   .ad-dialog .a1-input { min-width: 0; }
+  .ad-dialog input[type="datetime-local"] { padding: 0 10px; }
   .ad-dialog textarea.a1-input { padding: 10px 14px; resize: vertical; }
 </style>
 {% endblock %}
