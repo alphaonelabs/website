@@ -3312,6 +3312,53 @@ async def api_get_certificate(request, env, cert_uuid):
     })
 
 
+async def _join_rules_error(env, act) -> str:
+    """Return why nobody can join this activity right now, or "" if it is open."""
+    status = (getattr(act, "status", None) or "published").strip()
+    if status != "published":
+        return "This activity is not open to join"
+    if int(getattr(act, "invite_only", 0) or 0):
+        return "This activity is invite-only"
+    max_students = int(getattr(act, "max_students", 0) or 0)
+    if max_students > 0:
+        count_row = await env.DB.prepare(
+            "SELECT COUNT(*) AS cnt FROM enrollments WHERE activity_id=? AND status='active'"
+        ).bind(act.id).first()
+        if int(getattr(count_row, "cnt", 0) or 0) >= max_students:
+            return "This activity is full"
+    return ""
+
+
+async def _notify_enrolled(env, user: Dict[str, Any], act) -> None:
+    """Emit USER_ENROLLED for a new enrollment. Never raises."""
+    try:
+        participant_name = user.get("username") or "Participant"
+        host_id = getattr(act, "host_id", None)
+
+        if host_id != user["id"]:
+            try:
+                u_row = await env.DB.prepare(
+                    "SELECT name FROM users WHERE id=?"
+                ).bind(user["id"]).first()
+
+                if u_row and u_row.name:
+                    dec_name = await decrypt_aes(u_row.name, env.ENCRYPTION_KEY)
+                    if dec_name and dec_name != "[decryption error]":
+                        participant_name = dec_name
+            except Exception:
+                pass
+
+        await emit_event(env, "USER_ENROLLED", {
+            "user_id": user["id"],
+            "host_id": host_id,
+            "activity_id": act.id,
+            "activity_title": getattr(act, "title", "Activity"),
+            "participant_name": participant_name,
+        })
+    except Exception:
+        pass
+
+
 async def api_join(req, env):
     user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
     if not user:
@@ -3335,20 +3382,11 @@ async def api_join(req, env):
     if not act:
         return err("Activity not found", 404)
 
-    status = (getattr(act, "status", None) or "published").strip()
-    if status != "published":
-        return err("This activity is not open to join")
+    join_error = await _join_rules_error(env, act)
+    if join_error:
+        return err(join_error)
     if int(getattr(act, "price_cents", 0) or 0) > 0:
         return err("This activity requires checkout")
-    if int(getattr(act, "invite_only", 0) or 0):
-        return err("This activity is invite-only")
-    max_students = int(getattr(act, "max_students", 0) or 0)
-    if max_students > 0:
-        count_row = await env.DB.prepare(
-            "SELECT COUNT(*) AS cnt FROM enrollments WHERE activity_id=? AND status='active'"
-        ).bind(act_id).first()
-        if int(getattr(count_row, "cnt", 0) or 0) >= max_students:
-            return err("This activity is full")
 
     # 2️⃣ Insert enrollment
     enr_id = new_id()
@@ -3374,34 +3412,8 @@ async def api_join(req, env):
     if changes == 0:
         return ok(None, "Already joined this activity")
 
-    # 4️⃣ Participant name
-    participant_name = user.get("username") or "Participant"
-    host_id = getattr(act, "host_id", None)
-
-    if host_id != user["id"]:
-        try:
-            u_row = await env.DB.prepare(
-                "SELECT name FROM users WHERE id=?"
-            ).bind(user["id"]).first()
-
-            if u_row and u_row.name:
-                dec_name = await decrypt_aes(u_row.name, env.ENCRYPTION_KEY)
-                if dec_name and dec_name != "[decryption error]":
-                    participant_name = dec_name
-        except Exception:
-            pass
-
-    # 5️⃣ Emit notification
-    try:
-        await emit_event(env, "USER_ENROLLED", {
-            "user_id": user["id"],
-            "host_id": host_id,
-            "activity_id": act_id,
-            "activity_title": getattr(act, "title", "Activity"),
-            "participant_name": participant_name,
-        })
-    except Exception:
-        pass
+    # 4️⃣ Emit notification
+    await _notify_enrolled(env, user, act)
 
     return ok(None, "Joined activity successfully")
 async def api_dashboard(req, env):
@@ -6223,6 +6235,21 @@ async def _cart_payload(env, owner: Dict[str, Any]):
     }
 
 
+async def _cart_rules_error(env, owner: Dict[str, Any], act) -> str:
+    """Return why this cart owner cannot join the activity, or "" if they can."""
+    if owner["kind"] == "user":
+        if getattr(act, "host_id", None) == owner["user_id"]:
+            return "You are the host of this activity"
+        enrolled = await env.DB.prepare(
+            "SELECT id FROM enrollments WHERE activity_id=? AND user_id=?"
+        ).bind(act.id, owner["user_id"]).first()
+        if enrolled:
+            return "You have already joined this activity"
+    if getattr(act, "status", "") == "waitlist":
+        return "This class is in the waiting room. Express interest instead."
+    return await _join_rules_error(env, act)
+
+
 async def api_get_cart(req, env):
     owner, owner_err = _cart_owner(req, env)
     if owner_err:
@@ -6242,12 +6269,14 @@ async def api_add_cart_item(req, env):
     if not activity_id:
         return err("activity_id is required")
     act = await env.DB.prepare(
-        "SELECT id,title,price_cents,status FROM activities WHERE id=?"
+        "SELECT id,title,price_cents,status,host_id,invite_only,max_students"
+        " FROM activities WHERE id=?"
     ).bind(activity_id).first()
     if not act:
         return err("Activity not found", 404)
-    if getattr(act, "status", "") == "waitlist":
-        return err("This class is in the waiting room. Express interest instead.", 400)
+    cart_error = await _cart_rules_error(env, owner, act)
+    if cart_error:
+        return err(cart_error, 400)
     cart_id = await _active_cart_id(env, owner, create=True)
     if owner["kind"] == "guest":
         count_row = await env.DB.prepare(
@@ -6369,6 +6398,19 @@ async def api_create_checkout(req, env):
     if not cart_id or not items:
         return err("Add at least one activity to your cart before checkout", 400)
 
+    # An activity can fill up or close while it sits in the cart.
+    activities = {}
+    for item in items:
+        activity_id = item.get("activity_id", "")
+        act = await env.DB.prepare(
+            "SELECT id,title,status,host_id,invite_only,max_students FROM activities WHERE id=?"
+        ).bind(activity_id).first()
+        reason = await _cart_rules_error(env, owner, act) if act else "This activity is no longer available"
+        if reason:
+            title = item.get("title") or "Activity"
+            return err(f"{title}: {reason.rstrip('.')}. Remove it from your cart to continue.", 409)
+        activities[activity_id] = act
+
     if not paid_items:
         enrolled = 0
         if owner["kind"] == "user":
@@ -6381,6 +6423,7 @@ async def api_create_checkout(req, env):
                     changes = meta.get("changes") if isinstance(meta, dict) else getattr(meta, "changes", None)
                     if changes != 0:
                         enrolled += 1
+                        await _notify_enrolled(env, owner["user"], activities[item.get("activity_id", "")])
                 except Exception as exc:
                     await capture_exception(exc, req, env, "api_create_checkout.free_enroll")
         free_session_id = "free_" + new_id()
@@ -6512,7 +6555,11 @@ async def api_complete_checkout(req, env):
             return err("Payment is not complete yet", 400)
         cart_id = metadata.get("cart_id") or ""
         res = await env.DB.prepare(
-            "SELECT activity_id,unit_price_cents FROM activity_cart_items WHERE cart_id=?"
+            "SELECT ci.activity_id,ci.unit_price_cents,"
+            "a.id,a.title,a.status,a.host_id,a.invite_only,a.max_students"
+            " FROM activity_cart_items ci"
+            " JOIN activities a ON a.id=ci.activity_id"
+            " WHERE ci.cart_id=?"
         ).bind(cart_id).all()
         enrolled = 0
         if owner["kind"] == "user":
@@ -6531,9 +6578,13 @@ async def api_complete_checkout(req, env):
                     paid_activity_ids.add(activity_id)
             for row in res.results or []:
                 is_free = int(getattr(row, "unit_price_cents", 0) or 0) <= 0
-                if not is_free and row.activity_id not in paid_activity_ids:
+                is_charged = row.activity_id in paid_activity_ids
+                if not is_free and not is_charged:
                     continue
                 try:
+                    # Charged items are always enrolled, even if the activity is now full.
+                    if not is_charged and await _cart_rules_error(env, owner, row):
+                        continue
                     insert_res = await env.DB.prepare(
                         "INSERT OR IGNORE INTO enrollments (id,activity_id,user_id,role,status) VALUES (?,?,?,?,?)"
                     ).bind(new_id(), row.activity_id, owner["user_id"], "participant", "active").run()
@@ -6541,6 +6592,7 @@ async def api_complete_checkout(req, env):
                     changes = meta.get("changes") if isinstance(meta, dict) else getattr(meta, "changes", None)
                     if changes != 0:
                         enrolled += 1
+                        await _notify_enrolled(env, owner["user"], row)
                 except Exception as exc:
                     await capture_exception(exc, req, env, "api_complete_checkout.enroll")
             await env.DB.prepare(
