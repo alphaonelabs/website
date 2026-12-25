@@ -10,6 +10,7 @@
   let user = null;
   try { user = JSON.parse(localStorage.getItem('edu_user') || 'null'); } catch (e) { /* ignore */ }
   let editing = null;
+  let editorId = 0;
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -57,11 +58,13 @@
   }
 
   // Images of unpublished stories need the Authorization header, which <img> cannot send.
-  async function loadPrivateImage(img, path) {
+   async function loadPrivateImage(img, path) {
     try {
       const res = await fetch(path, { headers: { Authorization: 'Bearer ' + token } });
       if (!res.ok) throw new Error('image');
-      img.src = URL.createObjectURL(await res.blob());
+      const url = URL.createObjectURL(await res.blob());
+      img.onload = img.onerror = () => URL.revokeObjectURL(url);
+      img.src = url;
     } catch (e) {
       img.remove();
     }
@@ -105,6 +108,7 @@
   }
 
   function openForm(story) {
+    editorId += 1;
     editing = story || null;
     form.reset();
     document.getElementById('story-form-title').textContent = story ? 'Edit Success Story' : 'Add Success Story';
@@ -122,6 +126,7 @@
   }
 
   function closeForm() {
+    editorId += 1;
     editing = null;
     form.reset();
     form.classList.add('hidden');
@@ -140,7 +145,7 @@
     try {
       await api('/api/success-stories/' + encodeURIComponent(story.id), 'DELETE');
       removePublicCard(story.id);
-      closeForm();
+      if (editing && editing.id === story.id) closeForm();
       showMessage('Story deleted.');
       await loadMine();
     } catch (err) {
@@ -160,15 +165,18 @@
     }
     const holder = document.getElementById('story-mine');
     holder.replaceChildren(el('h3', 'text-xl font-bold text-gray-900 dark:text-gray-100', 'Your submissions'));
-    const unpublished = data.stories.filter((story) => story.status !== 'published');
-    unpublished.forEach((story) => holder.append(storyCard(story, ownerActions(story))));
-    holder.classList.toggle('hidden', !unpublished.length);
-
-    // Published cards are already server-rendered; only attach the owner actions.
-    data.stories.filter((story) => story.status === 'published').forEach((story) => {
+        // Published stories with a server-rendered card get owner actions there.
+    // Everything else is listed under "Your submissions".
+    const unlisted = data.stories.filter((story) => {
+      if (story.status !== 'published') return true;
       const slot = list.querySelector('[data-story-id="' + CSS.escape(story.id) + '"] [data-story-actions]');
-      if (slot && !slot.querySelector('button')) slot.append(...ownerActions(story));
+      if (!slot) return true;
+      slot.querySelectorAll('button').forEach((node) => node.remove());
+      slot.append(...ownerActions(story));
+      return false;
     });
+    unlisted.forEach((story) => holder.append(storyCard(story, ownerActions(story))));
+    holder.classList.toggle('hidden', !unlisted.length);
   }
 
   async function loadModeration() {
@@ -202,6 +210,9 @@
 
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
+    // The user can open another editor while this request is running.
+    const target = editing;
+    const startedIn = editorId;
     const fields = form.elements;
     const body = {
       title: fields.title.value.trim(),
@@ -225,18 +236,21 @@
         body.image_type = file.type;
       } else if (fields.remove_image.checked) {
         body.image_url = '';
-      } else if (imageUrl !== (editing ? editing.external_image_url : '')) {
+      } else if (imageUrl !== (target ? target.external_image_url : '')) {
         body.image_url = imageUrl;
       }
-      const path = '/api/success-stories' + (editing ? '/' + encodeURIComponent(editing.id) : '');
-      const result = await api(path, editing ? 'PATCH' : 'POST', body);
-      if (editing && result.status === 'published') {
+      if (target) body.updated_at = target.updated_at;
+      const path = '/api/success-stories' + (target ? '/' + encodeURIComponent(target.id) : '');
+      const result = await api(path, target ? 'PATCH' : 'POST', body);
+      if (target && result.status === 'published' && editorId === startedIn) {
         window.location.reload();
         return;
       }
-      if (editing) removePublicCard(editing.id);
-      closeForm();
-      showMessage('Submitted. It will appear publicly once a moderator approves it.');
+      if (target && result.status !== 'published') removePublicCard(target.id);
+      if (editorId === startedIn) closeForm();
+      showMessage(result.status === 'published'
+        ? 'Saved. Reload to see the change.'
+        : 'Submitted. It will appear publicly once a moderator approves it.');
       await loadMine();
     } catch (err) {
       showMessage(err.message, true);
