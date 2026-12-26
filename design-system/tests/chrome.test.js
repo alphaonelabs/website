@@ -173,6 +173,20 @@ test("Escape closes Sites and restores focus to its summary", () => {
   assert.equal(prevented, true);
 });
 
+test("Escape from Sites also closes an open mobile drawer", () => {
+  const { attributes, burgerListeners, details, documentListeners, header, sitesLink, summary, getActiveElement, setActiveElement } = createHeader();
+  burgerListeners.click();
+  details.open = true;
+  setActiveElement(sitesLink);
+
+  documentListeners.keydown({ key: "Escape", preventDefault() {} });
+
+  assert.equal(details.open, false);
+  assert.equal(header.classList.open, false);
+  assert.equal(attributes.get("aria-expanded"), "false");
+  assert.equal(getActiveElement(), summary);
+});
+
 test("Clicking outside closes Sites and the mobile drawer", () => {
   const { attributes, burgerListeners, details, documentListeners, header } = createHeader();
   burgerListeners.click();

@@ -202,6 +202,7 @@
 
         if (details.open && sitesHasFocus) {
           details.open = false;
+          setDrawerOpen(false);
           event.preventDefault();
           summary.focus();
         } else if (header.classList.contains("open")) {
