@@ -481,12 +481,39 @@ document.querySelectorAll("nav.tabs button").forEach(btn => {
 });
 
 /* ─────────────────────────────────────────────
-   Audio recording helper
+   Media selection and recording helpers
    ───────────────────────────────────────────── */
-function makeAudioRecorder({ recordBtn, audioPreview, submitBtn }) {
+function bindMediaInput({ fileInput, preview, submitBtn }) {
+  let blob = null;
+  let previewUrl = null;
+
+  function update(nextBlob) {
+    blob = nextBlob;
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
+    previewUrl = URL.createObjectURL(blob);
+    preview.src = previewUrl;
+    if (preview instanceof HTMLAudioElement) preview.style.display = "block";
+    else preview.classList.add("visible");
+    submitBtn.disabled = false;
+  }
+
+  fileInput.addEventListener("change", () => {
+    const file = fileInput.files[0];
+    if (file) update(file);
+  });
+
+  return {
+    getBlob: () => blob,
+    setCapture(capture) {
+      fileInput.value = "";
+      update(capture);
+    },
+  };
+}
+
+function makeAudioRecorder({ recordBtn, onCapture }) {
   let mediaRecorder = null;
   let chunks = [];
-  let blob = null;
   let recording = false;
 
   recordBtn.addEventListener("click", async () => {
@@ -497,10 +524,7 @@ function makeAudioRecorder({ recordBtn, audioPreview, submitBtn }) {
         mediaRecorder = new MediaRecorder(stream);
         mediaRecorder.ondataavailable = e => chunks.push(e.data);
         mediaRecorder.onstop = () => {
-          blob = new Blob(chunks, { type: "audio/webm" });
-          audioPreview.src = URL.createObjectURL(blob);
-          audioPreview.style.display = "block";
-          submitBtn.disabled = false;
+          onCapture(new Blob(chunks, { type: "audio/webm" }));
         };
         mediaRecorder.start();
         recording = true;
@@ -520,18 +544,13 @@ function makeAudioRecorder({ recordBtn, audioPreview, submitBtn }) {
       recordBtn.innerHTML = '<span class="rec-dot" aria-hidden="true"></span> Record';
     }
   });
-
-  return {
-    getBlob: () => blob,
-  };
 }
 
 /* ─────────────────────────────────────────────
    Camera helper
    ───────────────────────────────────────────── */
-function makeCamera({ cameraBtn, video, snapBtn, preview, submitBtn }) {
+function makeCamera({ cameraBtn, video, snapBtn, onCapture }) {
   let stream = null;
-  let imageBlob = null;
   const canvas = document.getElementById("hidden-canvas");
 
   cameraBtn.addEventListener("click", async () => {
@@ -559,10 +578,7 @@ function makeCamera({ cameraBtn, video, snapBtn, preview, submitBtn }) {
     canvas.height = video.videoHeight;
     canvas.getContext("2d").drawImage(video, 0, 0);
     canvas.toBlob(b => {
-      imageBlob = b;
-      preview.src = URL.createObjectURL(b);
-      preview.classList.add("visible");
-      submitBtn.disabled = false;
+      if (b) onCapture(b);
     }, "image/jpeg", 0.9);
 
     stream.getTracks().forEach(t => t.stop());
@@ -571,8 +587,6 @@ function makeCamera({ cameraBtn, video, snapBtn, preview, submitBtn }) {
     snapBtn.style.display = "none";
     cameraBtn.textContent = "📷 Use Camera";
   });
-
-  return { getBlob: () => imageBlob };
 }
 
 /* ─────────────────────────────────────────────
@@ -584,20 +598,11 @@ function makeCamera({ cameraBtn, video, snapBtn, preview, submitBtn }) {
   const submitBtn  = document.getElementById("caption-submit-btn");
   const preview    = document.getElementById("caption-audio-preview");
 
-  const recorder = makeAudioRecorder({ recordBtn, audioPreview: preview, submitBtn });
-
-  let fileBlob = null;
-  fileInput.addEventListener("change", () => {
-    fileBlob = fileInput.files[0];
-    if (fileBlob) {
-      preview.src = URL.createObjectURL(fileBlob);
-      preview.style.display = "block";
-      submitBtn.disabled = false;
-    }
-  });
+  const media = bindMediaInput({ fileInput, preview, submitBtn });
+  makeAudioRecorder({ recordBtn, onCapture: media.setCapture });
 
   submitBtn.addEventListener("click", async () => {
-    const blob = fileBlob || recorder.getBlob();
+    const blob = media.getBlob();
     if (!blob) return;
     submitBtn.disabled = true;
     setLoading("caption-spinner", true);
@@ -634,20 +639,11 @@ function makeCamera({ cameraBtn, video, snapBtn, preview, submitBtn }) {
   const preview    = document.getElementById("s2sign-audio-preview");
   const langSel    = document.getElementById("s2sign-lang");
 
-  const recorder = makeAudioRecorder({ recordBtn, audioPreview: preview, submitBtn });
-
-  let fileBlob = null;
-  fileInput.addEventListener("change", () => {
-    fileBlob = fileInput.files[0];
-    if (fileBlob) {
-      preview.src = URL.createObjectURL(fileBlob);
-      preview.style.display = "block";
-      submitBtn.disabled = false;
-    }
-  });
+  const media = bindMediaInput({ fileInput, preview, submitBtn });
+  makeAudioRecorder({ recordBtn, onCapture: media.setCapture });
 
   submitBtn.addEventListener("click", async () => {
-    const blob = fileBlob || recorder.getBlob();
+    const blob = media.getBlob();
     if (!blob) return;
     submitBtn.disabled = true;
     setLoading("s2sign-spinner", true);
@@ -685,20 +681,11 @@ function makeCamera({ cameraBtn, video, snapBtn, preview, submitBtn }) {
   const preview    = document.getElementById("sign2s-preview");
   const submitBtn  = document.getElementById("sign2s-submit-btn");
 
-  const cam = makeCamera({ cameraBtn, video, snapBtn, preview, submitBtn });
-
-  let fileBlob = null;
-  fileInput.addEventListener("change", () => {
-    fileBlob = fileInput.files[0];
-    if (fileBlob) {
-      preview.src = URL.createObjectURL(fileBlob);
-      preview.classList.add("visible");
-      submitBtn.disabled = false;
-    }
-  });
+  const media = bindMediaInput({ fileInput, preview, submitBtn });
+  makeCamera({ cameraBtn, video, snapBtn, onCapture: media.setCapture });
 
   submitBtn.addEventListener("click", async () => {
-    const blob = fileBlob || cam.getBlob();
+    const blob = media.getBlob();
     if (!blob) return;
     submitBtn.disabled = true;
     setLoading("sign2s-spinner", true);
@@ -739,20 +726,11 @@ function makeCamera({ cameraBtn, video, snapBtn, preview, submitBtn }) {
   const submitBtn  = document.getElementById("scene-submit-btn");
   const detailSel  = document.getElementById("scene-detail");
 
-  const cam = makeCamera({ cameraBtn, video, snapBtn, preview, submitBtn });
-
-  let fileBlob = null;
-  fileInput.addEventListener("change", () => {
-    fileBlob = fileInput.files[0];
-    if (fileBlob) {
-      preview.src = URL.createObjectURL(fileBlob);
-      preview.classList.add("visible");
-      submitBtn.disabled = false;
-    }
-  });
+  const media = bindMediaInput({ fileInput, preview, submitBtn });
+  makeCamera({ cameraBtn, video, snapBtn, onCapture: media.setCapture });
 
   submitBtn.addEventListener("click", async () => {
-    const blob = fileBlob || cam.getBlob();
+    const blob = media.getBlob();
     if (!blob) return;
     submitBtn.disabled = true;
     setLoading("scene-spinner", true);
