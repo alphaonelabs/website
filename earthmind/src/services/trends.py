@@ -216,7 +216,7 @@ def analyze_trends(
     lin = linear_trend(values)
     ma = moving_average_trend(values, short_window, long_window)
     roc_series = rate_of_change(values, periods=1)
-    last_roc = next((v for v in reversed(roc_series) if v is not None), None)
+    last_roc = roc_series[-1]
 
     n = len(values)
     mu = _mean(values)
