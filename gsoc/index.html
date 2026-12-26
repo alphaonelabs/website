@@ -357,6 +357,7 @@
       tabs.forEach((tab, index) => {
         tab.addEventListener("click", () => selectSeason(tab));
         tab.addEventListener("keydown", (event) => {
+          if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
           let nextIndex;
           switch (event.key) {
             case "ArrowLeft": nextIndex = (index + tabs.length - 1) % tabs.length; break;
