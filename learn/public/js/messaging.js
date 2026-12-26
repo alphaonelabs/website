@@ -3,6 +3,7 @@
   'use strict';
 
   let activeThreadId = null;
+  let deepLinkHandled = false;
 
   function getAuthToken() {
     return localStorage.getItem('edu_token') || localStorage.getItem('token') || localStorage.getItem('authToken') || '';
@@ -146,6 +147,20 @@
           openChat(threadId, name);
         });
       });
+
+      if (!deepLinkHandled) {
+        const qParams = new URLSearchParams(window.location.search);
+        const targetThreadId = qParams.get('thread_id');
+        if (targetThreadId && !activeThreadId) {
+          const found = threads.find(function (t) { return t.id === targetThreadId; });
+          if (found) {
+            deepLinkHandled = true;
+            openChat(found.id, found.other_user_name);
+          }
+        } else if (!targetThreadId) {
+          deepLinkHandled = true;
+        }
+      }
     } catch (err) {
       listEl.innerHTML = '<div class="text-xs text-red-500">' + esc(err.message) + '</div>';
     }

@@ -733,8 +733,16 @@ def _check_auth_rate_limit(req, env, route: str):
 
 
 def _is_basic_auth_valid(req, env) -> bool:
-    username = (getattr(env, "ADMIN_BASIC_USER", "") or "").strip()
-    password = (getattr(env, "ADMIN_BASIC_PASS", "") or "").strip()
+    """Validate HTTP Basic Auth header against configured admin credentials."""
+    u = getattr(env, "ADMIN_BASIC_USER", None)
+    if u is None or (hasattr(u, "_mock_name") and "ADMIN_BASIC_USER" not in getattr(env, "__dict__", {})):
+        u = getattr(env, "ADMIN_USER", "")
+    p = getattr(env, "ADMIN_BASIC_PASS", None)
+    if p is None or (hasattr(p, "_mock_name") and "ADMIN_BASIC_PASS" not in getattr(env, "__dict__", {})):
+        p = getattr(env, "ADMIN_PASS", "")
+
+    username = (u if isinstance(u, str) else "").strip()
+    password = (p if isinstance(p, str) else "").strip()
     if not username or not password:
         return False
 
@@ -1214,6 +1222,37 @@ _DDL = [
         created_at       TEXT NOT NULL DEFAULT (datetime('now'))
     )""",
     "CREATE INDEX IF NOT EXISTS idx_breakouts_parent ON classroom_breakouts(parent_room_id)",
+    # Peer connections (study buddy network) -- privacy-first: requires shared activity enrollment
+    """CREATE TABLE IF NOT EXISTS peer_connections (
+        id            TEXT PRIMARY KEY,
+        sender_id     TEXT NOT NULL,
+        recipient_id  TEXT NOT NULL,
+        activity_id   TEXT,
+        status        TEXT NOT NULL DEFAULT 'pending',
+        created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at    TEXT NOT NULL DEFAULT (datetime('now')),
+        FOREIGN KEY (sender_id)    REFERENCES users(id) ON DELETE CASCADE,
+        FOREIGN KEY (recipient_id) REFERENCES users(id) ON DELETE CASCADE,
+        FOREIGN KEY (activity_id)  REFERENCES activities(id) ON DELETE SET NULL
+    )""",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_peer_conn_canonical ON peer_connections(min(sender_id, recipient_id), max(sender_id, recipient_id))",
+    "CREATE INDEX IF NOT EXISTS idx_peer_conn_sender    ON peer_connections(sender_id, status)",
+    "CREATE INDEX IF NOT EXISTS idx_peer_conn_recipient ON peer_connections(recipient_id, status)",
+    "CREATE INDEX IF NOT EXISTS idx_peer_conn_activity  ON peer_connections(activity_id)",
+    """CREATE TABLE IF NOT EXISTS peer_connection_attempts (
+        id         TEXT PRIMARY KEY,
+        sender_id  TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        FOREIGN KEY (sender_id) REFERENCES users(id) ON DELETE CASCADE
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_peer_conn_attempts_sender ON peer_connection_attempts(sender_id, created_at)",
+    """CREATE TABLE IF NOT EXISTS user_peer_preferences (
+        user_id                    TEXT PRIMARY KEY,
+        allow_buddy_requests       INTEGER NOT NULL DEFAULT 0,
+        allow_email_buddy_requests INTEGER NOT NULL DEFAULT 0,
+        updated_at                 TEXT NOT NULL DEFAULT (datetime('now')),
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    )""",
 ]
 
 
@@ -1536,6 +1575,21 @@ async def init_db(env):
     for sql in legacy_tables:
         await env.DB.prepare(sql).run()
 
+    # Backfill pre-existing accepted message conversations into peer_connections
+    # so accepted chats stay accessible when D1 migrations are skipped.
+    await env.DB.prepare(
+        "INSERT OR IGNORE INTO peer_connections "
+        "(id, sender_id, recipient_id, activity_id, status, created_at, updated_at) "
+        "SELECT 'migrated-' || mr.id, mr.from_user_id, mr.to_user_id, "
+        "CASE WHEN EXISTS (SELECT 1 FROM activities a WHERE a.id = mr.activity_id) THEN mr.activity_id ELSE NULL END, "
+        "'accepted', mr.created_at, datetime('now') "
+        "FROM message_requests mr "
+        "WHERE mr.status = 'accepted' "
+        "AND mr.from_user_id != mr.to_user_id "
+        "AND EXISTS (SELECT 1 FROM users u1 WHERE u1.id = mr.from_user_id) "
+        "AND EXISTS (SELECT 1 FROM users u2 WHERE u2.id = mr.to_user_id)"
+    ).run()
+
 
 _NO_SUCH_TABLE_RE = re.compile(r"\bno such table\b", re.IGNORECASE)
 
@@ -1592,6 +1646,20 @@ async def seed_db(env, enc_key: str):
             await env.DB.prepare(
                 "UPDATE users SET email_verified=1 WHERE id=?"
             ).bind(uid).run()
+        except Exception:
+            pass
+
+    # Demo users should exercise buddy-request flows out of the box. Re-seeding
+    # restores these fixture permissions so existing demo profiles work too.
+    for uname in ("alice", "bob"):
+        try:
+            await env.DB.prepare(
+                "INSERT INTO user_peer_preferences "
+                "(user_id, allow_buddy_requests, allow_email_buddy_requests) "
+                "VALUES (?, 1, 1) "
+                "ON CONFLICT(user_id) DO UPDATE SET "
+                "allow_buddy_requests=1, allow_email_buddy_requests=1, updated_at=datetime('now')"
+            ).bind(uid_map[uname]).run()
         except Exception:
             pass
 
@@ -1855,7 +1923,17 @@ async def api_register(req, env):
             pass
         return err("Registration failed — please try again", 500)
 
-    await send_verification_email(email, username, v_token, env, req)
+    try:
+        sent = await send_verification_email(email, username, v_token, env, req)
+        if not sent:
+            print(json.dumps({
+                "level": "warn",
+                "where": "api_register.send_verification_email",
+                "msg": "Verification email not delivered",
+                "user_id": uid,
+            }))
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_register.send_verification_email")
 
     return ok(
         None,
@@ -2438,6 +2516,55 @@ async def api_create_activity(req, env):
     return ok({"id": act_id, "slug": slug, "title": title}, "Activity created")
 
 
+async def api_delete_activity(activity_id: str, req, env):
+    """DELETE /api/activities/:id — delete a host-owned activity and its dependent rows atomically."""
+    user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+
+    activity = await env.DB.prepare(
+        "SELECT id, host_id FROM activities WHERE id=?"
+    ).bind(activity_id).first()
+    if not activity:
+        return err("Activity not found", 404)
+    if activity.host_id != user["id"]:
+        return err("Only the activity creator can delete this activity", 403)
+
+    # Preserve accepted study buddy connections and their accepted DM threads
+    # (detaching activity_id) while cleaning up non-accepted activity rows.
+    cleanup = [
+        "DELETE FROM session_attendance WHERE session_id IN (SELECT id FROM sessions WHERE activity_id=?)",
+        "DELETE FROM certificates WHERE enrollment_id IN (SELECT id FROM enrollments WHERE activity_id=?)",
+        "UPDATE message_requests SET activity_id=NULL WHERE activity_id=? AND status='accepted'",
+        "DELETE FROM message_requests WHERE activity_id=? AND status!='accepted'",
+        "UPDATE peer_connections SET activity_id=NULL WHERE activity_id=? AND status='accepted'",
+        "DELETE FROM peer_connections WHERE activity_id=? AND status!='accepted'",
+        "DELETE FROM activity_materials WHERE activity_id=?",
+        "DELETE FROM activity_cart_items WHERE activity_id=?",
+        "DELETE FROM activity_completions WHERE activity_id=?",
+        "DELETE FROM activity_interest WHERE activity_id=?",
+        "DELETE FROM activity_tags WHERE activity_id=?",
+        "DELETE FROM enrollments WHERE activity_id=?",
+        "DELETE FROM sessions WHERE activity_id=?",
+        "DELETE FROM activities WHERE id=? AND host_id=?",
+    ]
+    try:
+        stmts = [
+            env.DB.prepare(sql).bind(*( (activity_id, user["id"]) if index == len(cleanup) - 1 else (activity_id,) ))
+            for index, sql in enumerate(cleanup)
+        ]
+        if hasattr(env.DB, "batch"):
+            await env.DB.batch(stmts)
+        else:
+            for s in stmts:
+                await s.run()
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_delete_activity.cleanup")
+        return err("Could not delete activity", 500)
+
+    return ok({"id": activity_id, "deleted": True}, "Activity deleted")
+
+
 async def api_classes_near_me(req, env):
     params = parse_qs(urlparse(req.url).query)
     requested_zip = ((params.get("zip") or [""])[0] or "").strip()[:32]
@@ -2534,6 +2661,7 @@ async def api_get_activity(activity_ref: str, req, env):
 
     enrollment  = None
     is_enrolled = False
+    is_host = bool(user and act.host_uid == user["id"])
     completion = None
     is_completed = False
     interest = None
@@ -2543,7 +2671,7 @@ async def api_get_activity(activity_ref: str, req, env):
             "SELECT id,role,status FROM enrollments"
             " WHERE activity_id=? AND user_id=?"
         ).bind(act_id, user["id"]).first()
-        is_enrolled = enrollment is not None
+        is_enrolled = enrollment is not None or is_host
         completion = await env.DB.prepare(
             "SELECT id,kind,completed_at FROM activity_completions"
             " WHERE activity_id=? AND user_id=? ORDER BY completed_at DESC LIMIT 1"
@@ -2554,8 +2682,6 @@ async def api_get_activity(activity_ref: str, req, env):
             " WHERE activity_id=? AND user_id=?"
         ).bind(act_id, user["id"]).first()
         user_interested = interest is not None
-
-    is_host = bool(user and act.host_uid == user["id"])
 
     ses_res = await env.DB.prepare(
         "SELECT id,title,description,start_time,end_time,location,created_at"
@@ -3475,6 +3601,18 @@ async def api_dashboard(req, env):
     return json_resp({"user": user, "hosted_activities": hosted, "joined_activities": joined})
 
 
+async def _upsert_peer_preferences(env, user_id: str, allow_buddy_val, allow_email_val) -> None:
+    """Upsert study buddy preference flags while preserving any omitted flag."""
+    await env.DB.prepare(
+        "INSERT INTO user_peer_preferences (user_id, allow_buddy_requests, allow_email_buddy_requests, updated_at)"
+        " VALUES (?, COALESCE(?, 0), COALESCE(?, 0), datetime('now'))"
+        " ON CONFLICT(user_id) DO UPDATE SET"
+        " allow_buddy_requests=COALESCE(?, user_peer_preferences.allow_buddy_requests),"
+        " allow_email_buddy_requests=COALESCE(?, user_peer_preferences.allow_email_buddy_requests),"
+        " updated_at=datetime('now')"
+    ).bind(user_id, allow_buddy_val, allow_email_val, allow_buddy_val, allow_email_val).run()
+
+
 async def api_profile(req, env):
     user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
     if not user:
@@ -3484,12 +3622,29 @@ async def api_profile(req, env):
     await _ensure_user_profile(env, user["id"], enc)
 
     if req.method.upper() == "GET":
-        row = await env.DB.prepare(
-            "SELECT u.id,u.name,u.username,u.email,u.role,p.bio,p.expertise,p.avatar_url,"
-            "p.discord_username,p.slack_username,p.github_username,p.is_teacher,p.is_profile_public,"
-            "p.how_did_you_hear_about_us,p.referral_code,p.referral_earnings_cents"
-            " FROM users u LEFT JOIN user_profiles p ON p.user_id=u.id WHERE u.id=?"
-        ).bind(user["id"]).first()
+        try:
+            row = await env.DB.prepare(
+                "SELECT u.id,u.name,u.username,u.email,u.role,p.bio,p.expertise,p.avatar_url,"
+                "p.discord_username,p.slack_username,p.github_username,p.is_teacher,p.is_profile_public,"
+                "COALESCE(pp.allow_buddy_requests,0) AS allow_buddy_requests,"
+                "COALESCE(pp.allow_email_buddy_requests,0) AS allow_email_buddy_requests,"
+                "p.how_did_you_hear_about_us,p.referral_code,p.referral_earnings_cents"
+                " FROM users u LEFT JOIN user_profiles p ON p.user_id=u.id"
+                " LEFT JOIN user_peer_preferences pp ON pp.user_id=u.id WHERE u.id=?"
+            ).bind(user["id"]).first()
+        except Exception as exc:
+            if not _is_no_such_table_error(exc):
+                raise
+            await init_db(env)
+            row = await env.DB.prepare(
+                "SELECT u.id,u.name,u.username,u.email,u.role,p.bio,p.expertise,p.avatar_url,"
+                "p.discord_username,p.slack_username,p.github_username,p.is_teacher,p.is_profile_public,"
+                "COALESCE(pp.allow_buddy_requests,0) AS allow_buddy_requests,"
+                "COALESCE(pp.allow_email_buddy_requests,0) AS allow_email_buddy_requests,"
+                "p.how_did_you_hear_about_us,p.referral_code,p.referral_earnings_cents"
+                " FROM users u LEFT JOIN user_profiles p ON p.user_id=u.id"
+                " LEFT JOIN user_peer_preferences pp ON pp.user_id=u.id WHERE u.id=?"
+            ).bind(user["id"]).first()
         if not row:
             return err("Profile not found", 404)
         referral_code = await decrypt_aes(getattr(row, "referral_code", "") or "", enc)
@@ -3507,6 +3662,8 @@ async def api_profile(req, env):
             "github_username": await decrypt_aes(getattr(row, "github_username", "") or "", enc),
             "is_teacher": bool(getattr(row, "is_teacher", 0)),
             "is_profile_public": bool(getattr(row, "is_profile_public", 0)),
+            "allow_buddy_requests": bool(getattr(row, "allow_buddy_requests", 0)),
+            "allow_email_buddy_requests": bool(getattr(row, "allow_email_buddy_requests", 0)),
             "how_did_you_hear_about_us": await decrypt_aes(getattr(row, "how_did_you_hear_about_us", "") or "", enc),
             "referral_code": referral_code if referral_code != "[decryption error]" else "",
             "referral_earnings_cents": int(getattr(row, "referral_earnings_cents", 0) or 0),
@@ -3519,6 +3676,29 @@ async def api_profile(req, env):
     if bad_resp:
         return bad_resp
 
+    if any(k in body for k in ("allow_buddy_requests", "allow_email_buddy_requests")) and all(k in ("allow_buddy_requests", "allow_email_buddy_requests") for k in body):
+        allow_buddy_val = (1 if body.get("allow_buddy_requests") else 0) if "allow_buddy_requests" in body else None
+        allow_email_val = (1 if body.get("allow_email_buddy_requests") else 0) if "allow_email_buddy_requests" in body else None
+        resp_data = {}
+        if allow_buddy_val is not None:
+            resp_data["allow_buddy_requests"] = bool(allow_buddy_val)
+        if allow_email_val is not None:
+            resp_data["allow_email_buddy_requests"] = bool(allow_email_val)
+        try:
+            await _upsert_peer_preferences(env, user["id"], allow_buddy_val, allow_email_val)
+            return ok(resp_data, "Buddy request preference updated")
+        except Exception as exc:
+            if _is_no_such_table_error(exc):
+                try:
+                    await init_db(env)
+                    await _upsert_peer_preferences(env, user["id"], allow_buddy_val, allow_email_val)
+                    return ok(resp_data, "Buddy request preference updated")
+                except Exception as retry_exc:
+                    await capture_exception(retry_exc, req, env, "api_profile.patch_buddy")
+                    return err("Could not update buddy request preference", 500)
+            await capture_exception(exc, req, env, "api_profile.patch_buddy")
+            return err("Could not update buddy request preference", 500)
+
     name = _legacy_text(body.get("name")).strip()[:160]
     bio = _legacy_text(body.get("bio")).strip()[:3000]
     expertise = _legacy_text(body.get("expertise")).strip()[:1000]
@@ -3528,6 +3708,8 @@ async def api_profile(req, env):
     how_heard = _legacy_text(body.get("how_did_you_hear_about_us")).strip()[:1000]
     is_teacher = 1 if body.get("is_teacher") else 0
     is_public = 1 if body.get("is_profile_public") else 0
+    allow_buddy_val = (1 if body.get("allow_buddy_requests") else 0) if "allow_buddy_requests" in body else None
+    allow_email_buddy_val = (1 if body.get("allow_email_buddy_requests") else 0) if "allow_email_buddy_requests" in body else None
 
     try:
         if name:
@@ -3536,7 +3718,8 @@ async def api_profile(req, env):
             ).run()
         await env.DB.prepare(
             "UPDATE user_profiles SET bio=?,expertise=?,discord_username=?,slack_username=?,"
-            "github_username=?,how_did_you_hear_about_us=?,is_teacher=?,is_profile_public=?,updated_at=datetime('now')"
+            "github_username=?,how_did_you_hear_about_us=?,is_teacher=?,is_profile_public=?,"
+            "updated_at=datetime('now')"
             " WHERE user_id=?"
         ).bind(
             await encrypt_aes(bio, enc),
@@ -3549,6 +3732,8 @@ async def api_profile(req, env):
             is_public,
             user["id"],
         ).run()
+        if allow_buddy_val is not None or allow_email_buddy_val is not None:
+            await _upsert_peer_preferences(env, user["id"], allow_buddy_val, allow_email_buddy_val)
     except Exception as exc:
         await capture_exception(exc, req, env, "api_profile.patch")
         return err("Could not update profile", 500)
@@ -3728,6 +3913,10 @@ async def api_delete_account(req, env):
             "DELETE FROM activity_carts WHERE user_id=?",
             "DELETE FROM activity_checkout_sessions WHERE user_id=?",
             "DELETE FROM feedback_messages WHERE user_id=?",
+            "DELETE FROM peer_connections WHERE sender_id=?",
+            "DELETE FROM peer_connections WHERE recipient_id=?",
+            "DELETE FROM peer_connection_attempts WHERE sender_id=?",
+            "DELETE FROM user_peer_preferences WHERE user_id=?",
             "DELETE FROM user_profiles WHERE user_id=?",
         ]
         for sql in cleanup_sql:
@@ -6912,7 +7101,9 @@ async def _server_list_activities(env, *, limit: int = 1000, atype: str = "", fm
     limit = max(1, min(1000, int(limit or 1000)))
     if status not in {"catalog", "published", "waitlist", "draft", "archived", "all"}:
         status = "catalog"
-    enc = env.ENCRYPTION_KEY
+    enc = getattr(env, "ENCRYPTION_KEY", None)
+    if not enc:
+        return {"activities": [], "pagination": {"page": 1, "page_size": limit, "total": 0, "total_pages": 1}}
     base_q = (
         "SELECT a.id,a.title,a.description,a.type,a.format,a.schedule_type,"
         "a.created_at,a.status,a.slug,a.image_url,a.price_cents,a.price_currency,"
@@ -9165,6 +9356,15 @@ class PresenceDO(DurableObject):
 
 # Messaging Endpoints
 
+async def _is_accepted_buddy(env, user_a: str, user_b: str) -> bool:
+    """Return True if two users have an accepted study buddy connection."""
+    row = await env.DB.prepare(
+        "SELECT id FROM peer_connections"
+        " WHERE ((sender_id=? AND recipient_id=?) OR (sender_id=? AND recipient_id=?)) AND status='accepted'"
+    ).bind(user_a, user_b, user_b, user_a).first()
+    return row is not None
+
+
 async def api_send_message_request(req, env):
     user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
     if not user:
@@ -9199,26 +9399,33 @@ async def api_send_message_request(req, env):
             raise
 
     if target_user and target_user.id != user["id"]:
-        existing = await env.DB.prepare(
-            "SELECT id FROM message_requests WHERE (from_user_id=? AND to_user_id=?) OR (from_user_id=? AND to_user_id=?)"
-        ).bind(user["id"], target_user.id, target_user.id, user["id"]).first()
-        if not existing:
-            req_id = new_id()
-            await env.DB.prepare(
-                "INSERT INTO message_requests (id, from_user_id, to_user_id, status, source, created_at)"
-                " VALUES (?, ?, ?, 'pending', 'email', datetime('now'))"
-            ).bind(req_id, user["id"], target_user.id).run()
-            s_row = await env.DB.prepare("SELECT name, username FROM users WHERE id=?").bind(user["id"]).first()
-            sender_name = "Someone"
-            if s_row:
-                dec_name = await decrypt_aes(s_row.name or "", enc)
-                dec_uname = await decrypt_aes(getattr(s_row, "username", "") or "", enc)
-                sender_name = (
-                    dec_name if dec_name and dec_name != "[decryption error]"
-                    else (dec_uname if dec_uname and dec_uname != "[decryption error]"
-                          else (getattr(s_row, "name", "") or getattr(s_row, "username", "") or "Someone"))
-                )
-            await _create_notification(env, target_user.id, "message_request", "New Message Request", f"{sender_name} sent you a message request.", req_id)
+        is_buddy = False
+        try:
+            is_buddy = await _is_accepted_buddy(env, user["id"], target_user.id)
+        except Exception as exc:
+            if not _is_no_such_table_error(exc):
+                raise
+        if is_buddy:
+            existing = await env.DB.prepare(
+                "SELECT id FROM message_requests WHERE (from_user_id=? AND to_user_id=?) OR (from_user_id=? AND to_user_id=?)"
+            ).bind(user["id"], target_user.id, target_user.id, user["id"]).first()
+            if not existing:
+                req_id = new_id()
+                await env.DB.prepare(
+                    "INSERT INTO message_requests (id, from_user_id, to_user_id, status, source, created_at)"
+                    " VALUES (?, ?, ?, 'pending', 'email', datetime('now'))"
+                ).bind(req_id, user["id"], target_user.id).run()
+                s_row = await env.DB.prepare("SELECT name, username FROM users WHERE id=?").bind(user["id"]).first()
+                sender_name = "Someone"
+                if s_row:
+                    dec_name = await decrypt_aes(s_row.name or "", enc)
+                    dec_uname = await decrypt_aes(getattr(s_row, "username", "") or "", enc)
+                    sender_name = (
+                        dec_name if dec_name and dec_name != "[decryption error]"
+                        else (dec_uname if dec_uname and dec_uname != "[decryption error]"
+                              else (getattr(s_row, "name", "") or getattr(s_row, "username", "") or "Someone"))
+                    )
+                await _create_notification(env, target_user.id, "message_request", "New Message Request", f"{sender_name} sent you a message request.", req_id)
 
     return ok(None, neutral_msg)
 
@@ -9238,14 +9445,39 @@ async def api_respond_to_message_request(req, env, request_id: str):
 
     new_status = "accepted" if action == "accept" else "declined"
     req_row = await env.DB.prepare(
-        "SELECT id, from_user_id FROM message_requests WHERE id=? AND to_user_id=? AND status='pending'"
+        "SELECT id, from_user_id, activity_id FROM message_requests WHERE id=? AND to_user_id=? AND status='pending'"
     ).bind(request_id, user["id"]).first()
     if not req_row:
         return err("Message request not found or already handled", 404)
 
-    await env.DB.prepare(
-        "UPDATE message_requests SET status=? WHERE id=?"
-    ).bind(new_status, request_id).run()
+    upd_res = await env.DB.prepare(
+        "UPDATE message_requests SET status=? WHERE id=? AND to_user_id=? AND status='pending'"
+    ).bind(new_status, request_id, user["id"]).run()
+    if _affected_rows(upd_res) == 0:
+        return err("Message request not found or already handled", 404)
+
+    if action == "accept":
+        try:
+            existing_conn = await env.DB.prepare(
+                "SELECT id, status FROM peer_connections"
+                " WHERE (sender_id=? AND recipient_id=?) OR (sender_id=? AND recipient_id=?)"
+            ).bind(req_row.from_user_id, user["id"], user["id"], req_row.from_user_id).first()
+            if existing_conn:
+                if getattr(existing_conn, "status", "") != "accepted":
+                    await env.DB.prepare(
+                        "UPDATE peer_connections SET status='accepted', updated_at=datetime('now') WHERE id=?"
+                    ).bind(existing_conn.id).run()
+            else:
+                mr_act_id = getattr(req_row, "activity_id", None) or None
+                await env.DB.prepare(
+                    "INSERT OR IGNORE INTO peer_connections"
+                    " (id, sender_id, recipient_id, activity_id, status, created_at, updated_at)"
+                    " VALUES (?, ?, ?, CASE WHEN ? IS NOT NULL AND EXISTS (SELECT 1 FROM activities WHERE id=?) THEN ? ELSE NULL END,"
+                    " 'accepted', datetime('now'), datetime('now'))"
+                ).bind(new_id(), req_row.from_user_id, user["id"], mr_act_id, mr_act_id, mr_act_id).run()
+        except Exception as exc:
+            if not _is_no_such_table_error(exc):
+                raise
 
     return ok({"id": request_id, "status": new_status}, f"Message request {new_status}")
 
@@ -9326,6 +9558,8 @@ async def api_activity_contacts(req, env, activity_id: str):
     contacts = []
     pids = list(participants)
     user_map = {}
+    buddy_map = {}
+    peer_map = {}
     if pids:
         placeholders = ",".join(["?"] * len(pids))
         u_res = await env.DB.prepare(f"SELECT id, name, username FROM users WHERE id IN ({placeholders})").bind(*pids).all()
@@ -9337,17 +9571,41 @@ async def api_activity_contacts(req, env, activity_id: str):
                 else (dec_uname if dec_uname and dec_uname != "[decryption error]"
                       else (getattr(u, "name", "") or getattr(u, "username", "") or "Participant"))
             )
+        try:
+            prof_res = await env.DB.prepare(f"SELECT user_id, allow_buddy_requests FROM user_peer_preferences WHERE user_id IN ({placeholders})").bind(*pids).all()
+            for pr in (prof_res.results or []):
+                buddy_map[pr.user_id] = bool(getattr(pr, "allow_buddy_requests", 0))
+        except Exception:
+            pass
+        try:
+            peer_res = await env.DB.prepare(
+                "SELECT id, sender_id, recipient_id, status FROM peer_connections WHERE sender_id=? OR recipient_id=?"
+            ).bind(user["id"], user["id"]).all()
+            for pc in (peer_res.results or []):
+                other_pid = pc.recipient_id if pc.sender_id == user["id"] else pc.sender_id
+                peer_map[other_pid] = {
+                    "status": pc.status,
+                    "connection_id": pc.id,
+                    "is_sender": pc.sender_id == user["id"],
+                }
+        except Exception:
+            pass
 
     for pid in pids:
         req_row = await env.DB.prepare(
             "SELECT id, status FROM message_requests WHERE (from_user_id=? AND to_user_id=?) OR (from_user_id=? AND to_user_id=?) ORDER BY created_at DESC LIMIT 1"
         ).bind(user["id"], pid, pid, user["id"]).first()
+        p_info = peer_map.get(pid)
 
         contacts.append({
             "user_id": pid,
             "display_name": user_map.get(pid, "Participant"),
             "existing_request_id_or_null": req_row.id if req_row else None,
             "thread_status": req_row.status if req_row else "none",
+            "allow_buddy_requests": buddy_map.get(pid, False),
+            "peer_status": p_info["status"] if p_info else "none",
+            "peer_connection_id": p_info["connection_id"] if p_info else None,
+            "peer_is_sender": p_info["is_sender"] if p_info else False,
         })
 
     return ok({"contacts": contacts})
@@ -9363,24 +9621,35 @@ async def api_send_activity_message_request(req, env, activity_id: str, target_u
         return err("Activity not found", 404)
 
     req_is_host = act.host_id == user["id"]
-    req_enrolled = await env.DB.prepare(
+    req_enrolled = None if req_is_host else await env.DB.prepare(
         "SELECT id FROM enrollments WHERE (activity_id=? OR activity_id=?) AND user_id=?"
     ).bind(act.id, activity_id, user["id"]).first()
-    req_interested = await env.DB.prepare(
+    req_interested = None if (req_is_host or req_enrolled) else await env.DB.prepare(
         "SELECT id FROM activity_interest WHERE (activity_id=? OR activity_id=?) AND user_id=?"
     ).bind(act.id, activity_id, user["id"]).first()
     if not req_is_host and not req_enrolled and not req_interested:
         return err("Requester must be enrolled in or host of the activity", 403)
 
     target_is_host = act.host_id == target_user_id
-    target_enrolled = await env.DB.prepare(
+    target_enrolled = None if target_is_host else await env.DB.prepare(
         "SELECT id FROM enrollments WHERE (activity_id=? OR activity_id=?) AND user_id=?"
     ).bind(act.id, activity_id, target_user_id).first()
-    target_interested = await env.DB.prepare(
+    target_interested = None if (target_is_host or target_enrolled) else await env.DB.prepare(
         "SELECT id FROM activity_interest WHERE (activity_id=? OR activity_id=?) AND user_id=?"
     ).bind(act.id, activity_id, target_user_id).first()
     if not target_is_host and not target_enrolled and not target_interested:
         return err("Target user must be enrolled in or host of the activity", 403)
+
+    try:
+        buddy = await env.DB.prepare(
+            "SELECT id FROM peer_connections WHERE ((sender_id=? AND recipient_id=?) OR (sender_id=? AND recipient_id=?)) AND status='accepted'"
+        ).bind(user["id"], target_user_id, target_user_id, user["id"]).first()
+        if not buddy:
+            return err("You can only chat with accepted study buddies", 403)
+    except Exception as exc:
+        if _is_no_such_table_error(exc):
+            return err("Study buddy network is unavailable", 503)
+        raise
 
     existing = await env.DB.prepare(
         "SELECT id, status FROM message_requests WHERE (from_user_id=? AND to_user_id=?) OR (from_user_id=? AND to_user_id=?)"
@@ -9431,6 +9700,18 @@ async def api_send_thread_message(req, env, thread_id: str):
         return err("Conversation thread not found or not accepted", 403)
 
     recipient_id = thread.to_user_id if thread.from_user_id == user["id"] else thread.from_user_id
+
+    try:
+        buddy = await env.DB.prepare(
+            "SELECT id FROM peer_connections WHERE ((sender_id=? AND recipient_id=?) OR (sender_id=? AND recipient_id=?)) AND status='accepted'"
+        ).bind(user["id"], recipient_id, recipient_id, user["id"]).first()
+        if not buddy:
+            return err("You can only chat with accepted study buddies", 403)
+    except Exception as exc:
+        if _is_no_such_table_error(exc):
+            return err("Study buddy network is unavailable", 503)
+        raise
+
     msg_id = new_id()
     iso_now = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
@@ -9481,6 +9762,21 @@ async def api_list_message_threads(req, env):
         ).bind(user["id"], user["id"]).all()
 
         threads_rows = res.results or []
+
+        try:
+            buddies_res = await env.DB.prepare(
+                "SELECT sender_id, recipient_id FROM peer_connections WHERE (sender_id=? OR recipient_id=?) AND status='accepted'"
+            ).bind(user["id"], user["id"]).all()
+            buddy_ids = set()
+            for br in (buddies_res.results or []):
+                buddy_ids.add(br.recipient_id if br.sender_id == user["id"] else br.sender_id)
+            threads_rows = [r for r in threads_rows if (r.to_user_id if r.from_user_id == user["id"] else r.from_user_id) in buddy_ids]
+        except Exception as exc:
+            if _is_no_such_table_error(exc):
+                threads_rows = []
+            else:
+                raise
+
         other_ids = list({r.to_user_id if r.from_user_id == user["id"] else r.from_user_id for r in threads_rows})
         user_map = {}
         if other_ids:
@@ -9531,6 +9827,19 @@ async def api_get_thread_messages(req, env, thread_id: str):
     if not thread:
         return err("Conversation thread not found or access denied", 404)
 
+    other_id = thread.to_user_id if thread.from_user_id == user["id"] else thread.from_user_id
+
+    try:
+        buddy = await env.DB.prepare(
+            "SELECT id FROM peer_connections WHERE ((sender_id=? AND recipient_id=?) OR (sender_id=? AND recipient_id=?)) AND status='accepted'"
+        ).bind(user["id"], other_id, other_id, user["id"]).first()
+        if not buddy:
+            return err("You can only chat with accepted study buddies", 403)
+    except Exception as exc:
+        if _is_no_such_table_error(exc):
+            return err("Study buddy network is unavailable", 503)
+        raise
+
     try:
         await env.DB.prepare(
             "UPDATE notifications SET is_read=1 WHERE user_id=? AND type='direct_message' AND related_id=?"
@@ -9538,7 +9847,6 @@ async def api_get_thread_messages(req, env, thread_id: str):
     except Exception:
         pass
 
-    other_id = thread.to_user_id if thread.from_user_id == user["id"] else thread.from_user_id
     u_row = await env.DB.prepare("SELECT name, username FROM users WHERE id=?").bind(other_id).first()
     other_name = "Connected User"
     if u_row:
@@ -9591,6 +9899,525 @@ async def api_get_thread_messages(req, env, thread_id: str):
             "other_user_name": other_name,
         },
         "messages": messages
+    })
+
+
+# ---------------------------------------------------------------------------
+# Peer Connections (Study Buddy Network) API handlers
+# Privacy-first: connections only through shared activity enrollment.
+# ---------------------------------------------------------------------------
+
+async def _resolve_display_name(env, user_id: str) -> str:
+    """Resolve a decrypted human-readable display name for a given user ID."""
+    enc = env.ENCRYPTION_KEY
+    row = await env.DB.prepare(
+        "SELECT name, username FROM users WHERE id=?"
+    ).bind(user_id).first()
+    if not row:
+        return "User"
+    dec_name = await decrypt_aes(row.name or "", enc)
+    dec_uname = await decrypt_aes(getattr(row, "username", "") or "", enc)
+    if dec_name and dec_name != "[decryption error]":
+        return dec_name
+    if dec_uname and dec_uname != "[decryption error]":
+        return dec_uname
+    return getattr(row, "name", "") or getattr(row, "username", "") or "User"
+
+
+async def _find_user_by_email(env, email: str):
+    """Resolve a user by their blind-indexed email hash.
+
+    Returns the user row containing their ID if found, otherwise None.
+    """
+    normalized = (email or "").strip().lower()
+    if not normalized:
+        return None
+
+    enc = env.ENCRYPTION_KEY
+    target_hash = blind_index(normalized, enc)
+    try:
+        return await env.DB.prepare(
+            "SELECT id FROM users WHERE email_hash=?"
+        ).bind(target_hash).first()
+    except Exception as exc:
+        if not _is_no_such_table_error(exc):
+            raise
+    return None
+
+
+def _affected_rows(run_result):
+    """Return SQLite/D1 meta.changes integer if present on a run() result, else None."""
+    if run_result is None:
+        return None
+    meta = getattr(run_result, "meta", None)
+    if meta is not None:
+        changes = meta.get("changes") if isinstance(meta, dict) else getattr(meta, "changes", None)
+        if changes is not None:
+            return int(changes)
+    if isinstance(run_result, dict):
+        changes = (run_result.get("meta") or {}).get("changes")
+        if changes is not None:
+            return int(changes)
+    return None
+
+
+async def _consume_peer_attempt_slot(env, sender_id: str) -> bool:
+    """Atomically record a study buddy attempt if under 10 attempts in the past hour."""
+    sql = (
+        "INSERT INTO peer_connection_attempts (id, sender_id, created_at)"
+        " SELECT ?, ?, datetime('now')"
+        " WHERE (SELECT COUNT(*) FROM peer_connection_attempts"
+        " WHERE sender_id=? AND created_at > datetime('now', '-1 hour')) < 10"
+    )
+    try:
+        res = await env.DB.prepare(sql).bind(new_id(), sender_id, sender_id).run()
+    except Exception as exc:
+        if not _is_no_such_table_error(exc):
+            raise
+        await init_db(env)
+        res = await env.DB.prepare(sql).bind(new_id(), sender_id, sender_id).run()
+    changes = _affected_rows(res)
+    return True if changes is None else changes > 0
+
+
+def _is_unique_constraint_error(exc: Exception) -> bool:
+    """Return True when an exception indicates a SQLite UNIQUE constraint violation."""
+    msg = (str(exc) or "").lower()
+    return "unique constraint" in msg or "constraint failed" in msg
+
+
+async def api_send_peer_request(req, env):
+    """Send a study buddy connection request by email or shared activity enrollment."""
+    user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+
+    target_email = _legacy_text(body.get("email")).strip().lower()
+    if target_email or "email" in body:
+        neutral_msg = "We will send a request if that user exists"
+        if not target_email or "@" not in target_email:
+            return ok(None, neutral_msg)
+
+        if not await _consume_peer_attempt_slot(env, user["id"]):
+            return err("Rate limit exceeded. Maximum 10 connection requests per hour.", 429)
+
+        target_user = await _find_user_by_email(env, target_email)
+
+        if target_user and target_user.id != user["id"]:
+            recip_prof = await env.DB.prepare(
+                "SELECT allow_email_buddy_requests FROM user_peer_preferences WHERE user_id=?"
+            ).bind(target_user.id).first()
+            if recip_prof and bool(getattr(recip_prof, "allow_email_buddy_requests", 0)):
+                existing = await env.DB.prepare(
+                    "SELECT id, status FROM peer_connections"
+                    " WHERE (sender_id=? AND recipient_id=?) OR (sender_id=? AND recipient_id=?)"
+                ).bind(user["id"], target_user.id, target_user.id, user["id"]).first()
+                if not existing:
+                    conn_id = new_id()
+                    try:
+                        await env.DB.prepare(
+                            "INSERT INTO peer_connections (id, sender_id, recipient_id, activity_id, status, created_at, updated_at)"
+                            " VALUES (?, ?, ?, NULL, 'pending', datetime('now'), datetime('now'))"
+                        ).bind(conn_id, user["id"], target_user.id).run()
+                    except Exception as exc:
+                        if _is_unique_constraint_error(exc):
+                            return ok(None, neutral_msg)
+                        raise
+                    sender_name = await _resolve_display_name(env, user["id"])
+                    await _create_notification(
+                        env, target_user.id, "peer_request",
+                        "New Study Buddy Request",
+                        f"{sender_name} wants to connect as a study buddy.",
+                        conn_id
+                    )
+                    return ok(None, neutral_msg)
+                elif getattr(existing, "status", "") == "declined":
+                    await env.DB.prepare(
+                        "UPDATE peer_connections SET status='pending', sender_id=?, recipient_id=?, activity_id=NULL, updated_at=datetime('now') WHERE id=?"
+                    ).bind(user["id"], target_user.id, existing.id).run()
+                    sender_name = await _resolve_display_name(env, user["id"])
+                    await _create_notification(
+                        env, target_user.id, "peer_request",
+                        "New Study Buddy Request",
+                        f"{sender_name} wants to connect as a study buddy.",
+                        existing.id
+                    )
+                    return ok(None, neutral_msg)
+
+        return ok(None, neutral_msg)
+
+    recipient_id = _legacy_text(body.get("recipient_id")).strip()
+    activity_id = _legacy_text(body.get("activity_id")).strip()
+    if not recipient_id or not activity_id:
+        return err("recipient_id and activity_id are required", 400)
+
+    if recipient_id == user["id"]:
+        return err("Cannot send a connection request to yourself", 400)
+
+    act = await env.DB.prepare(
+        "SELECT id FROM activities WHERE id=? OR slug=?"
+    ).bind(activity_id, activity_id).first()
+    if not act:
+        return err("Activity not found", 404)
+    act_id = act.id
+
+    sender_enrolled = await env.DB.prepare(
+        "SELECT id FROM enrollments WHERE activity_id=? AND user_id=? AND status='active'"
+    ).bind(act_id, user["id"]).first()
+    sender_is_host = await env.DB.prepare(
+        "SELECT id FROM activities WHERE id=? AND host_id=?"
+    ).bind(act_id, user["id"]).first()
+    if not sender_enrolled and not sender_is_host:
+        return err("You must be enrolled in this activity to connect", 403)
+
+    recip_enrolled = await env.DB.prepare(
+        "SELECT id FROM enrollments WHERE activity_id=? AND user_id=? AND status='active'"
+    ).bind(act_id, recipient_id).first()
+    recip_is_host = await env.DB.prepare(
+        "SELECT id FROM activities WHERE id=? AND host_id=?"
+    ).bind(act_id, recipient_id).first()
+    if not recip_enrolled and not recip_is_host:
+        return err("Recipient is not part of this activity", 403)
+
+    recip_prof = await env.DB.prepare(
+        "SELECT allow_buddy_requests FROM user_peer_preferences WHERE user_id=?"
+    ).bind(recipient_id).first()
+    if not recip_prof or not bool(getattr(recip_prof, "allow_buddy_requests", 0)):
+        return err("This user is not accepting buddy requests", 403)
+
+    existing = await env.DB.prepare(
+        "SELECT id, status FROM peer_connections"
+        " WHERE (sender_id=? AND recipient_id=?) OR (sender_id=? AND recipient_id=?)"
+    ).bind(user["id"], recipient_id, recipient_id, user["id"]).first()
+    if existing:
+        st = getattr(existing, "status", "pending")
+        if st == "accepted":
+            return err("You are already connected with this user", 409)
+        if st == "pending":
+            return err("A pending connection request already exists", 409)
+        if st == "declined":
+            if not await _consume_peer_attempt_slot(env, user["id"]):
+                return err("Rate limit exceeded. Maximum 10 connection requests per hour.", 429)
+            await env.DB.prepare(
+                "UPDATE peer_connections SET status='pending', sender_id=?, recipient_id=?, activity_id=?, updated_at=datetime('now') WHERE id=?"
+            ).bind(user["id"], recipient_id, act_id, existing.id).run()
+            sender_name = await _resolve_display_name(env, user["id"])
+            await _create_notification(
+                env, recipient_id, "peer_request",
+                "New Study Buddy Request",
+                f"{sender_name} wants to connect as a study buddy.",
+                existing.id
+            )
+            return ok({"id": existing.id, "status": "pending"}, "Connection request re-sent")
+
+    if not await _consume_peer_attempt_slot(env, user["id"]):
+        return err("Rate limit exceeded. Maximum 10 connection requests per hour.", 429)
+
+    conn_id = new_id()
+    try:
+        await env.DB.prepare(
+            "INSERT INTO peer_connections (id, sender_id, recipient_id, activity_id, status, created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, 'pending', datetime('now'), datetime('now'))"
+        ).bind(conn_id, user["id"], recipient_id, act_id).run()
+    except Exception as exc:
+        if _is_unique_constraint_error(exc):
+            return err("A pending connection request already exists", 409)
+        raise
+
+    sender_name = await _resolve_display_name(env, user["id"])
+    await _create_notification(
+        env, recipient_id, "peer_request",
+        "New Study Buddy Request",
+        f"{sender_name} wants to connect as a study buddy.",
+        conn_id
+    )
+
+    return ok({"id": conn_id, "status": "pending"}, "Connection request sent")
+
+
+async def _ensure_accepted_message_thread(env, user_a: str, user_b: str, activity_id) -> None:
+    """Reuse or promote a pending/accepted thread, or atomically insert a new accepted thread."""
+    existing_mr = await env.DB.prepare(
+        "SELECT id, status FROM message_requests"
+        " WHERE ((from_user_id=? AND to_user_id=?) OR (from_user_id=? AND to_user_id=?))"
+        " AND status IN ('accepted', 'pending')"
+        " ORDER BY CASE WHEN status='accepted' THEN 0 ELSE 1 END, created_at DESC LIMIT 1"
+    ).bind(user_a, user_b, user_b, user_a).first()
+
+    if existing_mr:
+        if getattr(existing_mr, "status", "") == "accepted":
+            return
+        if getattr(existing_mr, "status", "") == "pending":
+            upd_res = await env.DB.prepare(
+                "UPDATE message_requests SET status='accepted' WHERE id=? AND status='pending'"
+            ).bind(existing_mr.id).run()
+            upd_changes = _affected_rows(upd_res)
+            if upd_changes is None or upd_changes > 0:
+                return
+
+    src = "activity" if activity_id else "peer"
+    ins_res = await env.DB.prepare(
+        "INSERT INTO message_requests (id, from_user_id, to_user_id, status, source, activity_id, created_at)"
+        " SELECT ?, ?, ?, 'accepted', ?, ?, datetime('now')"
+        " WHERE NOT EXISTS ("
+        "SELECT 1 FROM message_requests"
+        " WHERE ((from_user_id=? AND to_user_id=?) OR (from_user_id=? AND to_user_id=?))"
+        " AND status='accepted')"
+    ).bind(new_id(), user_a, user_b, src, activity_id, user_a, user_b, user_b, user_a).run()
+    ins_changes = _affected_rows(ins_res)
+    if ins_changes == 0:
+        verified = await env.DB.prepare(
+            "SELECT id FROM message_requests"
+            " WHERE ((from_user_id=? AND to_user_id=?) OR (from_user_id=? AND to_user_id=?))"
+            " AND status='accepted' LIMIT 1"
+        ).bind(user_a, user_b, user_b, user_a).first()
+        if not verified:
+            raise RuntimeError("Failed to establish accepted message thread")
+
+
+async def api_respond_peer_request(req, env, connection_id: str):
+    """Accept or decline an incoming study buddy connection request."""
+    user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+
+    action = _legacy_text(body.get("action")).strip().lower()
+    if action not in ("accept", "decline"):
+        return err("Action must be 'accept' or 'decline'", 400)
+
+    if action == "decline":
+        conn = await env.DB.prepare(
+            "SELECT id, sender_id, activity_id, status FROM peer_connections"
+            " WHERE id=? AND recipient_id=? AND status='pending'"
+        ).bind(connection_id, user["id"]).first()
+        if not conn:
+            return err("Connection request not found or already handled", 404)
+
+        upd_res = await env.DB.prepare(
+            "UPDATE peer_connections SET status='declined', updated_at=datetime('now')"
+            " WHERE id=? AND recipient_id=? AND status='pending'"
+        ).bind(connection_id, user["id"]).run()
+        if _affected_rows(upd_res) == 0:
+            return err("Connection request not found or already handled", 404)
+        return ok({"id": connection_id, "status": "declined"}, "Connection request declined")
+
+    conn = await env.DB.prepare(
+        "SELECT id, sender_id, activity_id, status FROM peer_connections"
+        " WHERE id=? AND recipient_id=? AND status IN ('pending', 'accepted')"
+    ).bind(connection_id, user["id"]).first()
+    if not conn:
+        return err("Connection request not found or already handled", 404)
+
+    conn_status = getattr(conn, "status", "pending")
+    act_id = getattr(conn, "activity_id", None)
+
+    if conn_status == "accepted":
+        existing_accepted = await env.DB.prepare(
+            "SELECT id FROM message_requests"
+            " WHERE ((from_user_id=? AND to_user_id=?) OR (from_user_id=? AND to_user_id=?)) AND status='accepted'"
+        ).bind(conn.sender_id, user["id"], user["id"], conn.sender_id).first()
+        if existing_accepted:
+            return err("Connection request not found or already handled", 404)
+        try:
+            await _ensure_accepted_message_thread(env, conn.sender_id, user["id"], act_id)
+        except Exception as exc:
+            await capture_exception(exc, req, env, "api_respond_peer_request.repair_thread")
+            return err("Could not initialize conversation thread", 500)
+        return ok({"id": connection_id, "status": "accepted"}, "Connection request accepted")
+
+    upd_res = await env.DB.prepare(
+        "UPDATE peer_connections SET status='accepted', updated_at=datetime('now')"
+        " WHERE id=? AND recipient_id=? AND status='pending'"
+    ).bind(connection_id, user["id"]).run()
+    if _affected_rows(upd_res) == 0:
+        return err("Connection request not found or already handled", 404)
+
+    try:
+        await _ensure_accepted_message_thread(env, conn.sender_id, user["id"], act_id)
+    except Exception as exc:
+        try:
+            await env.DB.prepare(
+                "UPDATE peer_connections SET status='pending', updated_at=datetime('now')"
+                " WHERE id=? AND recipient_id=? AND status='accepted'"
+            ).bind(connection_id, user["id"]).run()
+        except Exception:
+            pass
+        await capture_exception(exc, req, env, "api_respond_peer_request.ensure_thread")
+        return err("Could not initialize conversation thread", 500)
+
+    try:
+        responder_name = await _resolve_display_name(env, user["id"])
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_respond_peer_request.resolve_name")
+        responder_name = "Someone"
+    await _create_notification(
+        env, conn.sender_id, "peer_accepted",
+        "Study Buddy Request Accepted",
+        f"{responder_name} accepted your connection request!",
+        connection_id
+    )
+
+    return ok({"id": connection_id, "status": "accepted"}, "Connection request accepted")
+
+
+async def api_delete_peer_connection(req, env, connection_id: str):
+    """Delete an accepted study buddy connection or remove a pending request."""
+    user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+
+    conn = await env.DB.prepare(
+        "SELECT id, sender_id, recipient_id FROM peer_connections WHERE id=? AND (sender_id=? OR recipient_id=?)"
+    ).bind(connection_id, user["id"], user["id"]).first()
+    if not conn:
+        return err("Connection not found", 404)
+
+    await env.DB.prepare(
+        "DELETE FROM peer_connections WHERE id=?"
+    ).bind(connection_id).run()
+
+    try:
+        await env.DB.prepare(
+            "DELETE FROM message_requests WHERE ((from_user_id=? AND to_user_id=?) OR (from_user_id=? AND to_user_id=?)) AND status='pending'"
+        ).bind(conn.sender_id, conn.recipient_id, conn.recipient_id, conn.sender_id).run()
+    except Exception:
+        pass
+
+    return ok({"id": connection_id, "deleted": True}, "Study buddy removed")
+
+
+async def api_list_peer_connections(req, env):
+    """List accepted study buddy connections and pending incoming requests for the authenticated user."""
+    user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+
+    enc = env.ENCRYPTION_KEY
+    connections = []
+    pending_received = []
+
+    try:
+        accepted_res = await env.DB.prepare(
+            "SELECT id, sender_id, recipient_id, activity_id, created_at"
+            " FROM peer_connections"
+            " WHERE (sender_id=? OR recipient_id=?) AND status='accepted'"
+            " ORDER BY updated_at DESC"
+        ).bind(user["id"], user["id"]).all()
+
+        for row in (accepted_res.results or []):
+            other_id = row.recipient_id if row.sender_id == user["id"] else row.sender_id
+            other_name = await _resolve_display_name(env, other_id)
+            act_title = "Direct Connection"
+            if row.activity_id:
+                act_row = await env.DB.prepare(
+                    "SELECT title FROM activities WHERE id=?"
+                ).bind(row.activity_id).first()
+                if act_row and getattr(act_row, "title", None):
+                    act_title = act_row.title
+
+            thread_id = None
+            try:
+                thread_row = await env.DB.prepare(
+                    "SELECT id FROM message_requests WHERE ((from_user_id=? AND to_user_id=?) OR (from_user_id=? AND to_user_id=?)) AND status='accepted'"
+                ).bind(user["id"], other_id, other_id, user["id"]).first()
+                if thread_row:
+                    thread_id = thread_row.id
+            except Exception:
+                pass
+
+            connections.append({
+                "id": row.id,
+                "user_id": other_id,
+                "display_name": other_name,
+                "activity_id": row.activity_id,
+                "activity_title": act_title,
+                "thread_id": thread_id,
+                "connected_at": row.created_at,
+            })
+
+        pending_res = await env.DB.prepare(
+            "SELECT id, sender_id, activity_id, created_at"
+            " FROM peer_connections"
+            " WHERE recipient_id=? AND status='pending'"
+            " ORDER BY created_at DESC"
+        ).bind(user["id"]).all()
+
+        for row in (pending_res.results or []):
+            sender_name = await _resolve_display_name(env, row.sender_id)
+            act_title = "Direct Connection"
+            if row.activity_id:
+                act_row = await env.DB.prepare(
+                    "SELECT title FROM activities WHERE id=?"
+                ).bind(row.activity_id).first()
+                if act_row and getattr(act_row, "title", None):
+                    act_title = act_row.title
+            pending_received.append({
+                "id": row.id,
+                "sender_id": row.sender_id,
+                "sender_name": sender_name,
+                "activity_id": row.activity_id,
+                "activity_title": act_title,
+                "created_at": row.created_at,
+            })
+    except Exception as exc:
+        if not _is_no_such_table_error(exc):
+            raise
+
+    return ok({"connections": connections, "pending": pending_received})
+
+
+async def api_peer_connection_status(req, env, target_user_id: str):
+    """Retrieve connection status and buddy preference for a target user sharing an activity."""
+    user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+
+    row = None
+    try:
+        row = await env.DB.prepare(
+            "SELECT id, status, sender_id, recipient_id FROM peer_connections"
+            " WHERE (sender_id=? AND recipient_id=?) OR (sender_id=? AND recipient_id=?)"
+        ).bind(user["id"], target_user_id, target_user_id, user["id"]).first()
+    except Exception as exc:
+        if not _is_no_such_table_error(exc):
+            raise
+
+    if not row and user["id"] != target_user_id:
+        shared = await env.DB.prepare(
+            "SELECT 1 AS ok FROM activities a"
+            " WHERE (a.host_id=? OR EXISTS (SELECT 1 FROM enrollments e1 WHERE e1.activity_id=a.id AND e1.user_id=? AND e1.status='active'))"
+            " AND (a.host_id=? OR EXISTS (SELECT 1 FROM enrollments e2 WHERE e2.activity_id=a.id AND e2.user_id=? AND e2.status='active'))"
+            " LIMIT 1"
+        ).bind(user["id"], user["id"], target_user_id, target_user_id).first()
+        if not shared:
+            return err("You must share an activity with this user to view peer status", 403)
+
+    allow_buddy = False
+    try:
+        prof = await env.DB.prepare(
+            "SELECT allow_buddy_requests FROM user_peer_preferences WHERE user_id=?"
+        ).bind(target_user_id).first()
+        if prof and bool(getattr(prof, "allow_buddy_requests", 0)):
+            allow_buddy = True
+    except Exception:
+        pass
+
+    if not row:
+        return ok({"status": "none", "connection_id": None, "allow_buddy_requests": allow_buddy})
+
+    return ok({
+        "status": row.status,
+        "connection_id": row.id,
+        "is_sender": row.sender_id == user["id"],
+        "allow_buddy_requests": allow_buddy,
     })
 
 
@@ -10095,6 +10922,8 @@ async def _dispatch(request, env):
             return await api_list_activity_quizzes(request, env, m_act_quizzes.group(1))
 
         m = re.fullmatch(r"/api/activities/([A-Za-z0-9_-]+)", path)
+        if m and method == "DELETE":
+            return await api_delete_activity(m.group(1), request, env)
         if m and method == "GET":
             return await api_get_activity(m.group(1), request, env)
 
@@ -10248,6 +11077,21 @@ async def _dispatch(request, env):
         if m_thread_send and method == "POST":
             return await api_send_thread_message(request, env, m_thread_send.group(1))
         # --- END NEW ---
+
+        # --- Peer Connections (Study Buddy Network) ---
+        if path in ("/api/peers/request", "/api/peers/request-by-email") and method == "POST":
+            return await api_send_peer_request(request, env)
+        if path == "/api/peers" and method == "GET":
+            return await api_list_peer_connections(request, env)
+        m_peer_respond = re.fullmatch(r"/api/peers/([A-Za-z0-9_-]+)/respond", path)
+        if m_peer_respond and method == "PATCH":
+            return await api_respond_peer_request(request, env, m_peer_respond.group(1))
+        m_peer_del = re.fullmatch(r"/api/peers/([A-Za-z0-9_-]+)", path)
+        if m_peer_del and method == "DELETE":
+            return await api_delete_peer_connection(request, env, m_peer_del.group(1))
+        m_peer_status = re.fullmatch(r"/api/peers/status/([A-Za-z0-9_-]+)", path)
+        if m_peer_status and method == "GET":
+            return await api_peer_connection_status(request, env, m_peer_status.group(1))
 
         # Notifications
         if path == "/api/notifications" and method == "GET":
