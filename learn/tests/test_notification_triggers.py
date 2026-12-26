@@ -1,10 +1,12 @@
 """
-Tests for notification triggers on register/join/create_session.
+Tests for notification triggers on register/join/create_session, and session reminders.
 """
 
+import sqlite3
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
-from tests.helpers import load_worker, MockRow, MockDB, make_env, make_stmt, json_request
+from tests.helpers import load_worker, MockRow, MockDB, RecordingDB, make_env, make_stmt, json_request
 
 worker = load_worker()
 JWT = "test-jwt-secret"
@@ -89,3 +91,30 @@ class TestNotificationTriggers:
         assert resp.status == 200
         assert stmt_notif_insert.bind.return_value.run.called
         assert stmt_notif_insert.bind.call_args[0][1] == "user-2"
+
+
+class TestScheduledReminders:
+    async def test_query_excludes_cancelled_sessions(self):
+        db = RecordingDB([make_stmt(all_results=[])])
+        assert await worker.run_scheduled_reminders(make_env(db=db)) == {"sent": 0}
+        assert "s.status<>'cancelled'" in db.sql[0]
+
+        # Run the real query against a database upgraded by the real migration.
+        migration = Path(__file__).parent.parent / "migrations" / "0017_session_changes.sql"
+        con = sqlite3.connect(":memory:")
+        con.executescript("""
+            CREATE TABLE users (id TEXT, email TEXT, username TEXT);
+            CREATE TABLE activities (id TEXT, slug TEXT, title TEXT);
+            CREATE TABLE enrollments (activity_id TEXT, user_id TEXT, status TEXT);
+            CREATE TABLE sessions (id TEXT, activity_id TEXT, title TEXT, start_time TEXT);
+            INSERT INTO users VALUES ('user-1', '', '');
+            INSERT INTO activities VALUES ('act-1', 'act', 'Activity');
+            INSERT INTO enrollments VALUES ('act-1', 'user-1', 'active');
+            INSERT INTO sessions SELECT value, 'act-1', value, datetime('now', '+2 hours')
+              FROM (SELECT 'scheduled' AS value UNION SELECT 'rescheduled' UNION SELECT 'cancelled');
+        """)
+        con.executescript(migration.read_text(encoding="utf-8"))
+        con.execute("UPDATE sessions SET status=id WHERE id<>'scheduled'")
+        found = {row[0] for row in con.execute(db.sql[0])}
+        con.close()
+        assert found == {"scheduled", "rescheduled"}

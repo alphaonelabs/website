@@ -220,6 +220,7 @@
                                     class="w-full px-3 py-2.5 border border-gray-300 dark:border-gray-600 rounded-lg focus:outline-none focus:ring-2 focus:ring-red-500 dark:bg-gray-700 dark:text-white text-sm" />
                             </div>
                         </div>
+                        <p id="s-timezone" class="text-xs text-gray-500 dark:text-gray-400"></p>
 
                         <div>
                             <label class="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">
@@ -266,6 +267,7 @@
 
         </div>
     </main>
+<script src="/js/session-time.js"></script>
 <script>
       const API = '';
 const token = localStorage.getItem('edu_token');
@@ -483,11 +485,16 @@ document.getElementById('form-session').addEventListener('submit', async e => {
         return;
     }
 
+    const startTime = SessionTime.toUtc(document.getElementById('s-start').value);
+    const endTime = SessionTime.toUtc(document.getElementById('s-end').value);
+    if (startTime && endTime && endTime <= startTime) {
+        showMsg('ses-err', 'End time must be after start time', true);
+        return;
+    }
+
     const btn = e.target.querySelector('button[type=submit]');
     btn.textContent = 'Adding...';
     btn.disabled = true;
-
-    const fmt = v => v ? v.replace('T', ' ') : '';
 
     try {
         const res = await fetch(`${API}/api/sessions`, {
@@ -500,8 +507,8 @@ document.getElementById('form-session').addEventListener('submit', async e => {
                 activity_id: actId,
                 title: document.getElementById('s-title').value.trim(),
                 description: document.getElementById('s-desc').value.trim(),
-                start_time: fmt(document.getElementById('s-start').value),
-                end_time: fmt(document.getElementById('s-end').value),
+                start_time: startTime,
+                end_time: endTime,
                 location: document.getElementById('s-location').value.trim()
             })
         });
@@ -526,6 +533,7 @@ document.getElementById('form-session').addEventListener('submit', async e => {
 
 // Initialize on page load
 document.addEventListener('DOMContentLoaded', () => {
+    document.getElementById('s-timezone').textContent = `Times are in your time zone (${SessionTime.zoneName()})`;
     loadHostedActivities();
 });
     </script>

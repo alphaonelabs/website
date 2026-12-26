@@ -19,6 +19,15 @@
   .ad-prose p { color: var(--a1-text); line-height: 1.65; }
   .ad-session-meta { display: flex; align-items: center; gap: 6px; margin-top: 6px; font-size: 12px; color: var(--a1-text-muted); }
   .ad-joined { display: inline-flex; align-items: center; gap: 8px; font: 800 13px/1 var(--a1-font-body, sans-serif); text-transform: uppercase; letter-spacing: .04em; }
+  .ad-session-reason { overflow-wrap: anywhere; white-space: pre-line; }
+  .ad-dialog { width: min(580px, calc(100vw - 24px)); max-height: calc(100dvh - 24px); margin: auto; padding: 20px; overflow-y: auto; border: 1px solid var(--a1-border-strong); border-radius: 6px; background: var(--a1-bg); color: var(--a1-text); }
+  .ad-dialog::backdrop { background: rgba(0, 0, 0, .6); }
+  html.dark .ad-dialog { color-scheme: dark; }
+  .ad-dialog label { font-size: 14px; font-weight: 700; }
+  .ad-dialog label:not(.flex) { display: block; margin-bottom: 6px; }
+  .ad-dialog .a1-input { min-width: 0; }
+  .ad-dialog input[type="datetime-local"] { padding: 0 10px; }
+  .ad-dialog textarea.a1-input { padding: 10px 14px; resize: vertical; }
 </style>
 {% endblock %}
 {% block content %}
@@ -77,6 +86,7 @@
             <h2 class="a1s-h3">Activity sessions</h2>
             <span id="sessions-count" class="a1-tag"></span>
           </div>
+          <p id="sessions-status" role="status" tabindex="-1" class="px-5 text-sm font-bold m-0"></p>
           <ul id="sessions-list" class="a1s-list max-h-[60vh] overflow-y-auto">
             <li class="px-5 py-4 text-sm a1s-muted flex items-center gap-2">
               <i class="fas fa-spinner fa-spin" aria-hidden="true"></i>Loading sessions...
@@ -184,7 +194,63 @@
       </div>
     </div>
   </section>
+
+  <dialog id="edit-session-dialog" class="ad-dialog" aria-labelledby="edit-session-heading">
+    <form id="edit-session-form" class="space-y-4">
+      <h2 id="edit-session-heading" class="a1s-h2 m-0">Edit session</h2>
+      <div>
+        <label for="edit-session-title">Title</label>
+        <input id="edit-session-title" name="title" type="text" class="a1-input" maxlength="200" required>
+      </div>
+      <div>
+        <label for="edit-session-description">Description</label>
+        <textarea id="edit-session-description" name="description" class="a1-input" rows="3" maxlength="5000"></textarea>
+      </div>
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <div>
+          <label for="edit-session-start">Start time</label>
+          <input id="edit-session-start" name="start_time" type="datetime-local" step="any" class="a1-input">
+        </div>
+        <div>
+          <label for="edit-session-end">End time</label>
+          <input id="edit-session-end" name="end_time" type="datetime-local" step="any" class="a1-input">
+        </div>
+      </div>
+      <div>
+        <label for="edit-session-location">Location</label>
+        <input id="edit-session-location" name="location" type="text" class="a1-input" maxlength="500">
+      </div>
+      <p class="text-sm a1s-muted m-0">Learners are told when the time or location changes.</p>
+      <p data-dialog-error role="alert" class="hidden text-sm text-red-600 dark:text-red-400 m-0"></p>
+      <div class="flex flex-wrap justify-end gap-3">
+        <button type="button" data-dialog-close class="a1-btn">Close</button>
+        <button type="submit" class="a1-btn a1-btn--primary">Save changes</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="cancel-session-dialog" class="ad-dialog" aria-labelledby="cancel-session-heading" aria-describedby="cancel-session-warning">
+    <form id="cancel-session-form" class="space-y-4">
+      <h2 id="cancel-session-heading" class="a1s-h2 m-0">Cancel session</h2>
+      <p id="cancel-session-name" class="font-bold m-0" style="overflow-wrap: anywhere"></p>
+      <p id="cancel-session-warning" class="a1s-callout text-sm m-0"><strong>This can't be undone.</strong> Learners will be told that the session is cancelled.</p>
+      <div>
+        <label for="cancel-session-reason">Reason (optional, shared with learners)</label>
+        <textarea id="cancel-session-reason" name="reason" class="a1-input" rows="3" maxlength="500"></textarea>
+      </div>
+      <label for="cancel-session-hide" class="flex items-center gap-3">
+        <input id="cancel-session-hide" name="hide" type="checkbox" class="w-5 h-5 shrink-0">
+        Hide this session from learners
+      </label>
+      <p data-dialog-error role="alert" class="hidden text-sm text-red-600 dark:text-red-400 m-0"></p>
+      <div class="flex flex-wrap justify-end gap-3">
+        <button type="button" data-dialog-close class="a1-btn">Keep session</button>
+        <button type="submit" class="a1-btn a1-btn--dark">Cancel session</button>
+      </div>
+    </form>
+  </dialog>
 </main>
+<script src="/js/session-time.js"></script>
 <script>
   const API = '';
   const token = localStorage.getItem('edu_token');
@@ -321,7 +387,7 @@
     setText('crumb-title', displayTitle);
     setText('act-title', displayTitle);
     setText('act-description', a.description || '');
-    setText('act-meta', 'by ' + (a.host_name || 'Alpha One Labs') + ' · ' + Number(a.participant_count || 0) + ' participants · ' + data.sessions.length + ' sessions' + (a.status === 'waitlist' && Number(a.interest_count || 0) > 0 ? ' · ' + Number(a.interest_count || 0) + ' interested' : ''));
+    setText('act-meta', 'by ' + (a.host_name || 'Alpha One Labs') + ' · ' + Number(a.participant_count || 0) + ' participants · ' + activeSessions(data).length + ' sessions' + (a.status === 'waitlist' && Number(a.interest_count || 0) > 0 ? ' · ' + Number(a.interest_count || 0) + ' interested' : ''));
     renderStatus(a);
 
     ['act-main-image', 'act-main-image-mobile'].forEach((id, idx) => {
@@ -394,15 +460,14 @@
 
   function formatGoogleCalendarUrl(title, startStr, endStr, details, location) {
     function toGCalDate(s) {
-      if (!s) return '';
-      const d = new Date(s);
-      if (isNaN(d.getTime())) return '';
+      const d = SessionTime.parse(s);
+      if (!d) return '';
       return d.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
     }
     const start = toGCalDate(startStr);
     let end = toGCalDate(endStr);
     if (!end && start) {
-      const d = new Date(startStr);
+      const d = SessionTime.parse(startStr);
       d.setHours(d.getHours() + 1);
       end = d.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
     }
@@ -417,55 +482,196 @@
     return `https://calendar.google.com/calendar/render?${params.toString()}`;
   }
 
+  function activeSessions(data) {
+    return data.sessions.filter(s => s.status !== 'cancelled');
+  }
+
   function renderSessions(data) {
+    const activity = data.activity;
+    const active = activeSessions(data);
     const sessCard = document.getElementById('sessions-card');
     const ul = document.getElementById('sessions-list');
-    document.getElementById('sessions-count').textContent = data.sessions.length + (data.sessions.length === 1 ? ' session' : ' sessions');
+    document.getElementById('sessions-count').textContent = active.length + (active.length === 1 ? ' session' : ' sessions');
     if (!data.sessions.length) {
       sessCard.classList.add('hidden');
       return;
     }
     sessCard.classList.remove('hidden');
 
-    const icsUrl = `/api/activities/${encodeURIComponent(data.slug || data.id)}/calendar.ics` + (token ? `?token=${encodeURIComponent(token)}` : '');
+    const icsUrl = `/api/activities/${encodeURIComponent(activity.slug || activity.id)}/calendar.ics` + (token ? `?token=${encodeURIComponent(token)}` : '');
     const icsBtn = document.getElementById('btn-export-ics');
     if (icsBtn) {
       icsBtn.href = icsUrl;
     }
 
-    const firstSession = data.sessions[0];
+    const firstSession = active[0];
     const gcalBtn = document.getElementById('btn-google-calendar');
-    if (gcalBtn && firstSession) {
-      const gcalTitle = `${data.title || 'Activity'} - ${firstSession.title || 'Session'}`;
-      const gcalDetails = `${data.description ? data.description.slice(0, 300) : ''}\n\nView on Alpha One Labs: ${window.location.origin}/activity/${encodeURIComponent(data.slug || data.id)}`;
+    gcalBtn.classList.toggle('hidden', !firstSession);
+    if (firstSession) {
+      const gcalTitle = `${activity.title || 'Activity'} - ${firstSession.title || 'Session'}`;
+      const gcalDetails = `${activity.description ? activity.description.slice(0, 300) : ''}\n\nView on Alpha One Labs: ${window.location.origin}/activity/${encodeURIComponent(activity.slug || activity.id)}`;
       const gcalLoc = firstSession.location || 'Alpha One Labs';
       gcalBtn.href = formatGoogleCalendarUrl(gcalTitle, firstSession.start_time, firstSession.end_time, gcalDetails, gcalLoc);
     }
 
     ul.innerHTML = data.sessions.map(s => {
       const locked = !data.is_enrolled && !data.is_host;
-      const sessionGcalUrl = s.start_time ? formatGoogleCalendarUrl(
-        `${data.title || 'Activity'} - ${s.title || 'Session'}`,
+      const cancelled = s.status === 'cancelled';
+      const sessionGcalUrl = s.start_time && !cancelled ? formatGoogleCalendarUrl(
+        `${activity.title || 'Activity'} - ${s.title || 'Session'}`,
         s.start_time,
         s.end_time,
-        `${s.description || (data.description ? data.description.slice(0, 200) : '')}\n\n${window.location.origin}/activity/${encodeURIComponent(data.slug || data.id)}`,
+        `${s.description || (activity.description ? activity.description.slice(0, 200) : '')}\n\n${window.location.origin}/activity/${encodeURIComponent(activity.slug || activity.id)}`,
         locked ? '' : (s.location || '')
       ) : '';
+
+      const labels =
+        (cancelled ? '<span class="a1-tag">Cancelled</span>' : '') +
+        (s.status === 'rescheduled' ? '<span class="a1-tag a1-tag--gold">Rescheduled</span>' : '') +
+        (s.hidden ? '<span class="a1-tag">Hidden from learners</span>' : '');
+      const buttonName = esc(s.title || 'Session');
 
       return '<li class="px-5 py-4">' +
         '<div class="flex items-start justify-between gap-3">' +
           '<div class="min-w-0 flex-1">' +
             '<p class="font-extrabold text-sm m-0">' + esc(s.title || 'Session') + '</p>' +
-            (s.start_time ? '<p class="ad-session-meta"><i class="far fa-clock" aria-hidden="true"></i>' + esc(s.start_time) + (s.end_time ? ' - ' + esc(s.end_time) : '') + '</p>' : '') +
+            (labels ? '<div class="flex flex-wrap gap-2 mt-2">' + labels + '</div>' : '') +
+            (s.cancel_reason ? '<p class="ad-session-meta ad-session-reason">Reason: ' + esc(s.cancel_reason) + '</p>' : '') +
+            (s.start_time ? '<p class="ad-session-meta"><i class="far fa-clock" aria-hidden="true"></i>' + esc(SessionTime.format(s.start_time, s.end_time)) + '</p>' : '') +
             (locked ? '<p class="ad-session-meta"><i class="fas fa-lock" aria-hidden="true"></i>Join to see location and details</p>' :
               (s.location ? '<p class="ad-session-meta"><i class="fas fa-location-dot" aria-hidden="true"></i>' + esc(s.location) + '</p>' : '') +
               (s.description ? '<p class="ad-session-meta">' + esc(s.description) + '</p>' : '')) +
           '</div>' +
           (sessionGcalUrl ? '<a href="' + esc(sessionGcalUrl) + '" target="_blank" rel="noopener noreferrer" class="a1-btn a1-btn--sm shrink-0" style="min-height:32px" title="Add this session to Google Calendar"><i class="fab fa-google" aria-hidden="true"></i><span>Add</span></a>' : '') +
         '</div>' +
+        (data.is_host && !cancelled ? '<div class="flex flex-wrap gap-2 mt-3">' +
+          '<button type="button" class="a1-btn a1-btn--sm" data-session-action="edit" data-session-id="' + esc(s.id) + '" aria-label="Edit ' + buttonName + '">Edit</button>' +
+          '<button type="button" class="a1-btn a1-btn--sm" data-session-action="cancel" data-session-id="' + esc(s.id) + '" aria-label="Cancel ' + buttonName + '">Cancel</button>' +
+        '</div>' : '') +
         '</li>';
     }).join('');
   }
+
+  // --- Host controls: edit and cancel a session ---
+  const editDialog = document.getElementById('edit-session-dialog');
+  const editForm = document.getElementById('edit-session-form');
+  const cancelDialog = document.getElementById('cancel-session-dialog');
+  const cancelForm = document.getElementById('cancel-session-form');
+  let dialogSession = null;
+  let editInitial = {};
+  let dialogSaving = false;
+
+  function showDialogError(dialog, message) {
+    const el = dialog.querySelector('[data-dialog-error]');
+    el.textContent = message;
+    el.classList.toggle('hidden', !message);
+  }
+
+  function openEditDialog(session) {
+    const fields = editForm.elements;
+    fields.title.value = session.title || '';
+    fields.description.value = session.description || '';
+    fields.location.value = session.location || '';
+    fields.start_time.value = SessionTime.toLocalInput(session.start_time);
+    fields.end_time.value = SessionTime.toLocalInput(session.end_time);
+    // Read back what the inputs hold: browsers normalise times and line breaks.
+    editInitial = {};
+    ['title', 'description', 'start_time', 'end_time', 'location'].forEach(name => { editInitial[name] = fields[name].value; });
+    showDialogError(editDialog, '');
+    editDialog.showModal();
+  }
+
+  function openCancelDialog(session) {
+    cancelForm.reset();
+    setText('cancel-session-name', session.title || 'Session');
+    showDialogError(cancelDialog, '');
+    cancelDialog.showModal();
+  }
+
+  function editedSessionFields() {
+    const changes = {};
+    Object.keys(editInitial).forEach(name => {
+      const value = editForm.elements[name].value;
+      if (value === editInitial[name]) return;
+      changes[name] = value.trim();
+    });
+    // The server compares start and end, so send both in UTC when either changed.
+    if ('start_time' in changes || 'end_time' in changes) {
+      ['start_time', 'end_time'].forEach(name => {
+        const value = editForm.elements[name].value;
+        const stored = dialogSession[name] || '';
+        const changed = name in changes;
+        if (!changed && stored && !value) return; // a stored value the input cannot show: leave it alone
+        changes[name] = changed || SessionTime.isLegacy(stored) ? SessionTime.toUtc(value) : stored;
+      });
+    }
+    return changes;
+  }
+
+  async function saveSession(dialog, method, path, payload, doneMessage) {
+    const submit = dialog.querySelector('button[type="submit"]');
+    const label = submit.textContent;
+    dialogSaving = true;
+    submit.disabled = true;
+    submit.textContent = 'Saving...';
+    showDialogError(dialog, '');
+    try {
+      const res = await fetch('/api/sessions/' + encodeURIComponent(dialogSession.id) + path, {
+        method,
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+        body: JSON.stringify(payload)
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body.error || 'Could not save the session. Please try again.');
+      dialog.close();
+      await loadActivityDetail();
+      const status = document.getElementById('sessions-status');
+      status.textContent = doneMessage;
+      status.classList.add('pt-4');
+      status.focus();
+    } catch (err) {
+      if (!dialog.open) dialog.showModal(); // Chrome lets a second Escape close it while saving
+      showDialogError(dialog, err instanceof TypeError ? 'Could not reach the server. Please try again.' : err.message);
+    } finally {
+      dialogSaving = false;
+      submit.disabled = false;
+      submit.textContent = label;
+    }
+  }
+
+  document.getElementById('sessions-list').addEventListener('click', e => {
+    const button = e.target.closest('[data-session-action]');
+    if (!button || !currentActivityData) return;
+    dialogSession = currentActivityData.sessions.find(s => s.id === button.dataset.sessionId);
+    if (!dialogSession) return;
+    if (button.dataset.sessionAction === 'edit') openEditDialog(dialogSession);
+    else openCancelDialog(dialogSession);
+  });
+
+  [editDialog, cancelDialog].forEach(dialog => {
+    dialog.querySelector('[data-dialog-close]').addEventListener('click', () => { if (!dialogSaving) dialog.close(); });
+    dialog.addEventListener('cancel', e => { if (dialogSaving) e.preventDefault(); }); // Escape key
+  });
+
+  editForm.addEventListener('submit', e => {
+    e.preventDefault();
+    if (dialogSaving) return;
+    const changes = editedSessionFields();
+    if (!Object.keys(changes).length) {
+      showDialogError(editDialog, 'Nothing has changed yet.');
+      return;
+    }
+    saveSession(editDialog, 'PATCH', '', changes, 'Session updated.');
+  });
+
+  cancelForm.addEventListener('submit', e => {
+    e.preventDefault();
+    if (dialogSaving) return;
+    saveSession(cancelDialog, 'POST', '/cancel', {
+      reason: cancelForm.elements.reason.value.trim(),
+      hide: cancelForm.elements.hide.checked
+    }, 'Session cancelled.');
+  });
 
   function resetCertificateSection() {
     const card = document.getElementById('certificate-card');
