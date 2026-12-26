@@ -3729,6 +3729,7 @@ async def api_delete_account(req, env):
             "DELETE FROM activity_checkout_sessions WHERE user_id=?",
             "DELETE FROM feedback_messages WHERE user_id=?",
             "DELETE FROM user_profiles WHERE user_id=?",
+            "DELETE FROM feature_suggestion_votes WHERE user_id=?",
         ]
         for sql in cleanup_sql:
             try:
@@ -9920,6 +9921,148 @@ async def api_classroom_breakouts(req, env, room_id: str):
         await capture_exception(exc, req, env, "api_classroom_breakouts")
         return err("Failed to retrieve breakouts", 500)
 
+FEATURE_CATEGORIES = ("learning", "classroom", "community", "accessibility", "platform", "other")
+FEATURE_STATUSES = ("open", "under_consideration", "planned", "completed", "rejected")
+
+
+async def _is_feature_admin(env, user) -> bool:
+    if not user:
+        return False
+    row = await env.DB.prepare("SELECT role,is_staff FROM users WHERE id=?").bind(user["id"]).first()
+    if not row:
+        return False
+    if row.is_staff:
+        return True
+    return await decrypt_aes(row.role or "", env.ENCRYPTION_KEY) == "admin"
+
+
+def _validate_feature(body):
+    title = str(body.get("title") or "").strip()
+    description = str(body.get("description") or "").strip()
+    category = str(body.get("category") or "").strip()
+    if not 5 <= len(title) <= 120:
+        return None, "Title must be 5-120 characters"
+    if not 10 <= len(description) <= 2000:
+        return None, "Description must be 10-2000 characters"
+    if category not in FEATURE_CATEGORIES:
+        return None, "Choose a valid category"
+    return (title, description, category), None
+
+
+async def api_list_feature_suggestions(req, env):
+    user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+    params = parse_qs(urlparse(req.url).query)
+    clauses, binds = [], [user["id"] if user else ""]
+    for col, allowed in (("category", FEATURE_CATEGORIES), ("status", FEATURE_STATUSES)):
+        value = (params.get(col) or [""])[0]
+        if value:
+            if value not in allowed:
+                return err(f"Invalid {col}")
+            clauses.append(f"s.{col}=?")
+            binds.append(value)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    newest = (params.get("sort") or [""])[0] == "newest"
+    order = "s.created_at DESC" if newest else "vote_count DESC, s.created_at DESC"
+    res = await env.DB.prepare(
+        "SELECT s.id,s.user_id,s.title,s.description,s.category,s.status,s.created_at,"
+        " COUNT(v.user_id) AS vote_count, COALESCE(MAX(v.user_id=?),0) AS has_voted"
+        " FROM feature_suggestions s"
+        " LEFT JOIN feature_suggestion_votes v ON v.feature_id=s.id"
+        + where + " GROUP BY s.id ORDER BY " + order + " LIMIT 200"
+    ).bind(*binds).all()
+    admin = await _is_feature_admin(env, user)
+    items = []
+    for r in res.results or []:
+        owner = bool(user and r.user_id == user["id"])
+        items.append({
+            "id": r.id, "title": r.title, "description": r.description,
+            "category": r.category, "status": r.status, "created_at": r.created_at,
+            "vote_count": int(r.vote_count), "has_voted": bool(r.has_voted),
+            "can_modify": admin or (owner and r.status == "open"),
+        })
+    return json_resp({"suggestions": items, "is_admin": admin})
+
+
+async def api_create_feature_suggestion(req, env):
+    user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+    limited = _check_auth_rate_limit(req, env, "feature_create")
+    if limited:
+        return limited
+    body, bad = await parse_json_object(req)
+    if bad:
+        return bad
+    values, problem = _validate_feature(body)
+    if problem:
+        return err(problem)
+    feature_id = new_id()
+    await env.DB.prepare(
+        "INSERT INTO feature_suggestions (id,user_id,title,description,category) VALUES (?,?,?,?,?)"
+    ).bind(feature_id, user["id"], *values).run()
+    return ok({"id": feature_id}, "Suggestion submitted")
+
+
+async def api_feature_suggestion_item(req, env, feature_id: str):
+    user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+    row = await env.DB.prepare("SELECT * FROM feature_suggestions WHERE id=?").bind(feature_id).first()
+    if not row:
+        return err("Suggestion not found", 404)
+    admin = await _is_feature_admin(env, user)
+    can_modify = admin or (row.user_id == user["id"] and row.status == "open")
+
+    if req.method.upper() == "DELETE":
+        if not can_modify:
+            return err("You cannot delete this suggestion", 403)
+        await env.DB.batch([
+            env.DB.prepare("DELETE FROM feature_suggestion_votes WHERE feature_id=?").bind(feature_id),
+            env.DB.prepare("DELETE FROM feature_suggestions WHERE id=?").bind(feature_id),
+        ])
+        return ok(None, "Suggestion deleted")
+
+    body, bad = await parse_json_object(req)
+    if bad:
+        return bad
+    edits = any(k in body for k in ("title", "description", "category"))
+    if "status" in body:
+        if not admin:
+            return err("Only administrators can change the status", 403)
+        if body["status"] not in FEATURE_STATUSES:
+            return err("Invalid status")
+    elif not edits:
+        return err("Nothing to update")
+    if edits and not can_modify:
+        return err("You cannot edit this suggestion", 403)
+    merged = {k: body.get(k, getattr(row, k)) for k in ("title", "description", "category")}
+    values, problem = _validate_feature(merged)
+    if problem:
+        return err(problem)
+    await env.DB.prepare(
+        "UPDATE feature_suggestions SET title=?,description=?,category=?,status=? WHERE id=?"
+    ).bind(*values, body.get("status", row.status), feature_id).run()
+    return ok(None, "Suggestion updated")
+
+
+async def api_feature_suggestion_vote(req, env, feature_id: str):
+    user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+    if not await env.DB.prepare("SELECT id FROM feature_suggestions WHERE id=?").bind(feature_id).first():
+        return err("Suggestion not found", 404)
+    voting = req.method.upper() == "POST"
+    sql = (
+        "INSERT OR IGNORE INTO feature_suggestion_votes (feature_id,user_id) VALUES (?,?)"
+        if voting else
+        "DELETE FROM feature_suggestion_votes WHERE feature_id=? AND user_id=?"
+    )
+    await env.DB.prepare(sql).bind(feature_id, user["id"]).run()
+    count = await env.DB.prepare(
+        "SELECT COUNT(*) AS cnt FROM feature_suggestion_votes WHERE feature_id=?"
+    ).bind(feature_id).first()
+    return ok({"vote_count": count.cnt, "has_voted": voting})
+
 
 # ---------------------------------------------------------------------------
 # Main dispatcher
@@ -10199,6 +10342,16 @@ async def _dispatch(request, env):
 
         if path in ("/api/features", "/api/legacy-features") and method == "GET":
             return await api_features(request, env)
+        if path == "/api/feature-suggestions" and method == "GET":
+            return await api_list_feature_suggestions(request, env)
+        if path == "/api/feature-suggestions" and method == "POST":
+            return await api_create_feature_suggestion(request, env)
+        m_vote = re.fullmatch(r"/api/feature-suggestions/([A-Za-z0-9_-]+)/vote", path)
+        if m_vote and method in ("POST", "DELETE"):
+            return await api_feature_suggestion_vote(request, env, m_vote.group(1))
+        m_feature = re.fullmatch(r"/api/feature-suggestions/([A-Za-z0-9_-]+)", path)
+        if m_feature and method in ("PATCH", "DELETE"):
+            return await api_feature_suggestion_item(request, env, m_feature.group(1))
 
         if path == "/api/donations/checkout" and method == "POST":
             return await api_create_donation_checkout(request, env)
