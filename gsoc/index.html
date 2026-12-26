@@ -54,6 +54,7 @@
     .tabs button { border: 0; border-left: 1px solid var(--a1-border-strong); background: var(--a1-bg); color: var(--a1-text); font: 900 1.3rem/1 var(--a1-font-display); padding: 10px 22px; cursor: pointer; }
     .tabs button:first-child { border-left: 0; }
     .tabs button[aria-selected="true"] { background: var(--a1-accent-fill); color: var(--a1-on-accent); }
+    .tabs button:focus-visible { outline: 2px solid currentColor; outline-offset: -4px; }
     .tabs button .live { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: currentColor; margin-right: 8px; vertical-align: 3px; }
     .search { position: relative; flex: 1 1 240px; max-width: 340px; }
     .search svg { position: absolute; left: 13px; top: 50%; translate: 0 -50%; width: 18px; height: 18px; fill: none; stroke: var(--a1-text-muted); stroke-width: 2; }
@@ -205,14 +206,14 @@
       <div class="a1-section__top"><h2 id="lb-title" class="a1-section__title">Top contributors</h2><a class="a1-link-more" href="https://github.com/alphaonelabs/website/pulls?q=is%3Apr+is%3Amerged">All merged PRs ↗</a></div>
       <div class="lb-bar">
         <div class="tabs" role="tablist" aria-label="Season">
-          <button role="tab" id="tab-2027" data-season="2027" aria-selected="true" aria-controls="lb-panel"><span class="live" aria-hidden="true"></span>2027</button>
-          <button role="tab" id="tab-2026" data-season="2026" aria-selected="false" aria-controls="lb-panel">2026</button>
-          <button role="tab" id="tab-2025" data-season="2025" aria-selected="false" aria-controls="lb-panel">2025</button>
+          <button type="button" role="tab" id="tab-2027" data-season="2027" aria-selected="true" aria-controls="lb-panel"><span class="live" aria-hidden="true"></span>2027</button>
+          <button type="button" role="tab" id="tab-2026" data-season="2026" aria-selected="false" aria-controls="lb-panel" tabindex="-1">2026</button>
+          <button type="button" role="tab" id="tab-2025" data-season="2025" aria-selected="false" aria-controls="lb-panel" tabindex="-1">2025</button>
         </div>
         <label class="search"><span class="sr-only">Find a contributor</span><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><input class="a1-input" type="search" id="lb-search" placeholder="Find a contributor…" autocomplete="off"></label>
       </div>
       <p class="season-meta" id="lb-meta" aria-live="polite"></p>
-      <div id="lb-panel" role="tabpanel" aria-labelledby="tab-2027">
+      <div id="lb-panel" role="tabpanel" aria-labelledby="tab-2027" tabindex="0">
         <div class="podium" id="lb-podium"></div>
         <div class="list" id="lb-list"><div class="empty">Loading contributors…</div></div>
       </div>
@@ -283,7 +284,8 @@
       const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
       const fmt = (d) => new Date(d).toLocaleDateString("en", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
       const PAGE = 25;
-      let data = null, season = "2027", shown = PAGE;
+      const tabs = [...document.querySelectorAll('.tabs [role="tab"]')];
+      let data = null, season = null, shown = PAGE;
 
       const avatar = (c, size) => `${c.avatar_url}${c.avatar_url.includes("?") ? "&" : "?"}s=${size * 2}`;
       const chips = (c) => `<span class="a1-badge a1-badge--gold" title="Merged">${c.merged_pr_count} merged</span>`
@@ -291,7 +293,8 @@
         + (c.closed_pr_count ? `<span class="a1-badge" title="Closed without merging">${c.closed_pr_count} closed</span>` : "");
 
       function render() {
-        const s = data && data.seasons[season];
+        if (!data) return;
+        const s = data.seasons[season];
         const q = el("lb-search").value.trim().toLowerCase();
         const podium = el("lb-podium"), list = el("lb-list");
         if (!s) {
@@ -331,29 +334,58 @@
         const more = rest.length > shown ? `<button class="more" type="button" id="lb-more">Show ${Math.min(PAGE, rest.length - shown)} more</button>` : "";
         list.innerHTML = rows + more;
         const btn = el("lb-more");
-        if (btn) btn.addEventListener("click", () => { shown += PAGE; render(); });
+        if (btn) btn.addEventListener("click", () => {
+          const firstNewRow = shown;
+          shown += PAGE;
+          render();
+          list.querySelectorAll(".row .name")[firstNewRow]?.focus();
+        });
       }
 
-      document.querySelectorAll(".tabs button").forEach((b) => b.addEventListener("click", () => {
-        season = b.dataset.season; shown = PAGE;
-        document.querySelectorAll(".tabs button").forEach((x) => x.setAttribute("aria-selected", String(x === b)));
-        el("lb-panel").setAttribute("aria-labelledby", b.id);
+      function selectSeason(tab) {
+        season = tab.dataset.season;
+        shown = PAGE;
+        tabs.forEach((item) => {
+          const selected = item === tab;
+          item.setAttribute("aria-selected", String(selected));
+          item.tabIndex = selected ? 0 : -1;
+        });
+        el("lb-panel").setAttribute("aria-labelledby", tab.id);
         render();
-      }));
+      }
+
+      tabs.forEach((tab, index) => {
+        tab.addEventListener("click", () => selectSeason(tab));
+        tab.addEventListener("keydown", (event) => {
+          let nextIndex;
+          switch (event.key) {
+            case "ArrowLeft": nextIndex = (index + tabs.length - 1) % tabs.length; break;
+            case "ArrowRight": nextIndex = (index + 1) % tabs.length; break;
+            case "Home": nextIndex = 0; break;
+            case "End": nextIndex = tabs.length - 1; break;
+            default: return;
+          }
+          event.preventDefault();
+          const next = tabs[nextIndex];
+          selectSeason(next);
+          next.focus();
+        });
+      });
       el("lb-search").addEventListener("input", () => { shown = PAGE; render(); });
 
       fetch(`./data/leaderboard.json?t=${Date.now()}`, { cache: "no-store" })
         .then((r) => r.json())
         .then((json) => {
           data = json;
-          season = json.current || "2027";
-          const cur = json.seasons[season];
+          const currentTab = tabs.find((tab) => tab.dataset.season === json.current) || tabs[0];
+          const cur = json.seasons[currentTab.dataset.season];
           if (cur) {
             const people = cur.contributors.filter((c) => c.merged_pr_count > 0 || c.total_pr_count > 0);
             document.querySelector('[data-stat="contributors"]').textContent = people.length;
             document.querySelector('[data-stat="merged"]').textContent = people.reduce((n, c) => n + c.merged_pr_count, 0);
           }
-          render();
+          if (season) render();
+          else selectSeason(currentTab);
         })
         .catch(() => { el("lb-list").innerHTML = '<div class="empty">Couldn\'t load the leaderboard. Try refreshing.</div>'; });
     })();
