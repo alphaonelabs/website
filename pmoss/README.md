@@ -281,9 +281,37 @@ sign-in requires valid credentials from the local OAuth app.
 
 ### Local webhook testing
 
-The local OAuth steps above do not require a webhook. Signed webhook delivery
-is not covered by this walkthrough; setting `GITHUB_WEBHOOK_SECRET` alone does
-not validate end-to-end delivery.
+The local OAuth steps above do not require a webhook. To test real GitHub
+webhook deliveries locally:
+
+1. Set `GITHUB_WEBHOOK_SECRET` in `.dev.vars` to a random local-only secret,
+   and start `wrangler dev` as described above.
+2. [Install cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/),
+   then start an HTTPS tunnel to the running Worker in another terminal:
+
+   ```bash
+   cloudflared tunnel --url http://localhost:8787
+   ```
+
+3. In a test GitHub repository, open **Settings > Webhooks** and add a webhook.
+   Use the HTTPS tunnel URL followed by `/webhook` as the payload URL, set
+   **Content type** to `application/json`, set the secret to the same value as
+   `GITHUB_WEBHOOK_SECRET`, and select the Issues event.
+4. Check the initial ping or create an issue in the test repository. Open the
+   webhook's **Recent Deliveries**, select the delivery, and use **Redeliver**
+   to replay it. Check the response and the local Worker logs.
+5. Disable or delete the test webhook and stop the tunnel when finished.
+
+A configured tunnel or redelivery alone does not prove successful signed
+processing. Confirm the actual delivery response and local logs. Use a test
+repository and local-only secret; do not expose a production secret or database.
+
+You can also smoke-test the signature handling without a tunnel or GitHub
+credentials: with the local Worker running, set `PMOSS_SMOKE_WEBHOOK_SECRET`
+in your shell to the same local-only secret used in `.dev.vars`, and run
+`python tests/smoke_webhook.py` from `pmoss`. If using a different Wrangler
+port, set `PMOSS_SMOKE_PORT` accordingly. The test sends synthetic ping events
+and expects a valid signature to succeed and invalid signatures to be rejected.
 
 ## Security Considerations
 

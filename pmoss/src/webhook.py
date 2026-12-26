@@ -2,7 +2,8 @@
 GitHub Webhook Handler
 """
 
-from js import Response, Headers, crypto
+from js import Response, Headers
+import hmac
 import json
 from github import sync_issue, calculate_time_to_close, update_repository_metrics
 
@@ -10,35 +11,19 @@ from github import sync_issue, calculate_time_to_close, update_repository_metric
 async def verify_webhook_signature(request, env):
     """Verify webhook signature"""
     signature = request.headers.get('X-Hub-Signature-256')
-    if not signature:
+    if not signature or not signature.isascii():
         return False
     
-    body = await request.text()
     secret = getattr(env, 'GITHUB_WEBHOOK_SECRET', None)
     
     if not secret:
         print('GITHUB_WEBHOOK_SECRET not configured')
         return True  # Allow in development
     
-    # Use Web Crypto API for HMAC
-    encoder = crypto.TextEncoder.new()
-    key_data = encoder.encode(secret)
-    
-    key = await crypto.subtle.importKey(
-        'raw',
-        key_data,
-        {'name': 'HMAC', 'hash': 'SHA-256'},
-        False,
-        ['sign']
-    )
-    
-    signed = await crypto.subtle.sign('HMAC', key, encoder.encode(body))
-    
-    # Convert to hex string
-    signed_array = crypto.Uint8Array.new(signed)
-    hex_signature = 'sha256=' + ''.join([f'{b:02x}' for b in signed_array])
-    
-    return signature == hex_signature
+    # GitHub signs the raw request bytes, not the decoded JSON text.
+    body = (await request.arrayBuffer()).to_bytes()
+    expected = 'sha256=' + hmac.new(secret.encode('utf-8'), body, 'sha256').hexdigest()
+    return hmac.compare_digest(signature, expected)
 
 
 async def handle_webhook(request, env):
