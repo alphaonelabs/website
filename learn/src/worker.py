@@ -3713,7 +3713,7 @@ async def api_delete_account(req, env):
         cart_rows = await env.DB.prepare("SELECT id FROM activity_carts WHERE user_id=?").bind(uid).all()
         for cart in cart_rows.results or []:
             await env.DB.prepare("DELETE FROM activity_cart_items WHERE cart_id=?").bind(cart.id).run()
-
+        await env.DB.prepare("DELETE FROM feature_suggestion_votes WHERE user_id=?").bind(uid).run()
         cleanup_sql = [
             "DELETE FROM notification_preferences WHERE user_id=?",
             "DELETE FROM notifications WHERE user_id=?",
@@ -3729,7 +3729,6 @@ async def api_delete_account(req, env):
             "DELETE FROM activity_checkout_sessions WHERE user_id=?",
             "DELETE FROM feedback_messages WHERE user_id=?",
             "DELETE FROM user_profiles WHERE user_id=?",
-            "DELETE FROM feature_suggestion_votes WHERE user_id=?",
         ]
         for sql in cleanup_sql:
             try:
@@ -10080,10 +10079,20 @@ async def api_feature_suggestion_vote(req, env, feature_id: str):
         vote = body.get("vote", 1)
         if isinstance(vote, bool) or not isinstance(vote, int) or vote not in (1, -1):
             return err("Vote must be 1 (yes) or -1 (no)")
-        await env.DB.prepare(
-            "INSERT INTO feature_suggestion_votes (feature_id,user_id,value) VALUES (?,?,?)"
-            " ON CONFLICT(feature_id,user_id) DO UPDATE SET value=excluded.value"
-        ).bind(feature_id, user["id"], vote).run()
+        try:
+            await env.DB.prepare(
+                "INSERT INTO feature_suggestion_votes (feature_id,user_id,value) VALUES (?,?,?)"
+                " ON CONFLICT(feature_id,user_id) DO UPDATE SET value=excluded.value"
+            ).bind(feature_id, user["id"], vote).run()
+        except Exception:
+            suggestion = await env.DB.prepare(
+                "SELECT id FROM feature_suggestions WHERE id=?"
+            ).bind(feature_id).first()
+
+            if not suggestion:
+                return err("Suggestion not found", 404)
+
+            raise
     else:
         await env.DB.prepare(
             "DELETE FROM feature_suggestion_votes WHERE feature_id=? AND user_id=?"

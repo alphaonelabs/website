@@ -178,3 +178,74 @@ def test_status_patch_keeps_newer_content(env, monkeypatch):
     monkeypatch.setattr(w, "_is_feature_admin", edit_meanwhile)
     call(w.api_feature_suggestion_item, env, fid, user="adm", method="PATCH", body={"status": "planned"})
     assert listing(env)[0]["title"] == "Newer title"
+
+def test_account_deletion_fails_if_vote_cleanup_fails(env, monkeypatch):
+    async def fake_encrypt(value, _key):
+        return value
+
+    monkeypatch.setattr(w, "encrypt_aes", fake_encrypt)
+    con = env.DB.con
+    for column in ("username_hash", "email_hash", "name", "username", "email", "email_verified"):
+        con.execute(f"ALTER TABLE users ADD COLUMN {column}")
+    con.execute("CREATE TABLE activity_carts (id TEXT, user_id TEXT)")
+    con.execute("DROP TABLE feature_suggestion_votes")
+    status = call(w.api_delete_account, env, user="a", method="DELETE", body={"confirmation": "DELETE"})[0]
+    assert status == 500
+    assert con.execute("SELECT password_hash FROM users WHERE id='a'").fetchone()[0] == "x"
+
+
+def test_vote_returns_404_if_suggestion_deleted_before_insert(env, monkeypatch):
+    fid = make(env)
+    original_prepare = env.DB.prepare
+    deleted = False
+
+    def prepare(sql):
+        nonlocal deleted
+
+        if sql.startswith("INSERT INTO feature_suggestion_votes") and not deleted:
+            deleted = True
+            env.DB.con.execute(
+                "DELETE FROM feature_suggestions WHERE id=?", (fid,)
+            )
+
+        return original_prepare(sql)
+
+    monkeypatch.setattr(env.DB, "prepare", prepare)
+
+    status, _ = call(
+        w.api_feature_suggestion_vote,
+        env,
+        fid,
+        user="b",
+        method="POST",
+        body={"vote": 1},
+    )
+
+    assert status == 404
+    assert deleted
+
+
+def test_vote_propagates_insert_error_if_suggestion_exists(env, monkeypatch):
+    fid = make(env)
+    original_prepare = env.DB.prepare
+
+    def prepare(sql):
+        if sql.startswith("INSERT INTO feature_suggestion_votes"):
+            raise sqlite3.OperationalError("simulated database failure")
+
+        return original_prepare(sql)
+
+    monkeypatch.setattr(env.DB, "prepare", prepare)
+
+    with pytest.raises(
+        sqlite3.OperationalError,
+        match="simulated database failure",
+    ):
+        call(
+            w.api_feature_suggestion_vote,
+            env,
+            fid,
+            user="b",
+            method="POST",
+            body={"vote": 1},
+        )
