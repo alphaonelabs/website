@@ -226,9 +226,31 @@ class TestQuizQuestions:
         r = await worker.api_add_quiz_questions(req, env, "q-1")
         assert r.status == 400
 
+    @pytest.mark.parametrize(
+        "max_order, payload, expected",
+        [
+            (2, {"prompt": "C"}, [3]),
+            (9, [{"prompt": "C"}, {"prompt": "D"}], [10, 11]),
+            (None, [{"prompt": "A"}, {"prompt": "B"}], [0, 1]),
+            (5, [{"prompt": "A", "display_order": 0}, {"prompt": "B"}], [0, 6]),
+            (5, [{"prompt": "A", "display_order": 8}, {"prompt": "B"}], [8, 9]),
+        ],
+    )
+    async def test_append_question_order(self, max_order, payload, expected):
+        quiz = MockRow(id="q-1", activity_id="act-1", host_id="host-1", max_order=max_order)
+        inserts = [make_stmt() for _ in expected]
+        env = make_env(db=MockDB([make_stmt(first=quiz), *inserts]))
+        req = json_request("/api/quizzes/q-1/questions", payload, headers=_auth(_token()))
+
+        response = await worker.api_add_quiz_questions(req, env, "q-1")
+
+        assert response.status == 200
+        assert [q["display_order"] for q in _parse(response)["data"]["questions"]] == expected
+        assert [stmt.bind.call_args.args[-1] for stmt in inserts] == expected
+
     async def test_add_single_question_with_options_and_encryption(self):
         tok = _token(uid="host-1")
-        quiz_row = MockRow(id="q-1", activity_id="act-1", host_id="host-1")
+        quiz_row = MockRow(id="q-1", activity_id="act-1", host_id="host-1", max_order=None)
         payload = {
             "prompt": "Which keyword defines a function in Python?",
             "question_type": "multiple_choice",
@@ -257,7 +279,7 @@ class TestQuizQuestions:
 
     async def test_add_batch_questions(self):
         tok = _token(uid="host-1")
-        quiz_row = MockRow(id="q-1", activity_id="act-1", host_id="host-1")
+        quiz_row = MockRow(id="q-1", activity_id="act-1", host_id="host-1", max_order=None)
         payload = {
             "questions": [
                 {"prompt": "Q1", "options": ["A", "B"], "correct_answer": "A"},
