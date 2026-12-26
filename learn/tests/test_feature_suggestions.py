@@ -66,8 +66,8 @@ def env(monkeypatch):
     con = sqlite3.connect(":memory:")
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA foreign_keys=ON")
-    con.execute("CREATE TABLE users (id TEXT PRIMARY KEY, role TEXT, is_staff INTEGER)")
-    con.executemany("INSERT INTO users VALUES (?,?,?)", [("a", "", 0), ("b", "", 0), ("adm", "", 1)])
+    con.execute("CREATE TABLE users (id TEXT PRIMARY KEY, role TEXT, is_staff INTEGER, password_hash TEXT)")
+    con.executemany("INSERT INTO users VALUES (?,?,?,'x')", [("a", "", 0), ("b", "", 0), ("adm", "", 1)])
     for path in sorted((ROOT / "migrations").glob("*_feature_suggestion*.sql")):
         con.executescript(path.read_text())
     return NS(DB=DB(con), JWT_SECRET="s", ENCRYPTION_KEY="k")
@@ -124,7 +124,7 @@ def test_yes_no_vote_switch_and_remove(env):
     assert listing(env, "b")[0]["my_vote"] == -1
     assert listing(env, "a")[0]["my_vote"] == 0
     assert call(vote, env, fid, user="b", method="DELETE")[1]["data"]["no_count"] == 0
-    
+
 def test_ownership_and_moderation(env):
     fid = make(env)
     item = w.api_feature_suggestion_item
@@ -143,3 +143,38 @@ def test_legacy_features_endpoint_still_works(env):
     )
     status, data = call(w.api_features, env, query="?models=web.FeatureVote")
     assert status == 200 and data["records"] == []
+
+def test_boolean_vote_and_deleted_account_rejected(env):
+    fid = make(env)
+    vote = w.api_feature_suggestion_vote
+    assert call(vote, env, fid, user="b", method="POST", body={"vote": True})[0] == 400
+    env.DB.con.execute("UPDATE users SET password_hash='deleted:abc' WHERE id='b'")
+    assert call(vote, env, fid, user="b", method="POST", body={"vote": 1})[0] == 401
+
+
+@pytest.mark.parametrize("method", ["PATCH", "DELETE"])
+def test_status_change_during_owner_write(env, monkeypatch, method):
+    fid = make(env)
+    call(w.api_feature_suggestion_vote, env, fid, user="b", method="POST", body={"vote": 1})
+
+    async def moderate_meanwhile(*_):
+        env.DB.con.execute("UPDATE feature_suggestions SET status='planned'")
+        return False
+
+    monkeypatch.setattr(w, "_is_feature_admin", moderate_meanwhile)
+    status = call(w.api_feature_suggestion_item, env, fid, user="a", method=method, body={"title": "Changed"})[0]
+    assert status == 409
+    item = listing(env)[0]
+    assert (item["title"], item["status"], item["yes_count"]) == (GOOD["title"], "planned", 1)
+
+
+def test_status_patch_keeps_newer_content(env, monkeypatch):
+    fid = make(env)
+
+    async def edit_meanwhile(*_):
+        env.DB.con.execute("UPDATE feature_suggestions SET title='Newer title'")
+        return True
+
+    monkeypatch.setattr(w, "_is_feature_admin", edit_meanwhile)
+    call(w.api_feature_suggestion_item, env, fid, user="adm", method="PATCH", body={"status": "planned"})
+    assert listing(env)[0]["title"] == "Newer title"
