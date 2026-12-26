@@ -69,6 +69,7 @@ const expTitle = $('#expTitle');
 const expDesc = $('#expDescription');
 const controlsPanel = $('#controlsPanel');
 const measurements = $('#measurements');
+const pauseMeasurementsBtn = $('#pauseMeasurementsBtn');
 const objectivesList = $('#objectivesList');
 const simOverlay = $('#simOverlay');
 const chatMessages = $('#chatMessages');
@@ -235,7 +236,14 @@ function setOverlayStats(stats) {
     .join('');
 }
 
+let latestMeasurements = [];
+let measurementsPaused = false;
+
 function setMeasurements(items) {
+  latestMeasurements = items;
+  if (measurementsPaused) return;
+
+  pauseMeasurementsBtn.disabled = items.length === 0;
   measurements.innerHTML = items
     .map(
       (m) =>
@@ -250,7 +258,9 @@ function setMeasurements(items) {
 function startSimulation(id) {
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   simOverlay.innerHTML = '';
-  measurements.innerHTML = '';
+  measurementsPaused = false;
+  pauseMeasurementsBtn.textContent = 'Pause readings';
+  setMeasurements([]);
 
   const sims = {
     pendulum:         simPendulum,
@@ -1341,6 +1351,12 @@ closeMentorBtn.addEventListener('click', () => {
   mentorPanel.classList.remove('visible');
   toggleMentorBtn.setAttribute('aria-expanded', 'false');
   toggleMentorBtn.focus();
+});
+
+pauseMeasurementsBtn.addEventListener('click', () => {
+  measurementsPaused = !measurementsPaused;
+  pauseMeasurementsBtn.textContent = measurementsPaused ? 'Resume readings' : 'Pause readings';
+  if (!measurementsPaused) setMeasurements(latestMeasurements);
 });
 
 resetBtn.addEventListener('click', () => {
