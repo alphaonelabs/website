@@ -30,6 +30,7 @@ export class FirstPersonControls {
     turnLeft: false,
     turnRight: false,
   };
+  private readonly keysDown = new Set<string>();
   private drag: { id: number; x: number; y: number } | null = null;
   private readonly forward = new THREE.Vector3();
   private readonly right = new THREE.Vector3();
@@ -112,8 +113,10 @@ export class FirstPersonControls {
       this.camera.quaternion.setFromEuler(this.euler);
     }
 
-    const forwardInput = Number(this.move.forward) - Number(this.move.backward);
-    const rightInput = Number(this.move.right) - Number(this.move.left);
+    const forwardInput = Number(this.isMoving("forward", "KeyW", "ArrowUp"))
+      - Number(this.isMoving("backward", "KeyS", "ArrowDown"));
+    const rightInput = Number(this.isMoving("right", "KeyD", "ArrowRight"))
+      - Number(this.isMoving("left", "KeyA", "ArrowLeft"));
     if (forwardInput === 0 && rightInput === 0) return;
 
     this.camera.getWorldDirection(this.forward);
@@ -171,6 +174,7 @@ export class FirstPersonControls {
   };
 
   private resetMoveState = (): void => {
+    this.keysDown.clear();
     for (const k of Object.keys(this.move) as MoveKey[]) this.move[k] = false;
   };
 
@@ -203,31 +207,14 @@ export class FirstPersonControls {
 
   private onKeyDown = (event: KeyboardEvent): void => {
     if (!this.active || isTyping(event.target)) return;
-    this.setKey(event.code, true);
+    this.keysDown.add(event.code);
   };
 
   private onKeyUp = (event: KeyboardEvent): void => {
-    this.setKey(event.code, false);
+    this.keysDown.delete(event.code);
   };
 
-  private setKey(code: string, value: boolean): void {
-    switch (code) {
-      case "KeyW":
-      case "ArrowUp":
-        this.move.forward = value;
-        break;
-      case "KeyS":
-      case "ArrowDown":
-        this.move.backward = value;
-        break;
-      case "KeyA":
-      case "ArrowLeft":
-        this.move.left = value;
-        break;
-      case "KeyD":
-      case "ArrowRight":
-        this.move.right = value;
-        break;
-    }
+  private isMoving(direction: MoveKey, letter: string, arrow: string): boolean {
+    return this.move[direction] || this.keysDown.has(letter) || this.keysDown.has(arrow);
   }
 }
