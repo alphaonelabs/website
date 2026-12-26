@@ -1069,7 +1069,7 @@ function simNaturalSelection() {
 
   function evolve() {
     generation++;
-    const mu = (state.params.mutation_rate || 5) / 100;
+    const mu = (state.params.mutation_rate ?? 5) / 100;
     // Sort by fitness
     population.sort((a, b) => b.fitness - a.fitness);
     // Keep top half, reproduce with mutation
@@ -1141,8 +1141,8 @@ function simPhotosynthesis() {
   let bubbles = [];
   let lastBubble = 0;
 
-  function rate() {
-    const light = (state.params.light || 50) / 100;
+  function rate(lightPercent) {
+    const light = lightPercent / 100;
     const co2 = (state.params.co2 || 0.04) / 1.0;
     const T = state.params.temperature || 25;
     const tempFactor = Math.exp(-0.05 * Math.pow(T - 30, 2));
@@ -1150,7 +1150,8 @@ function simPhotosynthesis() {
   }
 
   function draw(timestamp) {
-    const r = rate();
+    const lightPercent = state.params.light ?? 50;
+    const r = rate(lightPercent);
 
     if (timestamp - lastBubble > Math.max(60, 600 / (r + 0.1))) {
       lastBubble = timestamp;
@@ -1188,7 +1189,7 @@ function simPhotosynthesis() {
     drawLeaf(320, 200, -0.3);
 
     // Light rays
-    const lightAlpha = (state.params.light || 50) / 100;
+    const lightAlpha = lightPercent / 100;
     ctx.strokeStyle = `rgba(255,215,0,${lightAlpha * 0.4})`;
     ctx.lineWidth = 1.5;
     for (let i = -3; i <= 3; i++) {
@@ -1219,7 +1220,7 @@ function simPhotosynthesis() {
     setMeasurements([
       { label: 'Rate (AU)',     value: r.toFixed(2) },
       { label: 'O₂ Bubbles',   value: bubbles.length },
-      { label: 'Light (%)',     value: state.params.light || 50 },
+      { label: 'Light (%)',     value: lightPercent },
     ]);
     state.animFrame = requestAnimationFrame(draw);
   }
