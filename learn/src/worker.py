@@ -3710,9 +3710,27 @@ async def api_delete_account(req, env):
     deleted_label = f"deleted-{uid[:8]}"
     deleted_email = f"deleted-{uid}@alphaonelabs.invalid"
     try:
-        cart_rows = await env.DB.prepare("SELECT id FROM activity_carts WHERE user_id=?").bind(uid).all()
-        for cart in cart_rows.results or []:
-            await env.DB.prepare("DELETE FROM activity_cart_items WHERE cart_id=?").bind(cart.id).run()
+        # Encrypt first, so nothing can fail between the mandatory writes
+        anonymise = env.DB.prepare(
+            "UPDATE users SET username_hash=?,email_hash=?,name=?,username=?,email=?,password_hash=?,role=?,email_verified=0 WHERE id=?"
+        ).bind(
+            blind_index(deleted_label, enc),
+            blind_index(deleted_email, enc),
+            await encrypt_aes("Deleted user", enc),
+            await encrypt_aes(deleted_label, enc),
+            await encrypt_aes(deleted_email, enc),
+            "deleted:" + os.urandom(24).hex(),
+            "deleted",
+            uid,
+        )
+        # One transaction: all of these apply, or none do
+        await env.DB.batch([
+            env.DB.prepare(
+                "DELETE FROM activity_cart_items WHERE cart_id IN (SELECT id FROM activity_carts WHERE user_id=?)"
+            ).bind(uid),
+            env.DB.prepare("DELETE FROM feature_suggestion_votes WHERE user_id=?").bind(uid),
+            anonymise,
+        ])
 
         cleanup_sql = [
             "DELETE FROM notification_preferences WHERE user_id=?",
@@ -3743,19 +3761,6 @@ async def api_delete_account(req, env):
             ).bind(uid).run()
         except Exception:
             pass
-
-        await env.DB.prepare(
-            "UPDATE users SET username_hash=?,email_hash=?,name=?,username=?,email=?,password_hash=?,role=?,email_verified=0 WHERE id=?"
-        ).bind(
-            blind_index(deleted_label, enc),
-            blind_index(deleted_email, enc),
-            await encrypt_aes("Deleted user", enc),
-            await encrypt_aes(deleted_label, enc),
-            await encrypt_aes(deleted_email, enc),
-            "deleted:" + os.urandom(24).hex(),
-            "deleted",
-            uid,
-        ).run()
     except Exception as exc:
         await capture_exception(exc, req, env, "api_delete_account")
         return err("Could not delete account", 500)
@@ -9920,6 +9925,192 @@ async def api_classroom_breakouts(req, env, room_id: str):
         await capture_exception(exc, req, env, "api_classroom_breakouts")
         return err("Failed to retrieve breakouts", 500)
 
+FEATURE_CATEGORIES = ("learning", "classroom", "community", "accessibility", "platform", "other")
+FEATURE_STATUSES = ("open", "under_consideration", "planned", "completed", "rejected")
+
+
+async def _is_feature_admin(env, user) -> bool:
+    if not user:
+        return False
+    row = await env.DB.prepare("SELECT role,is_staff FROM users WHERE id=?").bind(user["id"]).first()
+    if not row:
+        return False
+    if row.is_staff:
+        return True
+    return await decrypt_aes(row.role or "", env.ENCRYPTION_KEY) == "admin"
+
+async def _feature_user(req, env):
+    user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+    if not user:
+        return None
+    row = await env.DB.prepare(
+        "SELECT id FROM users WHERE id=? AND password_hash NOT LIKE 'deleted:%'"
+    ).bind(user["id"]).first()
+    return user if row else None
+
+def _validate_feature(body):
+    title = str(body.get("title") or "").strip()
+    description = str(body.get("description") or "").strip()
+    category = str(body.get("category") or "").strip()
+    if not 5 <= len(title) <= 120:
+        return None, "Title must be 5-120 characters"
+    if not 10 <= len(description) <= 2000:
+        return None, "Description must be 10-2000 characters"
+    if category not in FEATURE_CATEGORIES:
+        return None, "Choose a valid category"
+    return (title, description, category), None
+
+
+async def api_list_feature_suggestions(req, env):
+    user = await _feature_user(req, env)
+    params = parse_qs(urlparse(req.url).query)
+    clauses, binds = [], [user["id"] if user else ""]
+    for col, allowed in (("category", FEATURE_CATEGORIES), ("status", FEATURE_STATUSES)):
+        value = (params.get(col) or [""])[0]
+        if value:
+            if value not in allowed:
+                return err(f"Invalid {col}")
+            clauses.append(f"s.{col}=?")
+            binds.append(value)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    newest = (params.get("sort") or [""])[0] == "newest"
+    order = "s.created_at DESC" if newest else "score DESC, s.created_at DESC"
+    res = await env.DB.prepare(
+        "SELECT s.id,s.user_id,s.title,s.description,s.category,s.status,s.created_at,"
+        " COALESCE(SUM(v.value=1),0) AS yes_count,"
+        " COALESCE(SUM(v.value=-1),0) AS no_count,"
+        " COALESCE(SUM(v.value),0) AS score,"
+        " COALESCE(MAX(CASE WHEN v.user_id=? THEN v.value END),0) AS my_vote"
+        " FROM feature_suggestions s"
+        " LEFT JOIN feature_suggestion_votes v ON v.feature_id=s.id"
+        + where + " GROUP BY s.id ORDER BY " + order + " LIMIT 200"
+    ).bind(*binds).all()
+    admin = await _is_feature_admin(env, user)
+    items = []
+    for r in res.results or []:
+        owner = bool(user and r.user_id == user["id"])
+        items.append({
+            "id": r.id, "title": r.title, "description": r.description,
+            "category": r.category, "status": r.status, "created_at": r.created_at,
+            "yes_count": int(r.yes_count), "no_count": int(r.no_count), "my_vote": int(r.my_vote),
+            "can_modify": admin or (owner and r.status == "open"),
+        })
+    return json_resp({"suggestions": items, "is_admin": admin})
+
+
+async def api_create_feature_suggestion(req, env):
+    user = await _feature_user(req, env)
+    if not user:
+        return err("Authentication required", 401)
+    limited = _check_auth_rate_limit(req, env, "feature_create")
+    if limited:
+        return limited
+    body, bad = await parse_json_object(req)
+    if bad:
+        return bad
+    values, problem = _validate_feature(body)
+    if problem:
+        return err(problem)
+    feature_id = new_id()
+    await env.DB.prepare(
+        "INSERT INTO feature_suggestions (id,user_id,title,description,category) VALUES (?,?,?,?,?)"
+    ).bind(feature_id, user["id"], *values).run()
+    return ok({"id": feature_id}, "Suggestion submitted")
+
+
+async def api_feature_suggestion_item(req, env, feature_id: str):
+    user = await _feature_user(req, env)
+    if not user:
+        return err("Authentication required", 401)
+    row = await env.DB.prepare("SELECT * FROM feature_suggestions WHERE id=?").bind(feature_id).first()
+    if not row:
+        return err("Suggestion not found", 404)
+    admin = await _is_feature_admin(env, user)
+    can_modify = admin or (row.user_id == user["id"] and row.status == "open")
+    # Re-checked inside the write, so a status change in between cannot be bypassed
+    guard = "" if admin else " AND user_id=? AND status='open'"
+    guard_args = () if admin else (user["id"],)
+
+    if req.method.upper() == "DELETE":
+        if not can_modify:
+            return err("You cannot delete this suggestion", 403)
+        # Votes are removed by ON DELETE CASCADE, only if this delete succeeds
+        done = await env.DB.prepare(
+            "DELETE FROM feature_suggestions WHERE id=?" + guard + " RETURNING id"
+        ).bind(feature_id, *guard_args).first()
+        return ok(None, "Suggestion deleted") if done else err("Suggestion changed, please reload", 409)
+
+    body, bad = await parse_json_object(req)
+    if bad:
+        return bad
+    fields = ("title", "description", "category")
+    edits = [k for k in fields if k in body]
+    changes = {}
+    if "status" in body:
+        if not admin:
+            return err("Only administrators can change the status", 403)
+        if body["status"] not in FEATURE_STATUSES:
+            return err("Invalid status")
+        changes["status"] = body["status"]
+    if edits:
+        if not can_modify:
+            return err("You cannot edit this suggestion", 403)
+        values, problem = _validate_feature({k: body.get(k, getattr(row, k)) for k in fields})
+        if problem:
+            return err(problem)
+        changes.update({k: v for k, v in zip(fields, values) if k in edits})
+    if not changes:
+        return err("Nothing to update")
+
+    # Column names come from the fixed list above, never from user input
+    sets = ",".join(f"{column}=?" for column in changes)
+    done = await env.DB.prepare(
+        f"UPDATE feature_suggestions SET {sets} WHERE id=?{guard} RETURNING id"
+    ).bind(*changes.values(), feature_id, *guard_args).first()
+    return ok(None, "Suggestion updated") if done else err("Suggestion changed, please reload", 409)
+
+
+async def api_feature_suggestion_vote(req, env, feature_id: str):
+    user = await _feature_user(req, env)
+    if not user:
+        return err("Authentication required", 401)
+    if not await env.DB.prepare("SELECT id FROM feature_suggestions WHERE id=?").bind(feature_id).first():
+        return err("Suggestion not found", 404)
+
+    if req.method.upper() == "POST":
+        body, bad = await parse_json_object(req)
+        if bad:
+            return bad
+        vote = body.get("vote", 1)
+        if isinstance(vote, bool) or not isinstance(vote, int) or vote not in (1, -1):
+            return err("Vote must be 1 (yes) or -1 (no)")
+        try:
+            await env.DB.prepare(
+                "INSERT INTO feature_suggestion_votes (feature_id,user_id,value) VALUES (?,?,?)"
+                " ON CONFLICT(feature_id,user_id) DO UPDATE SET value=excluded.value"
+            ).bind(feature_id, user["id"], vote).run()
+        except Exception:
+            suggestion = await env.DB.prepare(
+                "SELECT id FROM feature_suggestions WHERE id=?"
+            ).bind(feature_id).first()
+
+            if not suggestion:
+                return err("Suggestion not found", 404)
+
+            raise
+    else:
+        await env.DB.prepare(
+            "DELETE FROM feature_suggestion_votes WHERE feature_id=? AND user_id=?"
+        ).bind(feature_id, user["id"]).run()
+
+    # One query, so the counts and my_vote always agree
+    count = await env.DB.prepare(
+        "SELECT COALESCE(SUM(value=1),0) AS yes_count, COALESCE(SUM(value=-1),0) AS no_count,"
+        " COALESCE(MAX(CASE WHEN user_id=? THEN value END),0) AS my_vote"
+        " FROM feature_suggestion_votes WHERE feature_id=?"
+    ).bind(user["id"], feature_id).first()
+    return ok({"yes_count": count.yes_count, "no_count": count.no_count, "my_vote": count.my_vote})
+
 
 # ---------------------------------------------------------------------------
 # Main dispatcher
@@ -10199,6 +10390,16 @@ async def _dispatch(request, env):
 
         if path in ("/api/features", "/api/legacy-features") and method == "GET":
             return await api_features(request, env)
+        if path == "/api/feature-suggestions" and method == "GET":
+            return await api_list_feature_suggestions(request, env)
+        if path == "/api/feature-suggestions" and method == "POST":
+            return await api_create_feature_suggestion(request, env)
+        m_vote = re.fullmatch(r"/api/feature-suggestions/([A-Za-z0-9_-]+)/vote", path)
+        if m_vote and method in ("POST", "DELETE"):
+            return await api_feature_suggestion_vote(request, env, m_vote.group(1))
+        m_feature = re.fullmatch(r"/api/feature-suggestions/([A-Za-z0-9_-]+)", path)
+        if m_feature and method in ("PATCH", "DELETE"):
+            return await api_feature_suggestion_item(request, env, m_feature.group(1))
 
         if path == "/api/donations/checkout" and method == "POST":
             return await api_create_donation_checkout(request, env)
