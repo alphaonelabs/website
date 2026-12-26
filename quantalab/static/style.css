@@ -241,6 +241,7 @@ input[type="range"]::-webkit-slider-thumb {
 }
 .results-panel h3, .objectives-panel h3 { font-size: 1.35rem; margin-bottom: 14px; }
 .measurements { display: flex; flex-wrap: wrap; gap: 12px; }
+#pauseMeasurementsBtn { margin-top: 12px; }
 .measurement {
   background: var(--bg-raised); border: 1px solid var(--border);
   border-radius: var(--radius-sm); padding: 10px 16px; min-width: 140px;
