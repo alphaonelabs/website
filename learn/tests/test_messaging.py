@@ -86,11 +86,13 @@ class TestMessagingEndpoints:
 
     async def test_respond_to_request_accept(self):
         token = _make_token(uid="usr-target")
-        req_row = MockRow(id="req-1", from_user_id="usr-sender")
+        req_row = MockRow(id="req-1", from_user_id="usr-sender", activity_id=None)
+        upd_stmt = make_stmt()
+        upd_stmt.bind.return_value.run = AsyncMock(return_value=MockRow(meta={"changes": 1}))
         env = make_env(db=MockDB([
             make_stmt(first=req_row),                # SELECT request
-            make_stmt(first=MockRow(id="conn-1")),   # peer_connections check (accepted buddy)
-            make_stmt(),                             # UPDATE request status
+            upd_stmt,                                # UPDATE request status
+            make_stmt(first=MockRow(id="conn-1", status="accepted")),  # existing buddy
         ]))
         r = await worker.api_respond_to_message_request(
             self._req("PATCH", "/api/messages/request/req-1", {"action": "accept"}, token=token),
@@ -100,19 +102,26 @@ class TestMessagingEndpoints:
         data = _parse(r)
         assert data["data"]["status"] == "accepted"
 
-    async def test_respond_to_request_accept_blocked_when_not_buddies(self):
+    async def test_respond_to_request_accept_legacy_pending_creates_accepted_buddy(self):
         token = _make_token(uid="usr-target")
-        req_row = MockRow(id="req-1", from_user_id="usr-sender")
+        req_row = MockRow(id="req-legacy", from_user_id="usr-sender", activity_id="act-1")
+        upd_stmt = make_stmt()
+        upd_stmt.bind.return_value.run = AsyncMock(return_value=MockRow(meta={"changes": 1}))
+        buddy_insert_stmt = make_stmt()
         env = make_env(db=MockDB([
             make_stmt(first=req_row),  # SELECT request
-            make_stmt(first=None),     # peer_connections check (not buddies)
+            upd_stmt,                  # UPDATE message_requests -> accepted
+            make_stmt(first=None),     # no existing peer_connections row
+            buddy_insert_stmt,         # INSERT OR IGNORE accepted peer_connections
         ]))
         r = await worker.api_respond_to_message_request(
-            self._req("PATCH", "/api/messages/request/req-1", {"action": "accept"}, token=token),
-            env, "req-1"
+            self._req("PATCH", "/api/messages/request/req-legacy", {"action": "accept"}, token=token),
+            env, "req-legacy"
         )
-        assert r.status == 403
-        assert "study buddies" in _parse(r)["error"]
+        assert r.status == 200
+        assert _parse(r)["data"]["status"] == "accepted"
+        buddy_insert_stmt.bind.return_value.run.assert_awaited_once()
+        assert buddy_insert_stmt.bind.call_args[0][1:4] == ("usr-sender", "usr-target", "act-1")
 
     async def test_respond_to_request_stale_decline_returns_404(self):
         token = _make_token(uid="usr-target")

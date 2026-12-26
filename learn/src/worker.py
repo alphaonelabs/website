@@ -1575,6 +1575,21 @@ async def init_db(env):
     for sql in legacy_tables:
         await env.DB.prepare(sql).run()
 
+    # Backfill pre-existing accepted message conversations into peer_connections
+    # so accepted chats stay accessible when D1 migrations are skipped.
+    await env.DB.prepare(
+        "INSERT OR IGNORE INTO peer_connections "
+        "(id, sender_id, recipient_id, activity_id, status, created_at, updated_at) "
+        "SELECT 'migrated-' || mr.id, mr.from_user_id, mr.to_user_id, "
+        "CASE WHEN EXISTS (SELECT 1 FROM activities a WHERE a.id = mr.activity_id) THEN mr.activity_id ELSE NULL END, "
+        "'accepted', mr.created_at, datetime('now') "
+        "FROM message_requests mr "
+        "WHERE mr.status = 'accepted' "
+        "AND mr.from_user_id != mr.to_user_id "
+        "AND EXISTS (SELECT 1 FROM users u1 WHERE u1.id = mr.from_user_id) "
+        "AND EXISTS (SELECT 1 FROM users u2 WHERE u2.id = mr.to_user_id)"
+    ).run()
+
 
 _NO_SUCH_TABLE_RE = re.compile(r"\bno such table\b", re.IGNORECASE)
 
@@ -9430,25 +9445,39 @@ async def api_respond_to_message_request(req, env, request_id: str):
 
     new_status = "accepted" if action == "accept" else "declined"
     req_row = await env.DB.prepare(
-        "SELECT id, from_user_id FROM message_requests WHERE id=? AND to_user_id=? AND status='pending'"
+        "SELECT id, from_user_id, activity_id FROM message_requests WHERE id=? AND to_user_id=? AND status='pending'"
     ).bind(request_id, user["id"]).first()
     if not req_row:
         return err("Message request not found or already handled", 404)
-
-    if action == "accept":
-        try:
-            if not await _is_accepted_buddy(env, req_row.from_user_id, user["id"]):
-                return err("You can only chat with accepted study buddies", 403)
-        except Exception as exc:
-            if _is_no_such_table_error(exc):
-                return err("Study buddy network is unavailable", 503)
-            raise
 
     upd_res = await env.DB.prepare(
         "UPDATE message_requests SET status=? WHERE id=? AND to_user_id=? AND status='pending'"
     ).bind(new_status, request_id, user["id"]).run()
     if _affected_rows(upd_res) == 0:
         return err("Message request not found or already handled", 404)
+
+    if action == "accept":
+        try:
+            existing_conn = await env.DB.prepare(
+                "SELECT id, status FROM peer_connections"
+                " WHERE (sender_id=? AND recipient_id=?) OR (sender_id=? AND recipient_id=?)"
+            ).bind(req_row.from_user_id, user["id"], user["id"], req_row.from_user_id).first()
+            if existing_conn:
+                if getattr(existing_conn, "status", "") != "accepted":
+                    await env.DB.prepare(
+                        "UPDATE peer_connections SET status='accepted', updated_at=datetime('now') WHERE id=?"
+                    ).bind(existing_conn.id).run()
+            else:
+                mr_act_id = getattr(req_row, "activity_id", None) or None
+                await env.DB.prepare(
+                    "INSERT OR IGNORE INTO peer_connections"
+                    " (id, sender_id, recipient_id, activity_id, status, created_at, updated_at)"
+                    " VALUES (?, ?, ?, CASE WHEN ? IS NOT NULL AND EXISTS (SELECT 1 FROM activities WHERE id=?) THEN ? ELSE NULL END,"
+                    " 'accepted', datetime('now'), datetime('now'))"
+                ).bind(new_id(), req_row.from_user_id, user["id"], mr_act_id, mr_act_id, mr_act_id).run()
+        except Exception as exc:
+            if not _is_no_such_table_error(exc):
+                raise
 
     return ok({"id": request_id, "status": new_status}, f"Message request {new_status}")
 
@@ -10204,18 +10233,25 @@ async def api_respond_peer_request(req, env, connection_id: str):
             return err("Could not initialize conversation thread", 500)
         return ok({"id": connection_id, "status": "accepted"}, "Connection request accepted")
 
-    try:
-        await _ensure_accepted_message_thread(env, conn.sender_id, user["id"], act_id)
-    except Exception as exc:
-        await capture_exception(exc, req, env, "api_respond_peer_request.ensure_thread")
-        return err("Could not initialize conversation thread", 500)
-
     upd_res = await env.DB.prepare(
         "UPDATE peer_connections SET status='accepted', updated_at=datetime('now')"
         " WHERE id=? AND recipient_id=? AND status='pending'"
     ).bind(connection_id, user["id"]).run()
     if _affected_rows(upd_res) == 0:
         return err("Connection request not found or already handled", 404)
+
+    try:
+        await _ensure_accepted_message_thread(env, conn.sender_id, user["id"], act_id)
+    except Exception as exc:
+        try:
+            await env.DB.prepare(
+                "UPDATE peer_connections SET status='pending', updated_at=datetime('now')"
+                " WHERE id=? AND recipient_id=? AND status='accepted'"
+            ).bind(connection_id, user["id"]).run()
+        except Exception:
+            pass
+        await capture_exception(exc, req, env, "api_respond_peer_request.ensure_thread")
+        return err("Could not initialize conversation thread", 500)
 
     try:
         responder_name = await _resolve_display_name(env, user["id"])
@@ -10247,6 +10283,13 @@ async def api_delete_peer_connection(req, env, connection_id: str):
     await env.DB.prepare(
         "DELETE FROM peer_connections WHERE id=?"
     ).bind(connection_id).run()
+
+    try:
+        await env.DB.prepare(
+            "DELETE FROM message_requests WHERE ((from_user_id=? AND to_user_id=?) OR (from_user_id=? AND to_user_id=?)) AND status='pending'"
+        ).bind(conn.sender_id, conn.recipient_id, conn.recipient_id, conn.sender_id).run()
+    except Exception:
+        pass
 
     return ok({"id": connection_id, "deleted": True}, "Study buddy removed")
 
@@ -10332,10 +10375,30 @@ async def api_list_peer_connections(req, env):
 
 
 async def api_peer_connection_status(req, env, target_user_id: str):
-    """Retrieve connection status and buddy preference for a target user."""
+    """Retrieve connection status and buddy preference for a target user sharing an activity."""
     user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
     if not user:
         return err("Authentication required", 401)
+
+    row = None
+    try:
+        row = await env.DB.prepare(
+            "SELECT id, status, sender_id, recipient_id FROM peer_connections"
+            " WHERE (sender_id=? AND recipient_id=?) OR (sender_id=? AND recipient_id=?)"
+        ).bind(user["id"], target_user_id, target_user_id, user["id"]).first()
+    except Exception as exc:
+        if not _is_no_such_table_error(exc):
+            raise
+
+    if not row and user["id"] != target_user_id:
+        shared = await env.DB.prepare(
+            "SELECT 1 AS ok FROM activities a"
+            " WHERE (a.host_id=? OR EXISTS (SELECT 1 FROM enrollments e1 WHERE e1.activity_id=a.id AND e1.user_id=? AND e1.status='active'))"
+            " AND (a.host_id=? OR EXISTS (SELECT 1 FROM enrollments e2 WHERE e2.activity_id=a.id AND e2.user_id=? AND e2.status='active'))"
+            " LIMIT 1"
+        ).bind(user["id"], user["id"], target_user_id, target_user_id).first()
+        if not shared:
+            return err("You must share an activity with this user to view peer status", 403)
 
     allow_buddy = False
     try:
@@ -10346,16 +10409,6 @@ async def api_peer_connection_status(req, env, target_user_id: str):
             allow_buddy = True
     except Exception:
         pass
-
-    try:
-        row = await env.DB.prepare(
-            "SELECT id, status, sender_id, recipient_id FROM peer_connections"
-            " WHERE (sender_id=? AND recipient_id=?) OR (sender_id=? AND recipient_id=?)"
-        ).bind(user["id"], target_user_id, target_user_id, user["id"]).first()
-    except Exception as exc:
-        if _is_no_such_table_error(exc):
-            return ok({"status": "none", "connection_id": None, "allow_buddy_requests": allow_buddy})
-        raise
 
     if not row:
         return ok({"status": "none", "connection_id": None, "allow_buddy_requests": allow_buddy})
