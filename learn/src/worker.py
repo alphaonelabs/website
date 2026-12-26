@@ -35,10 +35,13 @@ Static HTML pages (public/) are served via Workers Sites (KV binding).
 """
 
 import base64
+from email.parser import BytesParser
+from email.policy import default as _email_default_policy
 import html as _html
 import datetime
 import hashlib
 import hmac as _hmac
+import inspect
 import json
 import math
 import os
@@ -1338,6 +1341,7 @@ async def init_db(env):
         )""",
         "CREATE INDEX IF NOT EXISTS idx_activity_materials_activity ON activity_materials(activity_id)",
         "CREATE INDEX IF NOT EXISTS idx_activity_materials_session ON activity_materials(session_id)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_activity_materials_r2_key ON activity_materials(file_r2_key) WHERE file_r2_key IS NOT NULL AND file_r2_key != ''",
         """CREATE TABLE IF NOT EXISTS legacy_records (
             id           TEXT PRIMARY KEY,
             legacy_model TEXT NOT NULL,
@@ -5924,23 +5928,212 @@ async def api_create_donation_checkout(req, env):
         return err("Could not create donation checkout", 500)
 
 
-async def serve_r2_media(path: str, env):
-    bucket = getattr(env, "MY_BUCKET", None)
+async def _authorize_material_access(env, req, r2_key: str):
+    """Enforce material enrollment/download policy for a specific R2 object key."""
+    if not getattr(env, "DB", None):
+        return False, err("Material access verification unavailable", 503), "private, no-store", False
+
+    auth_token = ""
+    if req is not None:
+        headers = getattr(req, "headers", None)
+        if headers:
+            auth_token = headers.get("Authorization") or ""
+        if not auth_token and getattr(req, "url", None):
+            params = parse_qs(urlparse(str(req.url)).query)
+            tok = (params.get("token") or [""])[0].strip()
+            if tok:
+                auth_token = f"Bearer {tok}"
+
+    jwt_secret = getattr(env, "JWT_SECRET", "")
+    user = verify_token(auth_token, jwt_secret) if (auth_token and jwt_secret) else None
+
+    try:
+        mat_row = await env.DB.prepare(
+            "SELECT m.id,m.activity_id,m.requires_enrollment,m.is_downloadable,a.host_id "
+            "FROM activity_materials m JOIN activities a ON a.id=m.activity_id "
+            "WHERE m.file_r2_key=? ORDER BY m.updated_at DESC LIMIT 1"
+        ).bind(r2_key).first()
+    except Exception as exc:
+        await capture_exception(exc, req, env, "serve_r2_media.material_lookup")
+        return False, err("Could not verify material access", 500), "private, no-store", False
+
+    if not mat_row:
+        rel_key = r2_key
+        while rel_key.startswith("media/"):
+            rel_key = rel_key[len("media/"):]
+        parts = rel_key.split("/")
+        act_ref = parts[1] if len(parts) == 3 else ""
+        if not user:
+            return False, err("Authentication required", 401), "private, no-store", False
+        if user.get("role") == "admin":
+            return True, None, "private, no-store", False
+        if act_ref:
+            act_row = await env.DB.prepare(
+                "SELECT host_id FROM activities WHERE id=? LIMIT 1"
+            ).bind(act_ref).first()
+            if act_row and getattr(act_row, "host_id", None) == user["id"]:
+                return True, None, "private, no-store", False
+        return False, err("Material not found", 404), "private, no-store", False
+
+    req_enr = int(getattr(mat_row, "requires_enrollment", 1) or 0)
+    dl_ok = int(getattr(mat_row, "is_downloadable", 1) or 0)
+    if req_enr == 0 and dl_ok != 0:
+        return True, None, "public, max-age=300", True
+
+    if not user:
+        return False, err("Authentication required to access this material", 401), "private, no-store", True
+
+    is_privileged = (getattr(mat_row, "host_id", None) == user["id"]) or (user.get("role") == "admin")
+    if is_privileged:
+        return True, None, "private, no-store", True
+
+    if dl_ok == 0:
+        return False, err("Download is disabled for this material", 403), "private, no-store", True
+
+    enr = await env.DB.prepare(
+        "SELECT id FROM enrollments WHERE activity_id=? AND user_id=? AND status='active' LIMIT 1"
+    ).bind(mat_row.activity_id, user["id"]).first()
+    if not enr:
+        return False, err("Enrollment required to access this material", 403), "private, no-store", True
+    return True, None, "private, no-store", True
+
+
+def _safe_disposition_filename(raw_title: str, r2_key: str = "") -> str:
+    """Build a header-safe filename for Content-Disposition, preserving extension from r2_key."""
+    cleaned = re.sub(r'[\x00-\x1f\x7f"\\/;]+', " ", str(raw_title or "")).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)[:120].strip(". ")
+    if not cleaned:
+        cleaned = "material"
+    ext = ""
+    if "." in (r2_key or ""):
+        cand = r2_key.rsplit(".", 1)[-1].lower()
+        if cand.isalnum() and len(cand) <= 10:
+            ext = cand
+    if ext and not cleaned.lower().endswith(f".{ext}"):
+        cleaned = f"{cleaned}.{ext}"
+    return cleaned
+
+
+def _parse_material_metadata(raw_meta: Any) -> Dict[str, Any]:
+    """Parse JSON metadata stored on an activity_materials row safely."""
+    if not raw_meta or not isinstance(raw_meta, str):
+        return {}
+    try:
+        parsed = json.loads(raw_meta)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+async def _stream_material_row(row, req, env, *, default_attachment: bool):
+    """Stream an activity_materials row from R2 with sanitized Content-Disposition."""
+    if not row or not getattr(row, "file_r2_key", None):
+        return err("Material not found", 404)
+    r2_key = str(row.file_r2_key).lstrip("/")
+    serve_path = f"/{r2_key}" if r2_key.startswith("media/") else f"/media/{r2_key}"
+    meta = _parse_material_metadata(getattr(row, "legacy_metadata", ""))
+    params = parse_qs(urlparse(str(getattr(req, "url", "") or "")).query)
+    if default_attachment:
+        force_attachment = (params.get("inline") or [""])[0].strip().lower() not in ("1", "true")
+    else:
+        force_attachment = (params.get("download") or [""])[0].strip().lower() in ("1", "true")
+    return await serve_r2_media(
+        serve_path,
+        env,
+        req,
+        exact_key=r2_key,
+        download_filename=_safe_disposition_filename(getattr(row, "title", "") or "", r2_key),
+        force_attachment=force_attachment,
+        fallback_content_type=meta.get("content_type") or None,
+    )
+
+
+async def api_download_material(material_id: str, req, env):
+    """GET /api/materials/:id/download — authenticated material download endpoint."""
+    if not material_id:
+        return err("Material not found", 404)
+    row = await env.DB.prepare(
+        "SELECT title, file_r2_key, legacy_metadata FROM activity_materials WHERE id=? LIMIT 1"
+    ).bind(material_id).first()
+    return await _stream_material_row(row, req, env, default_attachment=True)
+
+
+async def serve_r2_media(
+    path: str,
+    env,
+    req=None,
+    exact_key: Optional[str] = None,
+    download_filename: Optional[str] = None,
+    force_attachment: bool = False,
+    fallback_content_type: Optional[str] = None,
+):
+    bucket = getattr(env, "MY_BUCKET", None) or getattr(env, "R2", None)
     if not bucket:
         return err("Media bucket is not configured", 500)
     key = path.lstrip("/")
-    try:
-        obj = await bucket.get(key)
-    except Exception as exc:
-        await capture_exception(exc, where="serve_r2_media.get")
-        return err("Media unavailable", 500)
+    if not key or ".." in key or "\\" in key or "\x00" in key or key.startswith("media/media/"):
+        return err("Invalid media path", 400)
+
+    if exact_key is not None:
+        ek = exact_key.lstrip("/")
+        if not ek or ".." in ek or "\\" in ek or "\x00" in ek or ek.startswith("media/media/"):
+            return err("Invalid media path", 400)
+        candidate_keys = [ek]
+    else:
+        candidate_keys = [key]
+        if key.startswith("media/"):
+            unprefixed = key[len("media/"):]
+            if unprefixed and unprefixed not in candidate_keys:
+                candidate_keys.append(unprefixed)
+
+    obj = None
+    cache_control = "public, max-age=31536000, immutable"
+    last_auth_err = None
+    for idx, candidate_key in enumerate(candidate_keys):
+        rel = candidate_key
+        while rel.startswith("media/"):
+            rel = rel[len("media/"):]
+        if rel.startswith("materials/"):
+            allowed, auth_err, candidate_cache, found_row = await _authorize_material_access(
+                env, req, candidate_key
+            )
+            if not allowed:
+                if found_row or idx == len(candidate_keys) - 1:
+                    return auth_err
+                last_auth_err = auth_err
+                continue
+            last_auth_err = None
+            cache_control = candidate_cache
+        try:
+            obj = await bucket.get(candidate_key)
+        except Exception as exc:
+            await capture_exception(exc, where="serve_r2_media.get")
+            return err("Media unavailable", 500)
+        if obj:
+            break
+
     if not obj:
+        if last_auth_err is not None:
+            return last_auth_err
         return err("Media not found", 404)
-    headers = {"Cache-Control": "public, max-age=31536000, immutable"}
+
+    headers = {
+        "Cache-Control": cache_control,
+        "X-Content-Type-Options": "nosniff",
+    }
     http_meta = getattr(obj, "http_metadata", None) or getattr(obj, "httpMetadata", None)
-    content_type = getattr(http_meta, "contentType", None) if http_meta else None
+    content_type = (getattr(http_meta, "contentType", None) if http_meta else None) or fallback_content_type
     if content_type:
         headers["Content-Type"] = content_type
+    if download_filename:
+        previewable = (content_type or "").lower() in (
+            "application/pdf",
+            "image/jpeg",
+            "image/png",
+            "image/webp",
+        )
+        disp = "attachment" if (force_attachment or not previewable) else "inline"
+        headers["Content-Disposition"] = f'{disp}; filename="{download_filename}"'
     return Response(getattr(obj, "body", obj), headers=headers)
 
 
@@ -9684,6 +9877,1001 @@ async def api_remove_avatar(req, env):
     return ok(None, "Avatar removed")
 
 
+_PRESIGNED_UPLOAD_MIN_EXPIRES = 60
+_PRESIGNED_UPLOAD_DEFAULT_EXPIRES = 300
+_PRESIGNED_UPLOAD_MAX_EXPIRES = 900
+
+_MAX_DIRECT_WORKER_MATERIAL_BYTES = 25 * 1024 * 1024
+
+_UPLOAD_POLICY = {
+    "avatar": {
+        "max_bytes": 10 * 1024 * 1024,
+        "mime_to_ext": {
+            "image/jpeg": "jpg",
+            "image/png": "png",
+            "image/webp": "webp",
+        },
+        "ext_to_mime": {
+            "jpg": "image/jpeg",
+            "jpeg": "image/jpeg",
+            "png": "image/png",
+            "webp": "image/webp",
+        },
+    },
+    "material": {
+        "max_bytes": 50 * 1024 * 1024,
+        "mime_to_ext": {
+            "application/pdf": "pdf",
+            "image/jpeg": "jpg",
+            "image/png": "png",
+            "image/webp": "webp",
+            "text/plain": "txt",
+            "text/csv": "csv",
+            "text/markdown": "md",
+            "text/x-python": "py",
+            "application/json": "json",
+            "application/zip": "zip",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+        },
+        "ext_to_mime": {
+            "pdf": "application/pdf",
+            "jpg": "image/jpeg",
+            "jpeg": "image/jpeg",
+            "png": "image/png",
+            "webp": "image/webp",
+            "txt": "text/plain",
+            "csv": "text/csv",
+            "md": "text/markdown",
+            "py": "text/x-python",
+            "json": "application/json",
+            "zip": "application/zip",
+            "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        },
+    },
+}
+
+_SAFE_UPLOAD_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _env_str(env, *names: str, default: str = "") -> str:
+    for name in names:
+        val = getattr(env, name, None)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return default
+
+
+def _normalize_upload_content_type(raw: Any) -> str:
+    ct = str(raw or "").split(";", 1)[0].strip().lower()
+    if ct == "image/jpg":
+        return "image/jpeg"
+    return ct
+
+
+def _parse_optional_positive_int(raw: Any, field: str, max_val: int):
+    if raw is None or raw == "":
+        return None, None
+    if isinstance(raw, bool):
+        return None, err(f"{field} must be a positive integer", 400)
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return None, err(f"{field} must be a positive integer", 400)
+    if val <= 0:
+        return None, err(f"{field} must be greater than 0", 400)
+    if val > max_val:
+        return None, err(f"{field} must be {max_val} bytes or smaller", 400)
+    return val, None
+
+
+def _validate_upload_key(
+    raw_key: str,
+    purpose: str,
+    user_id: str,
+    activity_id: str = "",
+    content_type: str = "",
+):
+    """Validate that an R2 object key sits strictly inside an authorized prefix."""
+    key = str(raw_key or "").strip()
+    if (
+        not key
+        or key.startswith("/")
+        or "\\" in key
+        or ".." in key
+        or "//" in key
+        or "?" in key
+        or "#" in key
+        or any(ch.isspace() or ord(ch) < 32 for ch in key)
+    ):
+        return None, err("Invalid bucket path", 400)
+
+    parts = key.split("/")
+    if len(parts) != 3:
+        return None, err("Forbidden: unauthorized bucket path", 403)
+
+    prefix, owner_seg, fname = parts
+    expected_prefix = "avatars" if purpose == "avatar" else "materials"
+    expected_owner = user_id if purpose == "avatar" else activity_id
+    if prefix != expected_prefix or not expected_owner or owner_seg != expected_owner:
+        return None, err("Forbidden: unauthorized bucket path", 403)
+
+    if not _SAFE_UPLOAD_FILENAME_RE.fullmatch(fname) or "." not in fname:
+        return None, err("Invalid bucket filename", 400)
+
+    ext = fname.rsplit(".", 1)[-1].lower()
+    policy = _UPLOAD_POLICY[purpose]
+    if ext not in policy["ext_to_mime"]:
+        return None, err("Unsupported file extension for bucket path", 400)
+
+    if content_type and policy["ext_to_mime"][ext] != content_type:
+        return None, err("Bucket path extension does not match content_type", 400)
+
+    return key, None
+
+
+def _aws_sigv4_sign(key: bytes, msg: str) -> bytes:
+    return _hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
+
+
+def _get_r2_presign_config(env):
+    access_key = _env_str(env, "R2_ACCESS_KEY_ID")
+    secret_key = _env_str(env, "R2_SECRET_ACCESS_KEY")
+    account_id = _env_str(env, "R2_ACCOUNT_ID", "CLOUDFLARE_ACCOUNT_ID")
+    endpoint = _env_str(env, "R2_S3_ENDPOINT").rstrip("/")
+    bucket_name = _env_str(env, "R2_BUCKET_NAME", default="alphaonelabs-production")
+    if not endpoint and account_id:
+        endpoint = f"https://{account_id}.r2.cloudflarestorage.com"
+    if not access_key or not secret_key or not endpoint or not bucket_name:
+        return None
+    parsed = urlparse(endpoint)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    return {
+        "access_key": access_key,
+        "secret_key": secret_key,
+        "endpoint": endpoint,
+        "origin": f"{parsed.scheme}://{parsed.netloc}",
+        "host": parsed.netloc,
+        "base_path": parsed.path.rstrip("/"),
+        "bucket_name": bucket_name,
+        "region": _env_str(env, "R2_REGION", default="auto"),
+    }
+
+
+def _generate_r2_presigned_put_url(
+    cfg: Dict[str, str],
+    r2_key: str,
+    content_type: str,
+    content_length: int,
+    expires_in: int = _PRESIGNED_UPLOAD_DEFAULT_EXPIRES,
+    now: Optional[datetime.datetime] = None,
+):
+    """Build an AWS SigV4 pre-signed PUT URL for direct browser-to-R2 uploads."""
+    now_dt = now or datetime.datetime.now(datetime.timezone.utc)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=datetime.timezone.utc)
+    amz_date = now_dt.strftime("%Y%m%dT%H%M%SZ")
+    date_stamp = now_dt.strftime("%Y%m%d")
+    expires_at = (now_dt + datetime.timedelta(seconds=expires_in)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    region = cfg["region"]
+    service = "s3"
+    credential_scope = f"{date_stamp}/{region}/{service}/aws4_request"
+
+    raw_path = f"{cfg['base_path']}/{cfg['bucket_name']}/{r2_key}".lstrip("/")
+    canonical_uri = "/" + "/".join(quote(seg, safe="-_.~") for seg in raw_path.split("/"))
+
+    query_params = [
+        ("X-Amz-Algorithm", "AWS4-HMAC-SHA256"),
+        ("X-Amz-Credential", f"{cfg['access_key']}/{credential_scope}"),
+        ("X-Amz-Date", amz_date),
+        ("X-Amz-Expires", str(expires_in)),
+        ("X-Amz-SignedHeaders", "content-length;content-type;host"),
+    ]
+    canonical_querystring = "&".join(
+        f"{quote(k, safe='-_.~')}={quote(v, safe='-_.~')}"
+        for k, v in sorted(query_params, key=lambda kv: kv[0])
+    )
+    canonical_headers = (
+        f"content-length:{int(content_length)}\n"
+        f"content-type:{content_type}\n"
+        f"host:{cfg['host']}\n"
+    )
+    signed_headers = "content-length;content-type;host"
+    canonical_request = "\n".join([
+        "PUT",
+        canonical_uri,
+        canonical_querystring,
+        canonical_headers,
+        signed_headers,
+        "UNSIGNED-PAYLOAD",
+    ])
+    hashed_request = hashlib.sha256(canonical_request.encode("utf-8")).hexdigest()
+    string_to_sign = "\n".join([
+        "AWS4-HMAC-SHA256",
+        amz_date,
+        credential_scope,
+        hashed_request,
+    ])
+    k_date = _aws_sigv4_sign(("AWS4" + cfg["secret_key"]).encode("utf-8"), date_stamp)
+    k_region = _aws_sigv4_sign(k_date, region)
+    k_service = _aws_sigv4_sign(k_region, service)
+    k_signing = _aws_sigv4_sign(k_service, "aws4_request")
+    signature = _hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    endpoint_parsed = urlparse(cfg["endpoint"])
+    origin = cfg.get("origin") or f"{endpoint_parsed.scheme}://{endpoint_parsed.netloc}"
+    upload_url = (
+        f"{origin}{canonical_uri}"
+        f"?{canonical_querystring}&X-Amz-Signature={signature}"
+    )
+    return upload_url, expires_at
+
+
+async def api_create_presigned_upload_url(req, env):
+    """POST /api/uploads/presigned-url — issue a time-limited R2 PUT URL for avatars or materials."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+
+    purpose = str(body.get("purpose") or "").strip().lower()
+    if purpose not in _UPLOAD_POLICY:
+        return err("Invalid upload purpose; expected 'avatar' or 'material'", 400)
+
+    policy = _UPLOAD_POLICY[purpose]
+    content_type = _normalize_upload_content_type(body.get("content_type") or "")
+    if content_type not in policy["mime_to_ext"]:
+        return err(f"Unsupported content_type for {purpose}", 400)
+
+    size_bytes, size_err = _parse_optional_positive_int(
+        body.get("size_bytes"), "size_bytes", policy["max_bytes"]
+    )
+    if size_err:
+        return size_err
+    if size_bytes is None:
+        return err("size_bytes is required", 400)
+
+    raw_exp = body.get("expires_in")
+    if raw_exp is None or raw_exp == "":
+        expires_in = _PRESIGNED_UPLOAD_DEFAULT_EXPIRES
+    elif isinstance(raw_exp, bool):
+        return err("expires_in must be an integer between 60 and 900", 400)
+    else:
+        try:
+            expires_in = int(raw_exp)
+        except (TypeError, ValueError):
+            return err("expires_in must be an integer between 60 and 900", 400)
+        if expires_in < _PRESIGNED_UPLOAD_MIN_EXPIRES or expires_in > _PRESIGNED_UPLOAD_MAX_EXPIRES:
+            return err("expires_in must be between 60 and 900 seconds", 400)
+
+    act_id = ""
+    if purpose == "material":
+        activity_id = str(body.get("activity_id") or "").strip()
+        if not activity_id:
+            return err("activity_id is required for material uploads", 400)
+        act, error_resp = await _require_activity_host(env, user, activity_id)
+        if error_resp:
+            return error_resp
+        act_id = act.id
+        session_id = str(body.get("session_id") or "").strip()
+        if session_id:
+            ses = await env.DB.prepare(
+                "SELECT id FROM sessions WHERE id=? AND activity_id=? LIMIT 1"
+            ).bind(session_id, act_id).first()
+            if not ses:
+                return err("Session not found for this activity", 404)
+
+    raw_key = body.get("r2_key") if "r2_key" in body else body.get("key")
+    if raw_key is not None:
+        r2_key, key_err = _validate_upload_key(
+            str(raw_key), purpose, user["id"], activity_id=act_id, content_type=content_type
+        )
+        if key_err:
+            return key_err
+        bucket = getattr(env, "MY_BUCKET", None) or getattr(env, "R2", None)
+        head_fn = getattr(bucket, "head", None) if bucket is not None else None
+        if callable(head_fn):
+            head_res = head_fn(r2_key)
+            if inspect.isawaitable(head_res) and await head_res:
+                return err("An object already exists at this bucket path", 409)
+    else:
+        ext = policy["mime_to_ext"][content_type]
+        owner_id = user["id"] if purpose == "avatar" else act_id
+        prefix = "avatars" if purpose == "avatar" else "materials"
+        r2_key = f"{prefix}/{owner_id}/{new_id()}.{ext}"
+
+    cfg = _get_r2_presign_config(env)
+    if not cfg:
+        return err("Direct R2 upload is not configured", 503)
+
+    upload_url, expires_at = _generate_r2_presigned_put_url(
+        cfg, r2_key, content_type, size_bytes, expires_in
+    )
+    r2_public_url = _env_str(env, "R2_PUBLIC_URL").rstrip("/")
+    is_public = purpose == "avatar"
+    public_url = f"{r2_public_url}/{r2_key}" if (r2_public_url and is_public) else f"/media/{r2_key}"
+
+    return ok({
+        "upload_url": upload_url,
+        "method": "PUT",
+        "headers": {"Content-Type": content_type},
+        "r2_key": r2_key,
+        "public_url": public_url,
+        "purpose": purpose,
+        "size_bytes": size_bytes,
+        "expires_in": expires_in,
+        "expires_at": expires_at,
+        "max_size_bytes": policy["max_bytes"],
+    }, "Pre-signed upload URL generated")
+
+
+async def api_complete_upload(req, env):
+    """POST /api/uploads/complete — verify authorized R2 upload and record D1 metadata."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+
+    purpose = str(body.get("purpose") or "").strip().lower()
+    if purpose not in _UPLOAD_POLICY:
+        return err("Invalid upload purpose; expected 'avatar' or 'material'", 400)
+
+    policy = _UPLOAD_POLICY[purpose]
+    content_type = _normalize_upload_content_type(body.get("content_type") or "")
+    if content_type and content_type not in policy["mime_to_ext"]:
+        return err(f"Unsupported content_type for {purpose}", 400)
+
+    size_bytes, size_err = _parse_optional_positive_int(
+        body.get("size_bytes"), "size_bytes", policy["max_bytes"]
+    )
+    if size_err:
+        return size_err
+
+    act_id = ""
+    session_id = ""
+    title = ""
+    if purpose == "material":
+        activity_id = str(body.get("activity_id") or "").strip()
+        if not activity_id:
+            return err("activity_id is required for material uploads", 400)
+        act, error_resp = await _require_activity_host(env, user, activity_id)
+        if error_resp:
+            return error_resp
+        act_id = act.id
+        title = str(body.get("title") or body.get("filename") or "").strip()[:200]
+        if not title:
+            return err("title is required for material uploads", 400)
+        session_id = str(body.get("session_id") or "").strip()
+        if session_id:
+            ses = await env.DB.prepare(
+                "SELECT id FROM sessions WHERE id=? AND activity_id=? LIMIT 1"
+            ).bind(session_id, act_id).first()
+            if not ses:
+                return err("Session not found for this activity", 404)
+
+    raw_key = str(body.get("r2_key") or "").strip()
+    if not raw_key:
+        return err("r2_key is required", 400)
+
+    r2_key, key_err = _validate_upload_key(
+        raw_key, purpose, user["id"], activity_id=act_id, content_type=content_type
+    )
+    if key_err:
+        return key_err
+
+    if not content_type:
+        ext = r2_key.rsplit(".", 1)[-1].lower()
+        content_type = policy["ext_to_mime"][ext]
+
+    bucket = getattr(env, "MY_BUCKET", None) or getattr(env, "R2", None)
+    head_fn = getattr(bucket, "head", None) if bucket is not None else None
+    if not callable(head_fn):
+        return err("Media bucket is not configured for upload verification", 503)
+    try:
+        head_res = head_fn(r2_key)
+        if not inspect.isawaitable(head_res):
+            return err("Storage verification failed: invalid bucket response", 500)
+        obj = await head_res
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_complete_upload.head")
+        return err("Failed to verify uploaded object in storage", 500)
+    if not obj:
+        return err("Uploaded object not found in storage", 404)
+    obj_size = getattr(obj, "size", None)
+    if (
+        not isinstance(obj_size, (int, float))
+        or isinstance(obj_size, bool)
+        or not math.isfinite(obj_size)
+        or int(obj_size) != obj_size
+    ):
+        return err("Could not verify uploaded object size", 400)
+    actual_size = int(obj_size)
+    if actual_size <= 0 or actual_size > policy["max_bytes"]:
+        return err(
+            f"Uploaded file exceeds maximum allowed size of {policy['max_bytes']} bytes",
+            400,
+        )
+    if size_bytes is not None and actual_size != size_bytes:
+        return err("Uploaded file size does not match declared size_bytes", 400)
+    size_bytes = actual_size
+
+    r2_public_url = _env_str(env, "R2_PUBLIC_URL").rstrip("/")
+    public_url = f"{r2_public_url}/{r2_key}" if r2_public_url else f"/media/{r2_key}"
+
+    if purpose == "avatar":
+        enc = env.ENCRYPTION_KEY
+        await _ensure_user_profile(env, user["id"], enc)
+        try:
+            await env.DB.prepare(
+                "UPDATE user_profiles SET avatar_url=?,avatar_r2_key=?,updated_at=datetime('now') WHERE user_id=?"
+            ).bind(public_url, r2_key, user["id"]).run()
+        except Exception as e:
+            await capture_exception(e, req, env, "api_complete_upload.avatar_db")
+            return err("Failed to record avatar metadata", 500)
+        return ok({"avatar_url": public_url, "r2_key": r2_key}, "Avatar uploaded successfully")
+
+    description = str(body.get("description") or "").strip()[:2000]
+    material_type = str(body.get("material_type") or "").strip()[:40]
+    raw_order = body.get("display_order")
+    if isinstance(raw_order, bool):
+        return err("display_order must be an integer", 400)
+    try:
+        display_order = int(raw_order or 0)
+    except (TypeError, ValueError):
+        return err("display_order must be an integer", 400)
+
+    is_downloadable = 1 if body.get("is_downloadable", True) else 0
+    requires_enrollment = 1 if body.get("requires_enrollment", True) else 0
+    if requires_enrollment == 1 or is_downloadable == 0:
+        public_url = f"/media/{r2_key}"
+    due_date = str(body.get("due_date") or "").strip()[:40] or None
+
+    try:
+        mat = await _insert_activity_material_record(
+            env,
+            act_id=act_id,
+            user_id=user["id"],
+            title=title,
+            description=description,
+            material_type=material_type,
+            public_url=public_url,
+            r2_key=r2_key,
+            session_id=session_id,
+            display_order=display_order,
+            is_downloadable=is_downloadable,
+            requires_enrollment=requires_enrollment,
+            due_date=due_date,
+            content_type=content_type,
+            size_bytes=size_bytes,
+        )
+    except Exception as e:
+        await capture_exception(e, req, env, "api_complete_upload.material_db")
+        try:
+            del_fn = getattr(bucket, "delete", None)
+            if callable(del_fn):
+                del_res = del_fn(r2_key)
+                if inspect.isawaitable(del_res):
+                    await del_res
+        except Exception:
+            pass
+        return err("Failed to record material metadata", 500)
+
+    return ok({"material": mat}, "Material recorded successfully")
+
+
+def _is_unique_constraint_error(exc: Exception) -> bool:
+    """Return True when an exception indicates a SQLite UNIQUE constraint violation."""
+    msg = (str(exc) or "").lower()
+    return "unique constraint" in msg or "constraint failed" in msg
+
+
+def _infer_material_type(content_type: str, explicit_type: str = "") -> str:
+    mt = str(explicit_type or "").strip()[:40]
+    if mt:
+        return mt
+    if content_type == "application/pdf":
+        return "pdf"
+    if content_type.startswith("image/"):
+        return "image"
+    if content_type == "application/vnd.openxmlformats-officedocument.presentationml.presentation":
+        return "slides"
+    if content_type in ("text/x-python", "application/json"):
+        return "code"
+    return "document"
+
+
+def _format_material_row_dict(row) -> Dict[str, Any]:
+    """Serialize an activity_materials DB row into an API material dictionary."""
+    meta = _parse_material_metadata(getattr(row, "legacy_metadata", ""))
+    return {
+        "id": row.id,
+        "activity_id": row.activity_id,
+        "session_id": getattr(row, "session_id", None),
+        "title": row.title,
+        "description": getattr(row, "description", "") or "",
+        "material_type": getattr(row, "material_type", "") or "document",
+        "file_url": getattr(row, "file_url", None),
+        "file_r2_key": getattr(row, "file_r2_key", None),
+        "external_url": getattr(row, "external_url", None),
+        "display_order": int(getattr(row, "display_order", 0) or 0),
+        "is_downloadable": bool(int(getattr(row, "is_downloadable", 0) or 0)),
+        "requires_enrollment": bool(int(getattr(row, "requires_enrollment", 1) or 0)),
+        "due_date": getattr(row, "due_date", None),
+        "content_type": meta.get("content_type"),
+        "size_bytes": meta.get("size_bytes"),
+    }
+
+
+async def _insert_activity_material_record(
+    env,
+    *,
+    act_id: str,
+    user_id: str,
+    title: str,
+    description: str = "",
+    material_type: str = "",
+    public_url: str = "",
+    r2_key: str = "",
+    external_url: str = "",
+    session_id: str = "",
+    display_order: int = 0,
+    is_downloadable: int = 1,
+    requires_enrollment: int = 1,
+    due_date: Optional[str] = None,
+    content_type: str = "",
+    size_bytes: Optional[int] = None,
+):
+    material_id = new_id()
+    resolved_type = _infer_material_type(content_type, material_type)
+    metadata = {"uploaded_by": user_id}
+    if content_type:
+        metadata["content_type"] = content_type
+    if size_bytes is not None:
+        metadata["size_bytes"] = size_bytes
+    metadata_json = json.dumps(metadata)
+
+    async def _run_insert():
+        await env.DB.prepare(
+            "INSERT INTO activity_materials "
+            "(id,activity_id,session_id,title,description,material_type,file_url,file_r2_key,"
+            "external_url,display_order,is_downloadable,requires_enrollment,due_date,legacy_metadata,updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'))"
+        ).bind(
+            material_id,
+            act_id,
+            session_id or None,
+            title,
+            description,
+            resolved_type,
+            public_url or None,
+            r2_key or None,
+            external_url or None,
+            display_order,
+            is_downloadable,
+            requires_enrollment,
+            due_date,
+            metadata_json,
+        ).run()
+
+    try:
+        await _run_insert()
+    except Exception as exc:
+        if _is_no_such_table_error(exc):
+            await init_db(env)
+            await _run_insert()
+        elif r2_key and _is_unique_constraint_error(exc):
+            existing = await env.DB.prepare(
+                "SELECT id,activity_id,session_id,title,description,material_type,"
+                "file_url,file_r2_key,external_url,display_order,is_downloadable,"
+                "requires_enrollment,due_date,legacy_metadata"
+                " FROM activity_materials WHERE file_r2_key=? LIMIT 1"
+            ).bind(r2_key).first()
+            if existing and getattr(existing, "activity_id", None) == act_id:
+                return _format_material_row_dict(existing)
+            raise
+        else:
+            raise
+
+    return {
+        "id": material_id,
+        "activity_id": act_id,
+        "session_id": session_id or None,
+        "title": title,
+        "description": description,
+        "material_type": resolved_type,
+        "file_url": public_url or None,
+        "file_r2_key": r2_key or None,
+        "external_url": external_url or None,
+        "display_order": display_order,
+        "is_downloadable": bool(is_downloadable),
+        "requires_enrollment": bool(requires_enrollment),
+        "due_date": due_date,
+        "content_type": content_type or None,
+        "size_bytes": size_bytes,
+    }
+
+
+async def _parse_multipart_material(req):
+    """Parse multipart/form-data upload into (fields_dict, filename, content_type, file_bytes)."""
+    ct_header = (req.headers.get("Content-Type") or req.headers.get("content-type") or "").strip()
+    fields: Dict[str, str] = {}
+    file_name = ""
+    file_ct = ""
+    file_bytes = b""
+
+    form_fn = getattr(req, "form_data", None) or getattr(req, "formData", None)
+    if callable(form_fn):
+        form = await form_fn()
+        file_obj = form.get("file") if hasattr(form, "get") else None
+        for key in ("title", "description", "material_type", "session_id", "requires_enrollment", "is_downloadable", "display_order", "due_date"):
+            val = form.get(key) if hasattr(form, "get") else None
+            if isinstance(val, str):
+                fields[key] = val
+        if file_obj is not None and not isinstance(file_obj, str):
+            file_name = str(getattr(file_obj, "name", "") or "")
+            file_ct = str(getattr(file_obj, "content_type", None) or getattr(file_obj, "type", "") or "")
+            ab_fn = getattr(file_obj, "array_buffer", None) or getattr(file_obj, "arrayBuffer", None)
+            if callable(ab_fn):
+                buf = await ab_fn()
+                if isinstance(buf, (bytes, bytearray)):
+                    file_bytes = bytes(buf)
+                elif hasattr(buf, "to_py"):
+                    file_bytes = bytes(buf.to_py())
+                else:
+                    file_bytes = bytes(js.Uint8Array.new(buf))
+            elif callable(getattr(file_obj, "bytes", None)):
+                raw_b = await file_obj.bytes()
+                file_bytes = bytes(raw_b.to_py()) if hasattr(raw_b, "to_py") else bytes(raw_b)
+        return fields, file_name, file_ct, file_bytes
+
+    raw_bytes = b""
+    bytes_fn = getattr(req, "bytes", None)
+    if callable(bytes_fn):
+        raw = await bytes_fn()
+        raw_bytes = bytes(raw.to_py()) if hasattr(raw, "to_py") else bytes(raw)
+    else:
+        ab_fn = getattr(req, "array_buffer", None) or getattr(req, "arrayBuffer", None)
+        if callable(ab_fn):
+            raw = await ab_fn()
+            raw_bytes = bytes(raw.to_py()) if hasattr(raw, "to_py") else bytes(raw)
+        else:
+            raw_body = getattr(req, "_body", None)
+            if isinstance(raw_body, (bytes, bytearray)):
+                raw_bytes = bytes(raw_body)
+            else:
+                raw_text = await req.text()
+                raw_bytes = raw_text.encode("latin-1") if isinstance(raw_text, str) else bytes(raw_text or b"")
+
+    header_bytes = f"Content-Type: {ct_header}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8")
+    msg = BytesParser(policy=_email_default_policy).parsebytes(header_bytes + raw_bytes)
+    if not msg.is_multipart():
+        raise ValueError("Invalid multipart payload")
+
+    for part in msg.iter_parts():
+        name = part.get_param("name", header="content-disposition")
+        if not name:
+            continue
+        disp_filename = part.get_filename()
+        payload = part.get_payload(decode=True) or b""
+        if disp_filename is not None or name == "file":
+            file_name = str(disp_filename or "")
+            file_ct = str(part.get_content_type() or "")
+            file_bytes = payload
+        else:
+            fields[str(name)] = payload.decode("utf-8", errors="replace")
+
+    return fields, file_name, file_ct, file_bytes
+
+
+async def api_list_activity_materials(activity_ref: str, req, env):
+    """GET /api/activities/:id/materials — list course materials with enrollment gating."""
+    user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+    act = await env.DB.prepare(
+        "SELECT id, host_id FROM activities WHERE id=? OR slug=? LIMIT 1"
+    ).bind(activity_ref, activity_ref).first()
+    if not act:
+        return err("Activity not found", 404)
+    act_id = act.id
+
+    is_host = bool(user and (act.host_id == user["id"] or user.get("role") == "admin"))
+    is_enrolled = False
+    if user and not is_host:
+        enr = await env.DB.prepare(
+            "SELECT id FROM enrollments WHERE activity_id=? AND user_id=? AND status='active' LIMIT 1"
+        ).bind(act_id, user["id"]).first()
+        is_enrolled = enr is not None
+
+    params = parse_qs(urlparse(str(getattr(req, "url", "") or "")).query)
+    session_id = (params.get("session_id") or [""])[0].strip()
+    limit = _query_int(params, "limit", 50, 1, 100)
+    offset = _query_int(params, "offset", 0, 0, 10000)
+
+    sql = (
+        "SELECT id,activity_id,session_id,title,description,material_type,"
+        "file_url,file_r2_key,external_url,display_order,is_downloadable,"
+        "requires_enrollment,due_date,created_at,updated_at,legacy_metadata"
+        " FROM activity_materials WHERE activity_id=?"
+    )
+    binds = [act_id]
+    if session_id:
+        sql += " AND session_id=?"
+        binds.append(session_id)
+    sql += " ORDER BY display_order ASC, created_at ASC LIMIT ? OFFSET ?"
+    binds.extend([limit + 1, offset])
+
+    try:
+        res = await env.DB.prepare(sql).bind(*binds).all()
+        rows = list(res.results or [])
+    except Exception as exc:
+        if _is_no_such_table_error(exc):
+            rows = []
+        else:
+            await capture_exception(exc, req, env, "api_list_activity_materials")
+            return err("Could not load course materials", 500)
+
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+
+    materials = []
+    for r in rows:
+        req_enr = bool(int(getattr(r, "requires_enrollment", 1) or 0))
+        dl_ok = bool(int(getattr(r, "is_downloadable", 0) or 0))
+        can_access = is_host or (not req_enr) or is_enrolled
+        can_download = is_host or (can_access and dl_ok)
+        meta = _parse_material_metadata(getattr(r, "legacy_metadata", ""))
+        r2_key = getattr(r, "file_r2_key", None) or ""
+        ext_url = getattr(r, "external_url", None) or ""
+        download_url = f"/api/activities/{act_id}/materials/{r.id}" if (r2_key and can_download) else None
+        materials.append({
+            "id": r.id,
+            "activity_id": r.activity_id,
+            "session_id": getattr(r, "session_id", None),
+            "title": r.title,
+            "description": getattr(r, "description", "") or "",
+            "material_type": getattr(r, "material_type", "") or "document",
+            "display_order": int(getattr(r, "display_order", 0) or 0),
+            "is_downloadable": dl_ok,
+            "requires_enrollment": req_enr,
+            "locked": not can_access,
+            "can_download": can_download,
+            "download_url": download_url,
+            "file_url": (getattr(r, "file_url", None) if can_download else None),
+            "external_url": (ext_url if can_access and ext_url else None),
+            "content_type": meta.get("content_type"),
+            "size_bytes": meta.get("size_bytes"),
+            "due_date": getattr(r, "due_date", None),
+            "created_at": getattr(r, "created_at", None),
+        })
+
+    return ok({
+        "materials": materials,
+        "has_more": has_more,
+        "limit": limit,
+        "offset": offset,
+    })
+
+
+async def api_create_activity_material(activity_ref: str, req, env):
+    """POST /api/activities/:id/materials — upload a course material to R2 or attach an external URL."""
+    user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+    act, error_resp = await _require_activity_host(env, user, activity_ref)
+    if error_resp:
+        return error_resp
+    act_id = act.id
+
+    ct_header = (req.headers.get("Content-Type") or req.headers.get("content-type") or "").strip().lower()
+    policy = _UPLOAD_POLICY["material"]
+
+    if ct_header.startswith("multipart/form-data"):
+        bucket = getattr(env, "MY_BUCKET", None) or getattr(env, "R2", None)
+        if not bucket or not callable(getattr(bucket, "put", None)):
+            return err("Media bucket is not configured", 503)
+
+        try:
+            fields, file_name, raw_ct, file_bytes = await _parse_multipart_material(req)
+        except Exception:
+            return err("Invalid multipart upload payload", 400)
+
+        if not file_bytes:
+            return err("file is required", 400)
+        if len(file_bytes) > _MAX_DIRECT_WORKER_MATERIAL_BYTES:
+            return err(f"File must be {_MAX_DIRECT_WORKER_MATERIAL_BYTES // (1024 * 1024)} MB or smaller for direct upload", 413)
+
+        content_type = _normalize_upload_content_type(raw_ct)
+        if content_type in ("", "application/octet-stream") and "." in file_name:
+            guessed_ext = file_name.rsplit(".", 1)[-1].lower()
+            content_type = policy["ext_to_mime"].get(guessed_ext, "")
+        if content_type not in policy["mime_to_ext"]:
+            return err("Unsupported material file type", 400)
+
+        title = str(fields.get("title") or file_name or "").strip()[:200]
+        if not title:
+            return err("title is required", 400)
+        description = str(fields.get("description") or "").strip()[:2000]
+        material_type = str(fields.get("material_type") or "").strip()[:40]
+        session_id = str(fields.get("session_id") or "").strip()
+        if session_id:
+            ses = await env.DB.prepare(
+                "SELECT id FROM sessions WHERE id=? AND activity_id=? LIMIT 1"
+            ).bind(session_id, act_id).first()
+            if not ses:
+                return err("Session not found for this activity", 404)
+
+        raw_order = fields.get("display_order")
+        try:
+            display_order = int(raw_order or 0)
+        except (TypeError, ValueError):
+            return err("display_order must be an integer", 400)
+
+        req_enr_raw = str(fields.get("requires_enrollment") or "1").strip().lower()
+        dl_raw = str(fields.get("is_downloadable") or "1").strip().lower()
+        requires_enrollment = 0 if req_enr_raw in ("0", "false", "no", "off") else 1
+        is_downloadable = 0 if dl_raw in ("0", "false", "no", "off") else 1
+        due_date = str(fields.get("due_date") or "").strip()[:40] or None
+
+        ext = policy["mime_to_ext"][content_type]
+        r2_key = f"materials/{act_id}/{new_id()}.{ext}"
+        try:
+            put_opts = to_js(
+                {"httpMetadata": {"contentType": content_type}},
+                dict_converter=js.Object.fromEntries,
+            )
+            await bucket.put(r2_key, to_js(file_bytes, create_pyproxies=False), put_opts)
+        except Exception as exc:
+            await capture_exception(exc, req, env, "api_create_activity_material.r2_put")
+            return err("Failed to upload material to storage", 500)
+
+        public_url = f"/media/{r2_key}"
+        try:
+            mat = await _insert_activity_material_record(
+                env,
+                act_id=act_id,
+                user_id=user["id"],
+                title=title,
+                description=description,
+                material_type=material_type,
+                public_url=public_url,
+                r2_key=r2_key,
+                session_id=session_id,
+                display_order=display_order,
+                is_downloadable=is_downloadable,
+                requires_enrollment=requires_enrollment,
+                due_date=due_date,
+                content_type=content_type,
+                size_bytes=len(file_bytes),
+            )
+        except Exception as exc:
+            await capture_exception(exc, req, env, "api_create_activity_material.db")
+            try:
+                del_fn = getattr(bucket, "delete", None)
+                if callable(del_fn):
+                    del_res = del_fn(r2_key)
+                    if inspect.isawaitable(del_res):
+                        await del_res
+            except Exception:
+                pass
+            return err("Failed to record material metadata", 500)
+
+        return ok({"material": mat}, "Material uploaded successfully")
+
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+
+    title = str(body.get("title") or "").strip()[:200]
+    if not title:
+        return err("title is required", 400)
+
+    ext_url = str(body.get("external_url") or "").strip()[:2000]
+    if not ext_url:
+        return err("external_url or multipart file upload is required", 400)
+    parsed_ext = urlparse(ext_url)
+    if parsed_ext.scheme not in ("http", "https") or not parsed_ext.hostname:
+        return err("external_url must be a valid http or https URL", 400)
+
+    session_id = str(body.get("session_id") or "").strip()
+    if session_id:
+        ses = await env.DB.prepare(
+            "SELECT id FROM sessions WHERE id=? AND activity_id=? LIMIT 1"
+        ).bind(session_id, act_id).first()
+        if not ses:
+            return err("Session not found for this activity", 404)
+
+    raw_order = body.get("display_order")
+    if isinstance(raw_order, bool):
+        return err("display_order must be an integer", 400)
+    try:
+        display_order = int(raw_order or 0)
+    except (TypeError, ValueError):
+        return err("display_order must be an integer", 400)
+
+    description = str(body.get("description") or "").strip()[:2000]
+    material_type = str(body.get("material_type") or "link").strip()[:40] or "link"
+    requires_enrollment = 1 if body.get("requires_enrollment", True) else 0
+    is_downloadable = 1 if body.get("is_downloadable", True) else 0
+    due_date = str(body.get("due_date") or "").strip()[:40] or None
+
+    try:
+        mat = await _insert_activity_material_record(
+            env,
+            act_id=act_id,
+            user_id=user["id"],
+            title=title,
+            description=description,
+            material_type=material_type,
+            external_url=ext_url,
+            session_id=session_id,
+            display_order=display_order,
+            is_downloadable=is_downloadable,
+            requires_enrollment=requires_enrollment,
+            due_date=due_date,
+        )
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_create_activity_material.link_db")
+        return err("Failed to record material link", 500)
+
+    return ok({"material": mat}, "Material added successfully")
+
+
+async def api_get_activity_material(activity_ref: str, material_id: str, req, env):
+    """GET /api/activities/:id/materials/:file_id — stream an activity material from R2."""
+    act = await env.DB.prepare(
+        "SELECT id FROM activities WHERE id=? OR slug=? LIMIT 1"
+    ).bind(activity_ref, activity_ref).first()
+    if not act:
+        return err("Activity not found", 404)
+
+    row = await env.DB.prepare(
+        "SELECT id, title, file_r2_key, legacy_metadata FROM activity_materials WHERE id=? AND activity_id=? LIMIT 1"
+    ).bind(material_id, act.id).first()
+    return await _stream_material_row(row, req, env, default_attachment=False)
+
+
+async def api_delete_activity_material(activity_ref: str, material_id: str, req, env):
+    """DELETE /api/activities/:id/materials/:file_id — delete material row and R2 object (host only)."""
+    user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+    act, error_resp = await _require_activity_host(env, user, activity_ref)
+    if error_resp:
+        return error_resp
+
+    row = await env.DB.prepare(
+        "SELECT id, file_r2_key FROM activity_materials WHERE id=? AND activity_id=? LIMIT 1"
+    ).bind(material_id, act.id).first()
+    if not row:
+        return err("Material not found", 404)
+
+    del_res = await env.DB.prepare(
+        "DELETE FROM activity_materials WHERE id=? AND activity_id=?"
+    ).bind(material_id, act.id).run()
+    meta = getattr(del_res, "meta", None)
+    changes = (meta.get("changes") if isinstance(meta, dict) else getattr(meta, "changes", None)) if meta is not None else None
+    if changes == 0:
+        return err("Material not found", 404)
+
+    r2_key = getattr(row, "file_r2_key", None) or ""
+    if r2_key:
+        bucket = getattr(env, "MY_BUCKET", None) or getattr(env, "R2", None)
+        del_fn = getattr(bucket, "delete", None) if bucket is not None else None
+        if callable(del_fn):
+            try:
+                res = del_fn(str(r2_key).lstrip("/"))
+                if inspect.isawaitable(res):
+                    await res
+            except Exception as exc:
+                await capture_exception(exc, req, env, "api_delete_activity_material.r2_delete")
+
+    return ok({"id": material_id, "deleted": True}, "Material deleted")
+
+
 async def api_get_public_profile(username: str, _req, env):
     """GET /api/users/:username — return a user's public profile (only if is_profile_public=1)."""
     enc    = env.ENCRYPTION_KEY
@@ -9997,7 +11185,7 @@ async def _dispatch(request, env):
         return Response("", status=302, headers={"Location": location, **_CORS})
 
     if path.startswith("/media/") and method == "GET":
-        return await serve_r2_media(path, env)
+        return await serve_r2_media(path, env, request)
 
     m_classroom_transcripts = re.fullmatch(r"/api/classroom/([A-Za-z0-9_:-]+)/transcripts", path)
     if m_classroom_transcripts and method == "GET":
@@ -10088,6 +11276,18 @@ async def _dispatch(request, env):
         if m_act_cal and method == "GET":
             return await api_activity_calendar_ics(m_act_cal.group(1), request, env)
 
+        m_act_mats = re.fullmatch(r"/api/activities/([A-Za-z0-9_-]+)/materials", path)
+        if m_act_mats and method == "GET":
+            return await api_list_activity_materials(m_act_mats.group(1), request, env)
+        if m_act_mats and method == "POST":
+            return await api_create_activity_material(m_act_mats.group(1), request, env)
+
+        m_act_mat_item = re.fullmatch(r"/api/activities/([A-Za-z0-9_-]+)/materials/([A-Za-z0-9_-]+)", path)
+        if m_act_mat_item and method == "GET":
+            return await api_get_activity_material(m_act_mat_item.group(1), m_act_mat_item.group(2), request, env)
+        if m_act_mat_item and method == "DELETE":
+            return await api_delete_activity_material(m_act_mat_item.group(1), m_act_mat_item.group(2), request, env)
+
         m_act_quizzes = re.fullmatch(r"/api/activities/([A-Za-z0-9_-]+)/quizzes", path)
         if m_act_quizzes and method == "POST":
             return await api_create_quiz(request, env, m_act_quizzes.group(1))
@@ -10115,6 +11315,16 @@ async def _dispatch(request, env):
 
         if path == "/api/profile/avatar" and method in ("POST", "DELETE"):
             return await (api_upload_avatar(request, env) if method == "POST" else api_remove_avatar(request, env))
+
+        if path == "/api/uploads/presigned-url" and method == "POST":
+            return await api_create_presigned_upload_url(request, env)
+
+        if path == "/api/uploads/complete" and method == "POST":
+            return await api_complete_upload(request, env)
+
+        m_mat_dl = re.fullmatch(r"/api/materials/([A-Za-z0-9_-]+)/download", path)
+        if m_mat_dl and method == "GET":
+            return await api_download_material(m_mat_dl.group(1), request, env)
 
         if path == "/api/profile/password" and method == "POST":
             return await api_change_password(request, env)

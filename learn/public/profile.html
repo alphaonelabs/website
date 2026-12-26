@@ -43,10 +43,14 @@
           <div class="flex-1 space-y-3">
             <p class="text-sm text-gray-500 dark:text-gray-400">Upload a photo to use as your profile picture.</p>
             <div class="flex flex-wrap gap-2">
-              <button type="button" onclick="document.getElementById('avatar-file-input').click()" class="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-sm font-medium transition"><i class="fas fa-upload text-xs"></i>Upload Photo</button>
+              <button id="btn-upload-avatar" type="button" onclick="document.getElementById('avatar-file-input').click()" class="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-sm font-medium transition"><i class="fas fa-upload text-xs"></i>Upload Photo</button>
               <button id="btn-remove-avatar" type="button" onclick="removeAvatar()" class="hidden inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-800 text-sm font-medium transition"><i class="fas fa-trash-alt text-xs"></i>Remove Photo</button>
             </div>
-            <p class="text-xs text-gray-400">JPG, PNG, or WebP · Max 5 MB · Resized to 256×256</p>
+            <p class="text-xs text-gray-400">JPG, PNG, or WebP · Max 10 MB · High-res direct upload</p>
+            <div id="avatar-upload-progress-wrap" class="hidden space-y-1 max-w-sm">
+              <progress id="avatar-upload-progress" max="100" aria-label="Avatar upload progress" class="w-full h-2 accent-teal-600"></progress>
+              <p id="avatar-upload-status" class="text-xs text-gray-500 dark:text-gray-400" role="status" aria-live="polite"></p>
+            </div>
           </div>
         </div>
       </div>
@@ -208,16 +212,20 @@ function flash(msg, type = 'success') {
   el._t = setTimeout(() => el.classList.add('hidden'), 5000);
 }
 
-function setAvatarDisplay(url, name, username) {
+let savedAvatarUrl = '';
+
+function setAvatarDisplay(url, name, username, isPreview = false) {
   const imgEl = document.getElementById('avatar-img');
   const initialsEl = document.getElementById('avatar-initials');
   const removeBtn = document.getElementById('btn-remove-avatar');
+  if (!isPreview) savedAvatarUrl = url || '';
   if (url) {
     imgEl.src = url;
     imgEl.classList.remove('hidden');
     initialsEl.classList.add('hidden');
     removeBtn.classList.remove('hidden');
   } else {
+    imgEl.removeAttribute('src');
     imgEl.classList.add('hidden');
     initialsEl.classList.remove('hidden');
     initialsEl.textContent = (name || username || '?').split(' ').map(w => w[0]).slice(0,2).join('').toUpperCase();
@@ -287,42 +295,235 @@ document.getElementById('profile-form').addEventListener('submit', async e => {
   }
 });
 
-async function handleAvatarFile(input) {
-  const file = input.files && input.files[0];
-  if (!file) return;
-  const allowed = ['image/jpeg', 'image/png', 'image/webp'];
-  if (!allowed.includes(file.type)) { flash('Only JPG, PNG, or WebP images are allowed.', 'error'); input.value = ''; return; }
-  if (file.size > 5 * 1024 * 1024) { flash('Image must be under 5 MB.', 'error'); input.value = ''; return; }
+function putPresignedFile(uploadUrl, file, headers, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('PUT', uploadUrl, true);
+    if (headers) {
+      Object.entries(headers).forEach(([k, v]) => {
+        if (k && v) xhr.setRequestHeader(k, v);
+      });
+    }
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && onProgress) {
+        onProgress(Math.round((e.loaded / e.total) * 100));
+      }
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) resolve();
+      else reject(new Error(`Direct storage upload failed (HTTP ${xhr.status}).`));
+    };
+    xhr.onerror = () => reject(new Error('Network error while uploading directly to storage.'));
+    xhr.onabort = () => reject(new Error('Upload was cancelled.'));
+    xhr.send(file);
+  });
+}
 
+let avatarUploadInFlight = false;
+let avatarUploadSeq = 0;
+
+function _canvasToBlob(canvas, type, quality) {
+  return new Promise((resolve) => {
+    canvas.toBlob((blob) => resolve(blob), type, quality);
+  });
+}
+
+async function prepareSanitizedAvatarBlob(file) {
+  let bitmap;
   try {
-    const bitmap = await createImageBitmap(file);
+    bitmap = await createImageBitmap(file);
+  } catch (_) {
+    throw new Error('Could not decode image file. Please select a valid JPG, PNG, or WebP.');
+  }
+  try {
+    const w = bitmap.width;
+    const h = bitmap.height;
+    if (!w || !h) {
+      throw new Error('Invalid image dimensions.');
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Could not process image in browser.');
+    ctx.drawImage(bitmap, 0, 0, w, h);
+
+    const allowedOut = ['image/jpeg', 'image/png', 'image/webp'];
+    const targetType = allowedOut.includes(file.type) ? file.type : 'image/jpeg';
+    let cleanBlob = await _canvasToBlob(canvas, targetType, 0.92);
+    if (!cleanBlob || !allowedOut.includes(cleanBlob.type)) {
+      cleanBlob = await _canvasToBlob(canvas, 'image/jpeg', 0.92);
+    }
+    if (cleanBlob && cleanBlob.size > 10 * 1024 * 1024 && cleanBlob.type !== 'image/jpeg') {
+      cleanBlob = await _canvasToBlob(canvas, 'image/jpeg', 0.90);
+    }
+    if (!cleanBlob || !cleanBlob.size) {
+      throw new Error('Could not re-encode image.');
+    }
+    if (cleanBlob.size > 10 * 1024 * 1024) {
+      throw new Error('Image must be under 10 MB.');
+    }
+    return cleanBlob;
+  } finally {
+    if (bitmap && typeof bitmap.close === 'function') bitmap.close();
+  }
+}
+
+async function uploadAvatarLegacyFallback(blob) {
+  const bitmap = await createImageBitmap(blob);
+  try {
     const MAX = 256;
     const scale = Math.min(1, MAX / Math.max(bitmap.width, bitmap.height));
-    const w = Math.round(bitmap.width * scale);
-    const h = Math.round(bitmap.height * scale);
+    const w = Math.max(1, Math.round(bitmap.width * scale));
+    const h = Math.max(1, Math.round(bitmap.height * scale));
     const canvas = document.createElement('canvas');
     canvas.width = w; canvas.height = h;
     canvas.getContext('2d').drawImage(bitmap, 0, 0, w, h);
-    const outType = file.type === 'image/png' && file.size < 100000 ? 'image/png' : 'image/jpeg';
+    const outType = blob.type === 'image/png' && blob.size < 100000 ? 'image/png' : 'image/jpeg';
     const dataUrl = canvas.toDataURL(outType, 0.85);
     const b64 = dataUrl.split(',')[1];
 
-    setAvatarDisplay(dataUrl, null, null);
-    const res = await fetch('/api/profile/avatar', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer '+token }, body: JSON.stringify({ image_data: b64, image_type: outType }) });
+    const res = await fetch('/api/profile/avatar', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify({ image_data: b64, image_type: outType }),
+    });
     const json = await res.json();
-    if (res.ok) {
-      const url = json.data.avatar_url;
-      setAvatarDisplay(url, null, null);
-      _syncAvatarToStorage(url);
-      flash('Avatar updated successfully!');
-    } else {
-      setAvatarDisplay(null, null, null);
-      flash(json.error || 'Avatar upload failed.', 'error');
-    }
-  } catch {
-    setAvatarDisplay(null, null, null);
-    flash('Could not process that image — please try a different file.', 'error');
+    if (!res.ok) throw new Error(json.error || 'Avatar upload failed.');
+    return json.data.avatar_url;
   } finally {
+    if (bitmap && typeof bitmap.close === 'function') bitmap.close();
+  }
+}
+
+function setAvatarUploadControlsDisabled(disabled) {
+  const fileEl = document.getElementById('avatar-file-input');
+  const uploadBtn = document.getElementById('btn-upload-avatar');
+  const cameraBtn = document.getElementById('btn-camera');
+  const removeBtn = document.getElementById('btn-remove-avatar');
+  if (fileEl) fileEl.disabled = disabled;
+  if (uploadBtn) uploadBtn.disabled = disabled;
+  if (cameraBtn) cameraBtn.disabled = disabled;
+  if (removeBtn) removeBtn.disabled = disabled;
+}
+
+async function handleAvatarFile(input) {
+  const file = input.files && input.files[0];
+  if (!file) return;
+  if (avatarUploadInFlight) {
+    flash('An avatar upload is already in progress.', 'info');
+    input.value = '';
+    return;
+  }
+  const allowed = ['image/jpeg', 'image/png', 'image/webp'];
+  if (!allowed.includes(file.type)) { flash('Only JPG, PNG, or WebP images are allowed.', 'error'); input.value = ''; return; }
+  if (file.size > 10 * 1024 * 1024) { flash('Image must be under 10 MB.', 'error'); input.value = ''; return; }
+
+  const opId = ++avatarUploadSeq;
+  avatarUploadInFlight = true;
+  setAvatarUploadControlsDisabled(true);
+
+  const progressWrap = document.getElementById('avatar-upload-progress-wrap');
+  const progressBar = document.getElementById('avatar-upload-progress');
+  const statusEl = document.getElementById('avatar-upload-status');
+  let previewUrl = '';
+  let completionAttempted = false;
+
+  const showProgress = (pct, msg) => {
+    if (opId !== avatarUploadSeq) return;
+    clearTimeout(progressWrap._hideTimer);
+    progressWrap.classList.remove('hidden');
+    if (typeof pct === 'number') progressBar.value = pct;
+    else progressBar.removeAttribute('value');
+    statusEl.textContent = msg || '';
+  };
+
+  showProgress(null, 'Validating and sanitizing image…');
+
+  try {
+    const cleanBlob = await prepareSanitizedAvatarBlob(file);
+    if (opId !== avatarUploadSeq) return;
+    previewUrl = URL.createObjectURL(cleanBlob);
+    setAvatarDisplay(previewUrl, null, null, true);
+    showProgress(null, 'Preparing upload…');
+
+    const presignRes = await fetch('/api/uploads/presigned-url', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify({
+        purpose: 'avatar',
+        filename: file.name || 'avatar',
+        content_type: cleanBlob.type,
+        size_bytes: cleanBlob.size,
+      }),
+    });
+
+    let avatarUrl = '';
+    if (presignRes.status === 503) {
+      showProgress(null, 'Uploading avatar…');
+      completionAttempted = true;
+      avatarUrl = await uploadAvatarLegacyFallback(cleanBlob);
+    } else {
+      const presignJson = await presignRes.json();
+      if (!presignRes.ok || !presignJson.data || !presignJson.data.upload_url) {
+        throw new Error(presignJson.error || 'Could not generate upload URL.');
+      }
+      const uploadData = presignJson.data;
+      showProgress(0, 'Uploading directly to storage…');
+      await putPresignedFile(uploadData.upload_url, cleanBlob, uploadData.headers, (pct) => {
+        showProgress(pct, `Uploading… ${pct}%`);
+      });
+
+      showProgress(null, 'Finalizing avatar…');
+      completionAttempted = true;
+      const completeRes = await fetch('/api/uploads/complete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+        body: JSON.stringify({
+          purpose: 'avatar',
+          r2_key: uploadData.r2_key,
+          content_type: cleanBlob.type,
+          size_bytes: cleanBlob.size,
+        }),
+      });
+      const completeJson = await completeRes.json();
+      if (!completeRes.ok || !completeJson.data || !completeJson.data.avatar_url) {
+        throw new Error(completeJson.error || 'Could not record uploaded avatar.');
+      }
+      avatarUrl = completeJson.data.avatar_url;
+    }
+
+    if (opId !== avatarUploadSeq) return;
+    setAvatarDisplay(avatarUrl, null, null);
+    _syncAvatarToStorage(avatarUrl);
+    showProgress(100, 'Avatar updated.');
+    flash('Avatar updated successfully!');
+  } catch (err) {
+    if (opId !== avatarUploadSeq) return;
+    if (completionAttempted) {
+      try {
+        await loadProfile();
+        _syncAvatarToStorage(savedAvatarUrl);
+      } catch (_) {
+        setAvatarDisplay(savedAvatarUrl, document.getElementById('name').value, user && user.username);
+      }
+    } else {
+      setAvatarDisplay(savedAvatarUrl, document.getElementById('name').value, user && user.username);
+    }
+    statusEl.textContent = '';
+    flash((err && err.message) || 'Could not upload that image — please try a different file.', 'error');
+  } finally {
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
+    if (opId === avatarUploadSeq) {
+      progressWrap._hideTimer = setTimeout(() => {
+        if (opId === avatarUploadSeq) {
+          progressWrap.classList.add('hidden');
+          statusEl.textContent = '';
+        }
+      }, 1500);
+      avatarUploadInFlight = false;
+      setAvatarUploadControlsDisabled(false);
+    }
     input.value = '';
   }
 }
