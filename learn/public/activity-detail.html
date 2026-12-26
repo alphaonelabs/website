@@ -250,6 +250,7 @@
     </form>
   </dialog>
 </main>
+<script src="/js/session-time.js"></script>
 <script>
   const API = '';
   const token = localStorage.getItem('edu_token');
@@ -459,15 +460,14 @@
 
   function formatGoogleCalendarUrl(title, startStr, endStr, details, location) {
     function toGCalDate(s) {
-      if (!s) return '';
-      const d = new Date(s);
-      if (isNaN(d.getTime())) return '';
+      const d = SessionTime.parse(s);
+      if (!d) return '';
       return d.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
     }
     const start = toGCalDate(startStr);
     let end = toGCalDate(endStr);
     if (!end && start) {
-      const d = new Date(startStr);
+      const d = SessionTime.parse(startStr);
       d.setHours(d.getHours() + 1);
       end = d.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
     }
@@ -537,7 +537,7 @@
             '<p class="font-extrabold text-sm m-0">' + esc(s.title || 'Session') + '</p>' +
             (labels ? '<div class="flex flex-wrap gap-2 mt-2">' + labels + '</div>' : '') +
             (s.cancel_reason ? '<p class="ad-session-meta ad-session-reason">Reason: ' + esc(s.cancel_reason) + '</p>' : '') +
-            (s.start_time ? '<p class="ad-session-meta"><i class="far fa-clock" aria-hidden="true"></i>' + esc(s.start_time) + (s.end_time ? ' - ' + esc(s.end_time) : '') + '</p>' : '') +
+            (s.start_time ? '<p class="ad-session-meta"><i class="far fa-clock" aria-hidden="true"></i>' + esc(SessionTime.format(s.start_time, s.end_time)) + '</p>' : '') +
             (locked ? '<p class="ad-session-meta"><i class="fas fa-lock" aria-hidden="true"></i>Join to see location and details</p>' :
               (s.location ? '<p class="ad-session-meta"><i class="fas fa-location-dot" aria-hidden="true"></i>' + esc(s.location) + '</p>' : '') +
               (s.description ? '<p class="ad-session-meta">' + esc(s.description) + '</p>' : '')) +
@@ -561,12 +561,6 @@
   let editInitial = {};
   let dialogSaving = false;
 
-  // "2030-01-31 18:30Z" -> value for a datetime-local input, plus the offset the input cannot hold.
-  function splitSessionTime(value) {
-    const match = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?)(?:\.\d+)?(Z|[+-]\d{2}:\d{2})?$/.exec(value || '');
-    return match ? { local: match[1] + 'T' + match[2], offset: match[3] || '' } : { local: '', offset: '' };
-  }
-
   function showDialogError(dialog, message) {
     const el = dialog.querySelector('[data-dialog-error]');
     el.textContent = message;
@@ -578,8 +572,8 @@
     fields.title.value = session.title || '';
     fields.description.value = session.description || '';
     fields.location.value = session.location || '';
-    fields.start_time.value = splitSessionTime(session.start_time).local;
-    fields.end_time.value = splitSessionTime(session.end_time).local;
+    fields.start_time.value = SessionTime.toLocalInput(session.start_time);
+    fields.end_time.value = SessionTime.toLocalInput(session.end_time);
     // Read back what the inputs hold: browsers normalise times and line breaks.
     editInitial = {};
     ['title', 'description', 'start_time', 'end_time', 'location'].forEach(name => { editInitial[name] = fields[name].value; });
@@ -599,11 +593,18 @@
     Object.keys(editInitial).forEach(name => {
       const value = editForm.elements[name].value;
       if (value === editInitial[name]) return;
-      const isTime = name === 'start_time' || name === 'end_time';
-      changes[name] = isTime && value
-        ? value.replace('T', ' ') + splitSessionTime(dialogSession[name]).offset
-        : value.trim();
+      changes[name] = value.trim();
     });
+    // The server compares start and end, so send both in UTC when either changed.
+    if ('start_time' in changes || 'end_time' in changes) {
+      ['start_time', 'end_time'].forEach(name => {
+        const value = editForm.elements[name].value;
+        const stored = dialogSession[name] || '';
+        const changed = name in changes;
+        if (!changed && stored && !value) return; // a stored value the input cannot show: leave it alone
+        changes[name] = changed || SessionTime.isLegacy(stored) ? SessionTime.toUtc(value) : stored;
+      });
+    }
     return changes;
   }
 
