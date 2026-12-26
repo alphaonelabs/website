@@ -55,8 +55,15 @@ class DB:
         return Stmt(self.con, sql)
 
     async def batch(self, stmts):
-        for s in stmts:
-            await s.run()
+        self.con.execute("SAVEPOINT batch")
+        try:
+            for s in stmts:
+                await s.run()
+        except Exception:
+            self.con.execute("ROLLBACK TO batch")
+            raise
+        finally:
+            self.con.execute("RELEASE batch")
 
 
 @pytest.fixture
@@ -188,10 +195,14 @@ def test_account_deletion_fails_if_vote_cleanup_fails(env, monkeypatch):
     for column in ("username_hash", "email_hash", "name", "username", "email", "email_verified"):
         con.execute(f"ALTER TABLE users ADD COLUMN {column}")
     con.execute("CREATE TABLE activity_carts (id TEXT, user_id TEXT)")
+    con.execute("CREATE TABLE activity_cart_items (cart_id TEXT)")
+    con.execute("INSERT INTO activity_carts VALUES ('c1', 'a')")
+    con.execute("INSERT INTO activity_cart_items VALUES ('c1')")
     con.execute("DROP TABLE feature_suggestion_votes")
     status = call(w.api_delete_account, env, user="a", method="DELETE", body={"confirmation": "DELETE"})[0]
     assert status == 500
     assert con.execute("SELECT password_hash FROM users WHERE id='a'").fetchone()[0] == "x"
+    assert con.execute("SELECT COUNT(*) FROM activity_cart_items").fetchone()[0] == 1
 
 
 def test_vote_returns_404_if_suggestion_deleted_before_insert(env, monkeypatch):
@@ -249,3 +260,26 @@ def test_vote_propagates_insert_error_if_suggestion_exists(env, monkeypatch):
             method="POST",
             body={"vote": 1},
         )
+
+def test_account_deletion_anonymises_once(env, monkeypatch):
+    async def fake_encrypt(value, _key):
+        return value
+
+    monkeypatch.setattr(w, "encrypt_aes", fake_encrypt)
+    con = env.DB.con
+    for column in ("username_hash", "email_hash", "name", "username", "email", "email_verified"):
+        con.execute(f"ALTER TABLE users ADD COLUMN {column}")
+    con.execute("CREATE TABLE activity_carts (id TEXT, user_id TEXT)")
+    con.execute("CREATE TABLE activity_cart_items (cart_id TEXT)")
+
+    statements = []
+    original_prepare = env.DB.prepare
+
+    def prepare(sql):
+        statements.append(sql)
+        return original_prepare(sql)
+
+    monkeypatch.setattr(env.DB, "prepare", prepare)
+    status = call(w.api_delete_account, env, user="a", method="DELETE", body={"confirmation": "DELETE"})[0]
+    assert status == 200
+    assert sum(sql.startswith("UPDATE users") for sql in statements) == 1

@@ -3710,10 +3710,28 @@ async def api_delete_account(req, env):
     deleted_label = f"deleted-{uid[:8]}"
     deleted_email = f"deleted-{uid}@alphaonelabs.invalid"
     try:
-        cart_rows = await env.DB.prepare("SELECT id FROM activity_carts WHERE user_id=?").bind(uid).all()
-        for cart in cart_rows.results or []:
-            await env.DB.prepare("DELETE FROM activity_cart_items WHERE cart_id=?").bind(cart.id).run()
-        await env.DB.prepare("DELETE FROM feature_suggestion_votes WHERE user_id=?").bind(uid).run()
+        # Encrypt first, so nothing can fail between the mandatory writes
+        anonymise = env.DB.prepare(
+            "UPDATE users SET username_hash=?,email_hash=?,name=?,username=?,email=?,password_hash=?,role=?,email_verified=0 WHERE id=?"
+        ).bind(
+            blind_index(deleted_label, enc),
+            blind_index(deleted_email, enc),
+            await encrypt_aes("Deleted user", enc),
+            await encrypt_aes(deleted_label, enc),
+            await encrypt_aes(deleted_email, enc),
+            "deleted:" + os.urandom(24).hex(),
+            "deleted",
+            uid,
+        )
+        # One transaction: all of these apply, or none do
+        await env.DB.batch([
+            env.DB.prepare(
+                "DELETE FROM activity_cart_items WHERE cart_id IN (SELECT id FROM activity_carts WHERE user_id=?)"
+            ).bind(uid),
+            env.DB.prepare("DELETE FROM feature_suggestion_votes WHERE user_id=?").bind(uid),
+            anonymise,
+        ])
+
         cleanup_sql = [
             "DELETE FROM notification_preferences WHERE user_id=?",
             "DELETE FROM notifications WHERE user_id=?",
@@ -3743,19 +3761,6 @@ async def api_delete_account(req, env):
             ).bind(uid).run()
         except Exception:
             pass
-
-        await env.DB.prepare(
-            "UPDATE users SET username_hash=?,email_hash=?,name=?,username=?,email=?,password_hash=?,role=?,email_verified=0 WHERE id=?"
-        ).bind(
-            blind_index(deleted_label, enc),
-            blind_index(deleted_email, enc),
-            await encrypt_aes("Deleted user", enc),
-            await encrypt_aes(deleted_label, enc),
-            await encrypt_aes(deleted_email, enc),
-            "deleted:" + os.urandom(24).hex(),
-            "deleted",
-            uid,
-        ).run()
     except Exception as exc:
         await capture_exception(exc, req, env, "api_delete_account")
         return err("Could not delete account", 500)
