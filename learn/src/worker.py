@@ -5292,6 +5292,10 @@ def _legacy_feature_summary(record: Dict[str, Any]) -> Dict[str, Any]:
     )))
     if model == SUCCESS_STORY_MODEL and fields.get("image_key"):
         image_url = _story_upload_url(pk, fields)
+    elif (model == SUCCESS_STORY_MODEL and "moderation_status" in fields
+          and image_url.startswith(("http://", "https://"))):
+        # A linked image can change after review, so it is neither loaded nor shown.
+        image_url = ""
     created_at = _legacy_pick(fields, (
         "published_at", "created_at", "updated_at", "uploaded_at", "awarded_at",
         "submitted_at", "start_date", "joined_at",
@@ -10160,7 +10164,7 @@ async def _success_story_authors(env, user_ids) -> Dict[str, Dict[str, str]]:
         chunk = ids[start:start + 90]
         try:
             res = await env.DB.prepare(
-                "SELECT u.id,u.name,u.role,p.avatar_url FROM users u"
+                "SELECT u.id,u.name,u.role,p.avatar_url,p.is_profile_public FROM users u"
                 " LEFT JOIN user_profiles p ON p.user_id=u.id"
                 f" WHERE u.id IN ({','.join(['?'] * len(chunk))})"
             ).bind(*chunk).all()
@@ -10170,6 +10174,9 @@ async def _success_story_authors(env, user_ids) -> Dict[str, Dict[str, str]]:
         for row in res.results or []:
             if row.role == "deleted":
                 authors[row.id] = {"name": "Former member", "avatar_url": ""}
+                continue
+            # Same rule as the public profile page: private stays anonymous.
+            if not getattr(row, "is_profile_public", 0):
                 continue
             name = await decrypt_aes(row.name or "", env.ENCRYPTION_KEY)
             avatar = str(row.avatar_url or "")
@@ -10248,6 +10255,9 @@ async def _find_success_story(env, pk: str):
     found = await _load_success_stories(env, where=" AND legacy_pk=?", binds=(pk,), limit=1)
     return found[0] if found else None
 
+def _story_time() -> str:
+    """Sortable UTC time, with microseconds, in the column's format."""
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")
 
 def _story_row_model(fields: Dict[str, Any]) -> str:
     return {"pending": STORY_PENDING_MODEL, "rejected": STORY_REJECTED_MODEL}.get(
@@ -10258,9 +10268,16 @@ async def _write_success_story(env, row, record) -> bool:
     """Save an updated story. False means it changed or there is no free slot."""
     payload = await encrypt_aes(json.dumps(record), env.ENCRYPTION_KEY)
     model = _story_row_model(record["fields"])
-    sql = ("UPDATE legacy_records SET legacy_model=?, payload=?, updated_at=datetime('now')"
+    if model == STORY_PENDING_MODEL:
+        # For pending rows updated_at is when they entered review: keep it
+        # while they stay pending, so it gives the queue a stable order.
+        time_sql = "CASE WHEN legacy_model=? THEN updated_at ELSE ? END"
+        time_binds = [STORY_PENDING_MODEL, _story_time()]
+    else:
+        time_sql, time_binds = "datetime('now')", []
+    sql = (f"UPDATE legacy_records SET legacy_model=?, payload=?, updated_at={time_sql}"
            " WHERE id=? AND payload=?")
-    binds = [model, payload, row.id, row.payload]
+    binds = [model, payload, *time_binds, row.id, row.payload]
     if model == STORY_PENDING_MODEL:
         # Entering review needs a free slot. An already pending row keeps its own.
         sql += (" AND (legacy_model=? OR"
@@ -10329,10 +10346,10 @@ async def api_create_success_story(req, env):
         # One statement, so concurrent requests cannot both take the last slot.
         result = await env.DB.prepare(
             "INSERT INTO legacy_records (id, legacy_model, legacy_pk, user_id, payload, created_at, updated_at)"
-            " SELECT ?, ?, ?, ?, ?, datetime('now'), datetime('now')"
+            " SELECT ?, ?, ?, ?, ?, datetime('now'), ?"
             " WHERE (SELECT COUNT(*) FROM legacy_records WHERE legacy_model=? AND user_id=?) < ?"
         ).bind(
-            story_id, STORY_PENDING_MODEL, story_id, user["id"], payload,
+            story_id, STORY_PENDING_MODEL, story_id, user["id"], payload, _story_time(),
             STORY_PENDING_MODEL, user["id"], _STORY_MAX_PENDING,
         ).run()
         if getattr(getattr(result, "meta", None), "changes", None) == 0:
@@ -10426,14 +10443,15 @@ async def api_change_success_story(req, env, story_id: str):
                 new_key = await _put_story_image(env, image)
                 fields["image_key"] = new_key
         fields["updated_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        # Edited content goes back to review, so approval cannot be bypassed.
-        if not (user.get("role") == "admin" and role == "admin"):
-            fields["moderation_status"] = "pending"
+        # Every edit, including an admin's own, goes back to review.
+        fields["moderation_status"] = "pending"
         record["fields"] = fields
         write_attempted = True
         if not await _write_success_story(env, row, record):
             await _delete_story_image(env, new_key)
-            if not was_pending and fields.get("moderation_status") == "pending":
+            current = await _find_success_story(env, story_id)
+            # Only an unchanged story can have been refused for lack of a slot.
+            if current and current[0].payload == row.payload and not was_pending:
                 pending = await _load_success_stories(
                     env, (STORY_PENDING_MODEL,), " AND user_id=?", (user["id"],))
                 if len(pending) >= _STORY_MAX_PENDING:
@@ -10459,21 +10477,21 @@ async def api_moderate_success_stories(req, env, story_id: str = ""):
 
         if req.method.upper() == "GET":
             params = parse_qs(urlparse(req.url).query)
-            after_created = (params.get("after_created") or [""])[0][:40]
+            after_time = (params.get("after_time") or [""])[0][:40]
             after_id = (params.get("after_id") or [""])[0][:100]
             size = 50
             # Continue after the last row seen, so decisions made in the
             # meantime cannot shift a pending story past the next page.
             res = await env.DB.prepare(
                 "SELECT id,legacy_pk,user_id,payload,created_at,updated_at FROM legacy_records"
-                " WHERE legacy_model=? AND (created_at>? OR (created_at=? AND id>?))"
-                " ORDER BY created_at ASC, id ASC LIMIT ?"
-            ).bind(STORY_PENDING_MODEL, after_created, after_created, after_id, size + 1).all()
+                " WHERE legacy_model=? AND (updated_at>? OR (updated_at=? AND id>?))"
+                " ORDER BY updated_at ASC, id ASC LIMIT ?"
+            ).bind(STORY_PENDING_MODEL, after_time, after_time, after_id, size + 1).all()
             rows = res.results or []
             next_cursor = None
             if len(rows) > size:
                 last = rows[size - 1]
-                next_cursor = {"after_created": last.created_at, "after_id": last.id}
+                next_cursor = {"after_time": last.updated_at, "after_id": last.id}
             stories = await _decrypt_story_rows(env, rows[:size])
             return ok({"stories": await _success_story_views(env, stories),
                        "next_cursor": next_cursor})

@@ -182,14 +182,28 @@
   async function loadModeration(cursor) {
     // A refresh from the first page makes all earlier requests obsolete.
     if (!cursor) queueGeneration += 1;
-    const generation = queueGeneration;
     const query = cursor ? '?' + new URLSearchParams(cursor) : '';
-    const data = await api('/api/admin/success-stories' + query);
-    if (generation !== queueGeneration) return;
+    const generation = queueGeneration;
     const holder = document.getElementById('story-moderation');
-    if (!cursor) {
-      holder.replaceChildren(el('h3', 'text-xl font-bold text-gray-900 dark:text-gray-100', 'Awaiting review'));
+    const heading = () => el('h3', 'text-xl font-bold text-gray-900 dark:text-gray-100', 'Awaiting review');
+    let data;
+    try {
+      data = await api('/api/admin/success-stories' + query);
+    } catch (err) {
+      if (generation !== queueGeneration) return;
+      if (!cursor) {
+        // The old cards and "Load more" button are out of date, so offer a retry.
+        const retry = button('Retry loading the queue', () => {
+          retry.disabled = true;
+          loadModeration().catch((error) => showMessage(error.message, true));
+        });
+        holder.replaceChildren(heading(), retry);
+        holder.classList.remove('hidden');
+      }
+      throw err;
     }
+    if (generation !== queueGeneration) return;
+    if (!cursor) holder.replaceChildren(heading());
     data.stories.forEach((story) => {
       const decide = (status) => async (event) => {
         event.target.disabled = true;
@@ -261,16 +275,11 @@
       if (target) body.updated_at = target.updated_at;
       const path = '/api/success-stories' + (target ? '/' + encodeURIComponent(target.id) : '');
       const result = await api(path, target ? 'PATCH' : 'POST', body);
-      if (target && result.status === 'published' && editorId === startedIn) {
-        window.location.reload();
-        return;
-      }
-      if (target && result.status !== 'published') removePublicCard(target.id);
+      if (target) removePublicCard(target.id);
       if (editorId === startedIn) closeForm();
-      showMessage(result.status === 'published'
-        ? 'Saved. Reload to see the change.'
-        : 'Submitted. It will appear publicly once a moderator approves it.');
+      showMessage('Submitted. It will appear publicly once a moderator approves it.');
       await loadMine();
+      if (user && user.role === 'admin') await loadModeration();
     } catch (err) {
       showMessage(err.message, true);
     } finally {

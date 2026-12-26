@@ -21,6 +21,7 @@ class FakeDB:
         self.rows = []
         self.roles = {"mod": "admin"}
         self.fail = False
+        self.private = set()
         self.commit_then_fail = False
 
     def prepare(self, sql):
@@ -47,14 +48,29 @@ class _Stmt:
     async def all(self):
         self._check()
         if "FROM users" in self.sql:
-            return MockRow(results=[
-                MockRow(id=uid, name=_fake_cipher("Ada"), role="x", avatar_url="") for uid in self.args])
-        if "created_at>?" in self.sql:
-            model, created, _, after_id, limit = self.args
-            rows = sorted((r for r in self.db.rows if r.legacy_model == model
-                           and (r.created_at, r.id) > (created, after_id)),
-                          key=lambda r: (r.created_at, r.id))
-            return MockRow(results=[MockRow(**vars(r)) for r in rows[:limit]])
+           return MockRow(results=[
+               MockRow(
+                   id=uid,
+                   name=_fake_cipher("Ada"),
+                   role="x",
+                   avatar_url="",
+                   is_profile_public=int(uid not in self.db.private)
+                )
+                for uid in self.args
+            ])
+        if "updated_at>?" in self.sql:
+            model, after_time, _, after_id, limit = self.args
+            rows = sorted(
+                (
+                    r for r in self.db.rows
+                    if r.legacy_model == model
+                    and (r.updated_at, r.id) > (after_time, after_id)
+            ),
+            key=lambda r: (r.updated_at, r.id)
+            )
+            return MockRow(
+                results=[MockRow(**vars(r)) for r in rows[:limit]]
+            )
         args = list(self.args)
         limit, offset = args[-2:]
         args = args[:-2]
@@ -73,46 +89,30 @@ class _Stmt:
         self._check()
         a, changes = self.args, 0
         if self.sql.startswith("INSERT"):
-            pending = [
-                r for r in self.db.rows
-                if r.legacy_model == a[5] and r.user_id == a[6]
-           ]
-            if len(pending) < a[7]:
-                self.db.rows.append(
-                    MockRow(
-                        id=a[0],
-                        legacy_model=a[1],
-                        legacy_pk=a[2],
-                        user_id=a[3],
-                        payload=a[4],
-                        created_at="2026-01-01",
-                        updated_at="2026-01-01"
-                    )
-                )
+            pending = [r for r in self.db.rows if r.legacy_model == a[6] and r.user_id == a[7]]
+            if len(pending) < a[8]:
+                self.db.rows.append(MockRow(id=a[0], legacy_model=a[1], legacy_pk=a[2], user_id=a[3],
+                                            payload=a[4], created_at="2026-01-01", updated_at=a[5]))
                 changes = 1
-
         else:
             update = self.sql.startswith("UPDATE")
             where = self.sql.split(" WHERE ")[1]
-            key = a[2:] if update else a
+            timed = "CASE WHEN" in self.sql
+            key = a[4:] if timed else a[2:] if update else a
             for row in list(self.db.rows):
                 if row.id != key[0] or ("payload=?" in where and row.payload != key[1]):
                     continue
-
                 if "COUNT(*)" in where and row.legacy_model != key[2]:
-                    pending = [
-                        r for r in self.db.rows
-                        if r.legacy_model == key[3] and r.user_id == key[4]
-                    ]
-
+                    pending = [r for r in self.db.rows
+                               if r.legacy_model == key[3] and r.user_id == key[4]]
                     if len(pending) >= key[5]:
                         continue
-
                 if update:
+                    if not (timed and row.legacy_model == a[2]):
+                        row.updated_at = a[3] if timed else "2026-01-01 00:00:00"
                     row.legacy_model, row.payload = a[0], a[1]
                 else:
                     self.db.rows.remove(row)
-
                 changes += 1
         if self.db.commit_then_fail:
             raise RuntimeError("lost the acknowledgement")
@@ -457,3 +457,57 @@ class TestImagesAndErrors:
         res = await call(env, "POST", "/api/success-stories", story(), auth(env))
         assert res.status == 500
         assert "secret detail" not in res.body
+
+class TestPrivacyAndReview:
+    async def test_private_profile_is_not_disclosed(self, env):
+        env.DB.private.add("alice")
+        sid = await create(env)
+        await decide(env, sid)
+        html = await page(env)
+        assert ">Ada<" not in html and "Community member" in html
+
+    async def test_admin_owner_edit_needs_review(self, env):
+        env.DB.roles["alice"] = "admin"
+        sid = await create(env)
+        await decide(env, sid)
+        res = await call(env, "PATCH", f"/api/success-stories/{sid}",
+                         {"title": "New", "updated_at": await version(env, sid)},
+                         auth(env, "alice", "admin"))
+        assert res.json()["data"]["status"] == "pending"
+        assert await public_titles(env) == []
+
+    async def test_linked_cover_dropped_once_reviewed(self, env):
+        seed_legacy(env, featured_image="https://tracker.example/a.png")
+        assert "tracker.example" in await page(env)
+        await edit(env, "7", title="Updated")
+        res = await call(env, "GET", "/api/admin/success-stories", headers=admin_auth(env))
+        assert res.json()["data"]["stories"][0]["image_url"] == ""
+
+    async def test_resubmission_joins_the_end_of_the_queue(self, env):
+        seed_legacy(env)
+        first = await create(env, "bob")
+        await edit(env, "7", title="Resubmitted")
+        res = await call(env, "GET", "/api/admin/success-stories", headers=admin_auth(env))
+        assert [s["id"] for s in res.json()["data"]["stories"]] == [first, "7"]
+
+    async def test_editing_a_pending_story_keeps_its_place(self, env):
+        first = await create(env)
+        entered = env.DB.rows[0].updated_at
+        await edit(env, first, title="Fixed typo")
+        assert env.DB.rows[0].updated_at == entered
+
+    async def test_concurrent_change_at_the_cap_is_a_conflict(self, env, monkeypatch):
+        sid = await create(env)
+        await decide(env, sid)
+        seen = await version(env, sid)
+        for _ in range(4):
+            await create(env)
+        real = worker._write_success_story
+
+        async def other_tab_saves_first(env_, row, record):
+            monkeypatch.setattr(worker, "_write_success_story", real)
+            assert (await edit(env_, sid, seen, title="Tab A")).status == 200
+            return await real(env_, row, record)
+
+        monkeypatch.setattr(worker, "_write_success_story", other_tab_saves_first)
+        assert (await edit(env, sid, seen, title="Tab B")).status == 409
