@@ -418,3 +418,125 @@ class TestDeleteActivityMaterial:
         del_stmt.bind.assert_called_once_with("mat-1", "act-1")
         del_stmt.bind.return_value.run.assert_awaited_once()
         env_ok.MY_BUCKET.delete.assert_awaited_once_with("materials/act-1/slides.pdf")
+
+
+class TestMaterialCompletionAndFormDataWrapper:
+    async def test_complete_upload_idempotent_on_duplicate_r2_key(self):
+        act_row = MockRow(id="act-1", title="Python 101", host_id="uid-alice")
+        insert_stmt = make_stmt()
+        insert_stmt.bind.return_value.run.side_effect = Exception("UNIQUE constraint failed: activity_materials.file_r2_key")
+        existing_row = MockRow(
+            id="mat-existing",
+            activity_id="act-1",
+            session_id=None,
+            title="Week 1 Slides",
+            description="Intro",
+            material_type="pdf",
+            file_url="/media/materials/act-1/slides.pdf",
+            file_r2_key="materials/act-1/slides.pdf",
+            external_url=None,
+            display_order=0,
+            is_downloadable=1,
+            requires_enrollment=1,
+            due_date=None,
+            legacy_metadata=json.dumps({"content_type": "application/pdf", "size_bytes": 1024}),
+        )
+        env = make_env(db=MockDB([
+            make_stmt(first=act_row),
+            insert_stmt,
+            make_stmt(first=existing_row),
+        ]))
+        mock_bucket = MagicMock()
+        mock_bucket.head = AsyncMock(return_value=MockRow(size=1024))
+        mock_bucket.delete = AsyncMock()
+        env.MY_BUCKET = mock_bucket
+
+        r = await worker._dispatch(
+            json_request(
+                "/api/uploads/complete",
+                {
+                    "purpose": "material",
+                    "activity_id": "act-1",
+                    "title": "Week 1 Slides",
+                    "r2_key": "materials/act-1/slides.pdf",
+                    "content_type": "application/pdf",
+                    "size_bytes": 1024,
+                },
+                headers=_auth(),
+            ),
+            env,
+        )
+        assert r.status == 200
+        mat = _parse(r)["data"]["material"]
+        assert mat["id"] == "mat-existing"
+        assert mat["file_r2_key"] == "materials/act-1/slides.pdf"
+        mock_bucket.delete.assert_not_awaited()
+
+    async def test_complete_upload_cleans_r2_on_db_failure(self):
+        act_row = MockRow(id="act-1", title="Python 101", host_id="uid-alice")
+        insert_stmt = make_stmt()
+        insert_stmt.bind.return_value.run.side_effect = Exception("D1 outage")
+        env = make_env(db=MockDB([make_stmt(first=act_row), insert_stmt]))
+        mock_bucket = MagicMock()
+        mock_bucket.head = AsyncMock(return_value=MockRow(size=2048))
+        mock_bucket.delete = AsyncMock()
+        env.MY_BUCKET = mock_bucket
+
+        r = await worker._dispatch(
+            json_request(
+                "/api/uploads/complete",
+                {
+                    "purpose": "material",
+                    "activity_id": "act-1",
+                    "title": "Broken",
+                    "r2_key": "materials/act-1/broken.pdf",
+                    "content_type": "application/pdf",
+                    "size_bytes": 2048,
+                },
+                headers=_auth(),
+            ),
+            env,
+        )
+        assert r.status == 500
+        mock_bucket.delete.assert_awaited_once_with("materials/act-1/broken.pdf")
+
+    async def test_multipart_form_data_wrapper_reads_content_type_for_extensionless_file(self):
+        class _FileWrapper:
+            name = "lesson"
+            content_type = "application/pdf"
+
+            async def array_buffer(self):
+                return b"%PDF-1.4\nExtensionless"
+
+        class _FormWrapper:
+            def __init__(self):
+                self._items = {
+                    "title": "Extensionless Lesson",
+                    "file": _FileWrapper(),
+                }
+
+            def get(self, key):
+                return self._items.get(key)
+
+        req = MockRequest(
+            method="POST",
+            url="http://localhost/api/activities/act-1/materials",
+            headers={**_auth(), "Content-Type": "multipart/form-data; boundary=x"},
+        )
+        req.form_data = AsyncMock(return_value=_FormWrapper())
+
+        insert_stmt = make_stmt()
+        env = make_env(db=MockDB([
+            make_stmt(first=MockRow(id="act-1", title="Py", host_id="uid-alice")),
+            insert_stmt,
+        ]))
+        env.MY_BUCKET = MagicMock(put=AsyncMock())
+
+        r = await worker._dispatch(req, env)
+        assert r.status == 200
+        mat = _parse(r)["data"]["material"]
+        assert mat["title"] == "Extensionless Lesson"
+        assert mat["content_type"] == "application/pdf"
+        assert mat["file_r2_key"].endswith(".pdf")
+        env.MY_BUCKET.put.assert_awaited_once()
+

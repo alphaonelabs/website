@@ -1341,6 +1341,7 @@ async def init_db(env):
         )""",
         "CREATE INDEX IF NOT EXISTS idx_activity_materials_activity ON activity_materials(activity_id)",
         "CREATE INDEX IF NOT EXISTS idx_activity_materials_session ON activity_materials(session_id)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_activity_materials_r2_key ON activity_materials(file_r2_key) WHERE file_r2_key IS NOT NULL AND file_r2_key != ''",
         """CREATE TABLE IF NOT EXISTS legacy_records (
             id           TEXT PRIMARY KEY,
             legacy_model TEXT NOT NULL,
@@ -10354,9 +10355,23 @@ async def api_complete_upload(req, env):
         )
     except Exception as e:
         await capture_exception(e, req, env, "api_complete_upload.material_db")
+        try:
+            del_fn = getattr(bucket, "delete", None)
+            if callable(del_fn):
+                del_res = del_fn(r2_key)
+                if inspect.isawaitable(del_res):
+                    await del_res
+        except Exception:
+            pass
         return err("Failed to record material metadata", 500)
 
     return ok({"material": mat}, "Material recorded successfully")
+
+
+def _is_unique_constraint_error(exc: Exception) -> bool:
+    """Return True when an exception indicates a SQLite UNIQUE constraint violation."""
+    msg = (str(exc) or "").lower()
+    return "unique constraint" in msg or "constraint failed" in msg
 
 
 def _infer_material_type(content_type: str, explicit_type: str = "") -> str:
@@ -10372,6 +10387,28 @@ def _infer_material_type(content_type: str, explicit_type: str = "") -> str:
     if content_type in ("text/x-python", "application/json"):
         return "code"
     return "document"
+
+
+def _format_material_row_dict(row) -> Dict[str, Any]:
+    """Serialize an activity_materials DB row into an API material dictionary."""
+    meta = _parse_material_metadata(getattr(row, "legacy_metadata", ""))
+    return {
+        "id": row.id,
+        "activity_id": row.activity_id,
+        "session_id": getattr(row, "session_id", None),
+        "title": row.title,
+        "description": getattr(row, "description", "") or "",
+        "material_type": getattr(row, "material_type", "") or "document",
+        "file_url": getattr(row, "file_url", None),
+        "file_r2_key": getattr(row, "file_r2_key", None),
+        "external_url": getattr(row, "external_url", None),
+        "display_order": int(getattr(row, "display_order", 0) or 0),
+        "is_downloadable": bool(int(getattr(row, "is_downloadable", 0) or 0)),
+        "requires_enrollment": bool(int(getattr(row, "requires_enrollment", 1) or 0)),
+        "due_date": getattr(row, "due_date", None),
+        "content_type": meta.get("content_type"),
+        "size_bytes": meta.get("size_bytes"),
+    }
 
 
 async def _insert_activity_material_record(
@@ -10431,6 +10468,16 @@ async def _insert_activity_material_record(
         if _is_no_such_table_error(exc):
             await init_db(env)
             await _run_insert()
+        elif r2_key and _is_unique_constraint_error(exc):
+            existing = await env.DB.prepare(
+                "SELECT id,activity_id,session_id,title,description,material_type,"
+                "file_url,file_r2_key,external_url,display_order,is_downloadable,"
+                "requires_enrollment,due_date,legacy_metadata"
+                " FROM activity_materials WHERE file_r2_key=? LIMIT 1"
+            ).bind(r2_key).first()
+            if existing and getattr(existing, "activity_id", None) == act_id:
+                return _format_material_row_dict(existing)
+            raise
         else:
             raise
 
@@ -10471,7 +10518,7 @@ async def _parse_multipart_material(req):
                 fields[key] = val
         if file_obj is not None and not isinstance(file_obj, str):
             file_name = str(getattr(file_obj, "name", "") or "")
-            file_ct = str(getattr(file_obj, "type", "") or "")
+            file_ct = str(getattr(file_obj, "content_type", None) or getattr(file_obj, "type", "") or "")
             ab_fn = getattr(file_obj, "array_buffer", None) or getattr(file_obj, "arrayBuffer", None)
             if callable(ab_fn):
                 buf = await ab_fn()

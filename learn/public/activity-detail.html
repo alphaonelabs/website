@@ -1057,10 +1057,21 @@
 
     try {
       const headers = token ? { Authorization: 'Bearer ' + token } : {};
-      const res = await fetch('/api/activities/' + encodeURIComponent(activityId) + '/materials', { headers });
-      const body = await res.json();
-      if (!res.ok) throw new Error(body.error || 'Failed to load materials');
-      const items = (body.data && body.data.materials) || [];
+      const items = [];
+      let offset = 0;
+      const pageSize = 50;
+      while (true) {
+        const res = await fetch(
+          '/api/activities/' + encodeURIComponent(activityId) + '/materials?limit=' + pageSize + '&offset=' + offset,
+          { headers }
+        );
+        const body = await res.json();
+        if (!res.ok) throw new Error(body.error || 'Failed to load materials');
+        const pageItems = (body.data && body.data.materials) || [];
+        items.push(...pageItems);
+        if (!body.data || !body.data.has_more || !pageItems.length) break;
+        offset += pageItems.length;
+      }
 
       if (countEl) countEl.textContent = items.length + (items.length === 1 ? ' item' : ' items');
       if (!items.length && !isHost) {
