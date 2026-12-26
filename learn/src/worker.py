@@ -9962,10 +9962,13 @@ async def api_list_feature_suggestions(req, env):
             binds.append(value)
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
     newest = (params.get("sort") or [""])[0] == "newest"
-    order = "s.created_at DESC" if newest else "vote_count DESC, s.created_at DESC"
+    order = "s.created_at DESC" if newest else "score DESC, s.created_at DESC"
     res = await env.DB.prepare(
         "SELECT s.id,s.user_id,s.title,s.description,s.category,s.status,s.created_at,"
-        " COUNT(v.user_id) AS vote_count, COALESCE(MAX(v.user_id=?),0) AS has_voted"
+        " COALESCE(SUM(v.value=1),0) AS yes_count,"
+        " COALESCE(SUM(v.value=-1),0) AS no_count,"
+        " COALESCE(SUM(v.value),0) AS score,"
+        " COALESCE(MAX(CASE WHEN v.user_id=? THEN v.value END),0) AS my_vote"
         " FROM feature_suggestions s"
         " LEFT JOIN feature_suggestion_votes v ON v.feature_id=s.id"
         + where + " GROUP BY s.id ORDER BY " + order + " LIMIT 200"
@@ -9977,7 +9980,7 @@ async def api_list_feature_suggestions(req, env):
         items.append({
             "id": r.id, "title": r.title, "description": r.description,
             "category": r.category, "status": r.status, "created_at": r.created_at,
-            "vote_count": int(r.vote_count), "has_voted": bool(r.has_voted),
+            "yes_count": int(r.yes_count), "no_count": int(r.no_count), "my_vote": int(r.my_vote),
             "can_modify": admin or (owner and r.status == "open"),
         })
     return json_resp({"suggestions": items, "is_admin": admin})
@@ -10044,25 +10047,35 @@ async def api_feature_suggestion_item(req, env, feature_id: str):
     ).bind(*values, body.get("status", row.status), feature_id).run()
     return ok(None, "Suggestion updated")
 
-
 async def api_feature_suggestion_vote(req, env, feature_id: str):
     user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
     if not user:
         return err("Authentication required", 401)
     if not await env.DB.prepare("SELECT id FROM feature_suggestions WHERE id=?").bind(feature_id).first():
         return err("Suggestion not found", 404)
-    voting = req.method.upper() == "POST"
-    sql = (
-        "INSERT OR IGNORE INTO feature_suggestion_votes (feature_id,user_id) VALUES (?,?)"
-        if voting else
-        "DELETE FROM feature_suggestion_votes WHERE feature_id=? AND user_id=?"
-    )
-    await env.DB.prepare(sql).bind(feature_id, user["id"]).run()
-    count = await env.DB.prepare(
-        "SELECT COUNT(*) AS cnt FROM feature_suggestion_votes WHERE feature_id=?"
-    ).bind(feature_id).first()
-    return ok({"vote_count": count.cnt, "has_voted": voting})
 
+    my_vote = 0
+    if req.method.upper() == "POST":
+        body, bad = await parse_json_object(req)
+        if bad:
+            return bad
+        my_vote = body.get("vote", 1)
+        if my_vote not in (1, -1):
+            return err("Vote must be 1 (yes) or -1 (no)")
+        await env.DB.prepare(
+            "INSERT INTO feature_suggestion_votes (feature_id,user_id,value) VALUES (?,?,?)"
+            " ON CONFLICT(feature_id,user_id) DO UPDATE SET value=excluded.value"
+        ).bind(feature_id, user["id"], my_vote).run()
+    else:
+        await env.DB.prepare(
+            "DELETE FROM feature_suggestion_votes WHERE feature_id=? AND user_id=?"
+        ).bind(feature_id, user["id"]).run()
+
+    count = await env.DB.prepare(
+        "SELECT COALESCE(SUM(value=1),0) AS yes_count, COALESCE(SUM(value=-1),0) AS no_count"
+        " FROM feature_suggestion_votes WHERE feature_id=?"
+    ).bind(feature_id).first()
+    return ok({"yes_count": count.yes_count, "no_count": count.no_count, "my_vote": my_vote})
 
 # ---------------------------------------------------------------------------
 # Main dispatcher

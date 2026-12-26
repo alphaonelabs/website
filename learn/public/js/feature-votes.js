@@ -43,10 +43,17 @@
     }
   }
 
+  const voteButton = (s, value, text, count) => `
+    <button data-act="vote" data-value="${value}" aria-pressed="${s.my_vote === value}"
+      class="rounded border border-teal-600 px-3 py-1 text-sm font-bold ${s.my_vote === value ? 'bg-teal-600 text-white' : 'text-teal-600 dark:text-teal-300'}">${text} (${count})</button>`;
+  
   function render() {
     $('fs-list').innerHTML = items.map((s) => `
       <article data-id="${esc(s.id)}" class="flex gap-4 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-4">
-        <button data-act="vote" aria-pressed="${s.has_voted}" aria-label="Upvote" class="self-start min-w-[3.5rem] rounded border border-teal-600 p-2 font-bold ${s.has_voted ? 'bg-teal-600 text-white' : 'text-teal-600 dark:text-teal-300'}">▲<br>${s.vote_count}</button>
+        <div class="flex flex-col gap-2 self-start shrink-0">
+          ${voteButton(s, 1, 'Yes', s.yes_count)}
+          ${voteButton(s, -1, 'No', s.no_count)}
+        </div>
         <div class="min-w-0 flex-1">
           <h3 class="font-bold break-words">${esc(s.title)}</h3>
           <p class="text-sm whitespace-pre-wrap break-words text-gray-600 dark:text-gray-300">${esc(s.description)}</p>
@@ -76,7 +83,10 @@
     const act = button.dataset.act;
     if (act === 'vote') {
       button.disabled = true;
-      run(() => api(`/${item.id}/vote`, item.has_voted ? 'DELETE' : 'POST'), item.has_voted ? 'Vote removed' : 'Vote added');
+      const value = Number(button.dataset.value);
+      const remove = item.my_vote === value;
+      run(() => api(`/${item.id}/vote`, remove ? 'DELETE' : 'POST', remove ? undefined : { vote: value }),
+        remove ? 'Vote removed' : 'Vote saved');
     } else if (act === 'delete' && confirm('Delete this suggestion?')) {
       run(() => api('/' + item.id, 'DELETE'), 'Suggestion deleted');
     } else if (act === 'edit') {

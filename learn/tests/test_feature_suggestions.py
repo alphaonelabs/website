@@ -28,3 +28,118 @@ def _load_worker():
 
 
 w = _load_worker()
+
+class Stmt:
+    def __init__(self, con, sql, args=()):
+        self.con, self.sql, self.args = con, sql, args
+
+    def bind(self, *args):
+        return Stmt(self.con, self.sql, args)
+
+    async def all(self):
+        return NS(results=[NS(**dict(r)) for r in self.con.execute(self.sql, self.args)])
+
+    async def first(self):
+        rows = (await self.all()).results
+        return rows[0] if rows else None
+
+    async def run(self):
+        self.con.execute(self.sql, self.args)
+
+
+class DB:
+    def __init__(self, con):
+        self.con = con
+
+    def prepare(self, sql):
+        return Stmt(self.con, sql)
+
+    async def batch(self, stmts):
+        for s in stmts:
+            await s.run()
+
+
+@pytest.fixture
+def env(monkeypatch):
+    monkeypatch.setattr(w, "Response", Resp)
+    w._AUTH_RATE_LIMIT_STATE.clear()
+    con = sqlite3.connect(":memory:")
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA foreign_keys=ON")
+    con.execute("CREATE TABLE users (id TEXT PRIMARY KEY, role TEXT, is_staff INTEGER)")
+    con.executemany("INSERT INTO users VALUES (?,?,?)", [("a", "", 0), ("b", "", 0), ("adm", "", 1)])
+    for path in sorted((ROOT / "migrations").glob("*_feature_suggestion*.sql")):
+        con.executescript(path.read_text())
+    return NS(DB=DB(con), JWT_SECRET="s", ENCRYPTION_KEY="k")
+
+
+def call(fn, env, *extra, user=None, method="GET", body=None, query=""):
+    headers = {"CF-Connecting-IP": "1.1.1.1"}
+    if user:
+        headers["Authorization"] = "Bearer " + w.create_token(user, user, "member", "s")
+
+    async def text():
+        return json.dumps(body or {})
+
+    req = NS(headers=headers, method=method, url="https://x/api" + query, text=text)
+    res = asyncio.run(fn(req, env, *extra))
+    return res.status, json.loads(res.body)
+
+
+GOOD = {"title": "Dark calendar", "description": "Make the calendar darker", "category": "platform"}
+
+
+def make(env, user="a"):
+    return call(w.api_create_feature_suggestion, env, user=user, method="POST", body=GOOD)[1]["data"]["id"]
+
+
+def listing(env, user=None, query=""):
+    return call(w.api_list_feature_suggestions, env, user=user, query=query)[1]["suggestions"]
+
+
+def test_auth_and_validation(env):
+    create = w.api_create_feature_suggestion
+    assert call(create, env, method="POST", body=GOOD)[0] == 401
+    assert call(create, env, user="a", method="POST", body={**GOOD, "title": " "})[0] == 400
+    assert call(w.api_feature_suggestion_vote, env, "x", method="POST")[0] == 401
+
+
+def test_listing_and_filters(env):
+    make(env)
+    assert listing(env)[0]["title"] == GOOD["title"]
+    assert listing(env, query="?status=planned") == []
+    assert call(w.api_list_feature_suggestions, env, query="?category=bad")[0] == 400
+
+def test_yes_no_vote_switch_and_remove(env):
+    fid = make(env)
+    vote = w.api_feature_suggestion_vote
+
+    def cast(value):
+        return call(vote, env, fid, user="b", method="POST", body={"vote": value})
+
+    assert cast(1)[1]["data"]["yes_count"] == 1
+    data = cast(-1)[1]["data"]
+    assert (data["yes_count"], data["no_count"]) == (0, 1)
+    assert cast(5)[0] == 400
+    assert listing(env, "b")[0]["my_vote"] == -1
+    assert listing(env, "a")[0]["my_vote"] == 0
+    assert call(vote, env, fid, user="b", method="DELETE")[1]["data"]["no_count"] == 0
+    
+def test_ownership_and_moderation(env):
+    fid = make(env)
+    item = w.api_feature_suggestion_item
+    assert call(item, env, fid, user="b", method="DELETE")[0] == 403
+    assert call(item, env, fid, user="a", method="PATCH", body={"status": "planned"})[0] == 403
+    assert call(item, env, fid, user="a", method="PATCH", body={"title": "New title"})[0] == 200
+    assert call(item, env, fid, user="adm", method="PATCH", body={"status": "planned"})[0] == 200
+    assert call(item, env, fid, user="a", method="DELETE")[0] == 403
+    assert call(item, env, fid, user="adm", method="DELETE")[0] == 200
+    assert listing(env) == []
+
+
+def test_legacy_features_endpoint_still_works(env):
+    env.DB.con.execute(
+        "CREATE TABLE legacy_records (legacy_model, legacy_pk, payload, user_id, created_at, updated_at)"
+    )
+    status, data = call(w.api_features, env, query="?models=web.FeatureVote")
+    assert status == 200 and data["records"] == []
