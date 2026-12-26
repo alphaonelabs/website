@@ -246,18 +246,18 @@ class TestApiUpdateSession:
         assert r.status == 400
         assert not any("UPDATE" in sql for sql in db.sql)
 
-    @pytest.mark.parametrize("value", [
-        "2030-01-01 09:00",
-        "2030-01-01T09:00",
-        "2030-01-01 09:00:30",
-        "2030-01-01T09:00Z",
-        "2030-01-01T09:00:00+05:30",
+    @pytest.mark.parametrize("value,stored", [
+        ("2030-01-01 09:00", "2030-01-01 09:00"),
+        ("2030-01-01T09:00", "2030-01-01T09:00"),
+        ("2030-01-01 09:00:30", "2030-01-01 09:00:30"),
+        ("2030-01-01T09:00Z", "2030-01-01 09:00Z"),
+        ("2030-01-01T09:00:00+05:30", "2030-01-01 03:30Z"),
     ])
-    async def test_accepted_time_formats_are_saved_as_sent(self, value):
+    async def test_accepted_time_formats(self, value, stored):
         env, _, update = _session_env(_session_row())
         r = await self._patch({"start_time": value}, env)
         assert r.status == 200
-        assert update.bind.call_args[0] == (value, "ses-1")
+        assert update.bind.call_args[0] == (stored, "ses-1")
 
     @pytest.mark.parametrize("payload", [
         {"end_time": "2030-01-01 09:00"},                                    # before the stored start

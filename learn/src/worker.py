@@ -3919,12 +3919,24 @@ async def api_create_session(req, env):
     act_id      = body.get("activity_id")
     title       = (body.get("title")       or "").strip()
     description = (body.get("description") or "").strip()
-    start_time  = (body.get("start_time")  or "").strip()
-    end_time    = (body.get("end_time")    or "").strip()
     location    = (body.get("location")    or "").strip()
 
     if not act_id or not title:
         return err("activity_id and title are required")
+
+    times = {}
+    for field in _SESSION_TIME_FIELDS:
+        value = body.get(field)
+        if value is None:
+            value = ""
+        if not isinstance(value, str):
+            return err(f"{field} must be a string")
+        times[field] = _normalize_session_time(value.strip())
+        if times[field] is None:
+            return err(_invalid_session_time_msg(field))
+    start_time, end_time = times["start_time"], times["end_time"]
+    if _session_ends_too_early(start_time, end_time):
+        return err(_SESSION_END_MSG)
 
     owned = await env.DB.prepare(
         "SELECT id FROM activities WHERE id=? AND host_id=?"
@@ -3984,6 +3996,48 @@ def _parse_session_time(value: str) -> Optional[datetime.datetime]:
         return datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
         return None
+
+
+def _normalize_session_time(value: str) -> Optional[str]:
+    """Return the value to store, or None when it is invalid.
+
+    A time with an offset becomes UTC, "YYYY-MM-DD HH:MMZ". A time without one is
+    returned unchanged, because we cannot know which timezone was meant.
+    """
+    if not value:
+        return value
+    parsed = _parse_session_time(value)
+    if parsed is None:
+        return None
+    if parsed.tzinfo is None:
+        return value
+    try:
+        utc = parsed.astimezone(datetime.timezone.utc)
+    except OverflowError:
+        return None
+    return utc.replace(tzinfo=None).isoformat(sep=" ", timespec="minutes") + "Z"
+
+
+_SESSION_END_MSG = "end_time must be after start_time"
+
+
+def _invalid_session_time_msg(field: str) -> str:
+    return f"{field} must be a valid date and time, like 2030-01-31 18:30"
+
+
+def _session_ends_too_early(start_time, end_time) -> bool:
+    """True when both times are set and the end is not after the start."""
+    start = _parse_iso_datetime(start_time)
+    end = _parse_iso_datetime(end_time)
+    return bool(start and end and end <= start)
+
+
+def _readable_session_time(value: str) -> str:
+    """Show a UTC time as "10 Jan 2027, 12:30 UTC"; a time with no timezone stays as stored."""
+    parsed = _parse_session_time(_normalize_session_time(value) or "")
+    if parsed is None or parsed.tzinfo is None:
+        return value
+    return f"{parsed.day} {parsed:%b %Y, %H:%M} UTC"
 
 
 def _same_session_time(old: str, new: str) -> bool:
@@ -4064,8 +4118,10 @@ async def api_update_session(session_id: str, req, env):
         limit = _SESSION_TEXT_LIMITS.get(field)
         if limit and len(value) > limit:
             return err(f"{field} must be at most {limit} characters")
-        if field in _SESSION_TIME_FIELDS and value and _parse_session_time(value) is None:
-            return err(f"{field} must be a valid date and time, like 2030-01-31 18:30")
+        if field in _SESSION_TIME_FIELDS:
+            value = _normalize_session_time(value)
+            if value is None:
+                return err(_invalid_session_time_msg(field))
         values[field] = value
     if not values:
         return err("No editable fields provided")
@@ -4092,11 +4148,10 @@ async def api_update_session(session_id: str, req, env):
             return ok({"id": session.id, "status": status, "changed": []}, "No changes")
 
         time_changed = any(field in _SESSION_TIME_FIELDS for field in changed)
-        if time_changed:
-            start = _parse_iso_datetime(values.get("start_time", session.start_time))
-            end = _parse_iso_datetime(values.get("end_time", session.end_time))
-            if start and end and end <= start:
-                return err("end_time must be after start_time")
+        if time_changed and _session_ends_too_early(
+            values.get("start_time", session.start_time), values.get("end_time", session.end_time)
+        ):
+            return err(_SESSION_END_MSG)
 
         sets = []
         binds = []
@@ -10781,7 +10836,7 @@ async def _on_session_updated(env, p: dict) -> None:
     name = p["session_title"] or "Session"
     parts = [f"the session '{name}' in '{p['activity_title']}' has been updated."]
     if p["time_changed"]:
-        start, end = p["start_time"], p["end_time"]
+        start, end = (_readable_session_time(p[field] or "") for field in _SESSION_TIME_FIELDS)
         if start and end:
             parts.append(f"New time: {start} to {end}.")
         elif start:
