@@ -102,9 +102,20 @@
   const isTokenExpired = (token) => {
     try {
       const parts = String(token || "").split(".");
-      if (parts.length !== 3) return true;
-      const payload = JSON.parse(atob(parts[1].replace(/-/g, "+").replace(/_/g, "/")));
-      if (payload && typeof payload.exp === "number") {
+      let encodedPayload = null;
+      if (parts.length === 2 && parts[0] && parts[1]) {
+        encodedPayload = parts[0];
+      } else if (parts.length === 3 && parts[0] && parts[1] && parts[2]) {
+        encodedPayload = parts[1];
+      } else {
+        return true;
+      }
+      const normalized = encodedPayload.replace(/-/g, "+").replace(/_/g, "/");
+      const pad = normalized.length % 4;
+      const padded = pad ? normalized + "=".repeat(4 - pad) : normalized;
+      const payload = JSON.parse(atob(padded));
+      if (!payload || typeof payload !== "object") return true;
+      if (typeof payload.exp === "number") {
         return (Date.now() / 1000) >= payload.exp;
       }
       return false;

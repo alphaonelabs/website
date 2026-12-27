@@ -369,15 +369,27 @@ class TestApiLogin:
         assert r.status == 401
 
     async def test_api_me_deleted_user(self):
-        env = make_env(db=MockDB([make_stmt(first=None)]))
         token = worker.create_token("u1", "alice", "member", JWT)
-        req = MockRequest(
+        # Missing row
+        env_missing = make_env(db=MockDB([make_stmt(first=None)]))
+        req_missing = MockRequest(
             method="GET",
             url="http://localhost/api/me",
             headers={"Cookie": f"a1_token={token}"},
         )
-        r = await worker.api_me(req, env)
-        assert r.status == 401
+        r_missing = await worker.api_me(req_missing, env_missing)
+        assert r_missing.status == 401
+
+        # Tombstone row retained with role='deleted' and email_verified=0
+        deleted_row = MockRow(id="u1", role="deleted", email_verified=0)
+        env_deleted = make_env(db=MockDB([make_stmt(first=deleted_row)]))
+        req_deleted = MockRequest(
+            method="GET",
+            url="http://localhost/api/me",
+            headers={"Cookie": f"a1_token={token}"},
+        )
+        r_deleted = await worker.api_me(req_deleted, env_deleted)
+        assert r_deleted.status == 401
 
     async def test_api_me_unauthenticated(self):
         req = MockRequest(method="GET", url="http://localhost/api/me")

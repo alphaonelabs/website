@@ -160,13 +160,23 @@
   </main>
 <script>
     const API = '';
-const authState = (typeof getAuth === 'function') ? getAuth() : (function() {
-    let t = null, u = null;
-    try { t = localStorage.getItem('edu_token'); u = JSON.parse(localStorage.getItem('edu_user') || 'null'); } catch (_) {}
-    return { token: t, user: u };
-})();
-const token = authState.token;
-const user = authState.user;
+let token = null;
+let user = null;
+
+function resolveAuth() {
+    const authState = (typeof getAuth === 'function') ? getAuth() : (function() {
+        let t = null, u = null;
+        try { t = localStorage.getItem('edu_token'); u = JSON.parse(localStorage.getItem('edu_user') || 'null'); } catch (_) {}
+        return { token: t, user: u };
+    })();
+    token = authState.token;
+    user = authState.user;
+    if (!token || !user) {
+        window.location.href = '/login';
+        return false;
+    }
+    return true;
+}
 
 // Utility functions
 const pageEsc = window.esc || function (s) {
@@ -181,11 +191,6 @@ const pageLogout = window.logout || function () {
     localStorage.removeItem('edu_user');
     window.location.href = '/login';
 };
-
-// Auth check
-if (!token || !user) {
-    window.location.href = '/login';
-}
 
 // Type icons and colors
 const typeIcon = { course: '📚', study_group: '👥', meetup: '🤝', workshop: '🔧', seminar: '🎤', other: '✨' };
@@ -454,6 +459,7 @@ function renderDashboard(data) {
 
 // Initialize
 document.addEventListener('DOMContentLoaded', () => {
+    if (!resolveAuth()) return;
     loadDashboard();
 });
   </script>

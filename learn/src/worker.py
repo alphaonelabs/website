@@ -46,7 +46,7 @@ import re
 import time
 import traceback
 from types import SimpleNamespace
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse, parse_qs, urlencode, quote, unquote
 
 from workers import Response, DurableObject
@@ -2056,8 +2056,8 @@ async def api_me(req, env):
     if not user:
         return err("Not authenticated", 401, headers=cors)
     user_id = user["id"]
-    user_row = await env.DB.prepare("SELECT id FROM users WHERE id=?").bind(user_id).first()
-    if not user_row:
+    user_row = await env.DB.prepare("SELECT id, role FROM users WHERE id=?").bind(user_id).first()
+    if not user_row or getattr(user_row, "role", None) == "deleted":
         return err("Account not found", 401, headers=cors)
     profile_row = await env.DB.prepare(
         "SELECT avatar_url FROM user_profiles WHERE user_id=?"
