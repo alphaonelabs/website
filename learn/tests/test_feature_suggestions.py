@@ -261,6 +261,21 @@ def test_vote_propagates_insert_error_if_suggestion_exists(env, monkeypatch):
             body={"vote": 1},
         )
 
+def test_vote_not_saved_if_account_deleted_before_insert(env, monkeypatch):
+    fid = make(env)
+    original_prepare = env.DB.prepare
+
+    def prepare(sql):
+        if sql.startswith("INSERT INTO feature_suggestion_votes"):
+            env.DB.con.execute("UPDATE users SET password_hash='deleted:abc' WHERE id='b'")
+        return original_prepare(sql)
+
+    monkeypatch.setattr(env.DB, "prepare", prepare)
+    status = call(w.api_feature_suggestion_vote, env, fid, user="b", method="POST", body={"vote": 1})[0]
+    assert status == 401
+    assert env.DB.con.execute("SELECT COUNT(*) FROM feature_suggestion_votes").fetchone()[0] == 0
+
+
 def test_account_deletion_anonymises_once(env, monkeypatch):
     async def fake_encrypt(value, _key):
         return value
@@ -272,14 +287,16 @@ def test_account_deletion_anonymises_once(env, monkeypatch):
     con.execute("CREATE TABLE activity_carts (id TEXT, user_id TEXT)")
     con.execute("CREATE TABLE activity_cart_items (cart_id TEXT)")
 
-    statements = []
-    original_prepare = env.DB.prepare
+    executed = []
+    original_run = Stmt.run
 
-    def prepare(sql):
-        statements.append(sql)
-        return original_prepare(sql)
+    async def run(stmt):
+        executed.append(stmt.sql)
+        await original_run(stmt)
 
-    monkeypatch.setattr(env.DB, "prepare", prepare)
+    monkeypatch.setattr(Stmt, "run", run)
     status = call(w.api_delete_account, env, user="a", method="DELETE", body={"confirmation": "DELETE"})[0]
     assert status == 200
-    assert sum(sql.startswith("UPDATE users") for sql in statements) == 1
+    assert sum(sql.startswith("UPDATE users") for sql in executed) == 1
+    stored = con.execute("SELECT password_hash FROM users WHERE id='a'").fetchone()[0]
+    assert stored.startswith("deleted:")

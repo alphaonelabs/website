@@ -10085,19 +10085,23 @@ async def api_feature_suggestion_vote(req, env, feature_id: str):
         if isinstance(vote, bool) or not isinstance(vote, int) or vote not in (1, -1):
             return err("Vote must be 1 (yes) or -1 (no)")
         try:
-            await env.DB.prepare(
-                "INSERT INTO feature_suggestion_votes (feature_id,user_id,value) VALUES (?,?,?)"
+            # Writes only if the account is still active at the moment of the insert
+            saved = await env.DB.prepare(
+                "INSERT INTO feature_suggestion_votes (feature_id,user_id,value)"
+                " SELECT ?,?,? WHERE EXISTS"
+                " (SELECT 1 FROM users WHERE id=? AND password_hash NOT LIKE 'deleted:%')"
                 " ON CONFLICT(feature_id,user_id) DO UPDATE SET value=excluded.value"
-            ).bind(feature_id, user["id"], vote).run()
+                " RETURNING value"
+            ).bind(feature_id, user["id"], vote, user["id"]).first()
         except Exception:
             suggestion = await env.DB.prepare(
                 "SELECT id FROM feature_suggestions WHERE id=?"
             ).bind(feature_id).first()
-
             if not suggestion:
                 return err("Suggestion not found", 404)
-
             raise
+        if not saved:
+            return err("Authentication required", 401)
     else:
         await env.DB.prepare(
             "DELETE FROM feature_suggestion_votes WHERE feature_id=? AND user_id=?"
