@@ -2671,21 +2671,26 @@ async def api_get_activity(activity_ref: str, req, env):
             {
                 "unavailable": True,
                 "total_sessions": len(sessions),
+                "marked_sessions": None,
                 "attended": None,
                 "missed": None,
                 "percentage": None,
             }
             if attendance_lookup_failed
-            else {
+            else (lambda attended_cnt, missed_cnt: {
                 "total_sessions": len(sessions),
-                "attended": sum(1 for s in sessions if s.get("my_attendance") == "attended"),
-                "missed": sum(1 for s in sessions if s.get("my_attendance") == "missed"),
+                "marked_sessions": attended_cnt + missed_cnt,
+                "attended": attended_cnt,
+                "missed": missed_cnt,
                 "percentage": (
-                    round((sum(1 for s in sessions if s.get("my_attendance") == "attended") / len(sessions)) * 100, 1)
-                    if len(sessions) > 0
+                    round((attended_cnt / (attended_cnt + missed_cnt)) * 100, 1)
+                    if (attended_cnt + missed_cnt) > 0
                     else None
                 ),
-            }
+            })(
+                sum(1 for s in sessions if s.get("my_attendance") == "attended"),
+                sum(1 for s in sessions if s.get("my_attendance") == "missed"),
+            )
         ) if (is_enrolled and enrollment and getattr(enrollment, "status", None) == "active") else None,
     })
 
@@ -3492,7 +3497,9 @@ async def api_dashboard(req, env):
         "u.name AS host_name_enc,"
         "(SELECT COUNT(*) FROM sessions WHERE activity_id=a.id) AS session_count,"
         "(SELECT COUNT(*) FROM session_attendance sa JOIN sessions s ON s.id=sa.session_id"
-        " WHERE s.activity_id=a.id AND sa.user_id=e.user_id AND sa.status='attended') AS attended_count"
+        " WHERE s.activity_id=a.id AND sa.user_id=e.user_id AND sa.status='attended') AS attended_count,"
+        "(SELECT COUNT(*) FROM session_attendance sa JOIN sessions s ON s.id=sa.session_id"
+        " WHERE s.activity_id=a.id AND sa.user_id=e.user_id AND sa.status IN ('attended','missed')) AS marked_count"
         " FROM enrollments e"
         " JOIN activities a ON e.activity_id=a.id"
         " JOIN users u ON a.host_id=u.id"
@@ -3508,9 +3515,10 @@ async def api_dashboard(req, env):
         ).bind(r.id).all()
         session_count = int(getattr(r, "session_count", 0) or 0)
         attended_count = int(getattr(r, "attended_count", 0) or 0)
+        marked_count = int(getattr(r, "marked_count", 0) or 0)
         act_attendance_pct = (
-            round((attended_count / session_count) * 100, 1)
-            if session_count > 0
+            round((attended_count / marked_count) * 100, 1)
+            if marked_count > 0
             else None
         )
         joined.append({
@@ -3528,15 +3536,17 @@ async def api_dashboard(req, env):
             "joined_at":             getattr(r, "joined_at", "") or "",
             "session_count":         session_count,
             "total_sessions":        session_count,
+            "marked_sessions":       marked_count,
             "attended_sessions":     attended_count,
             "attendance_percentage": act_attendance_pct,
         })
 
     total_joined_sessions = sum(a["session_count"] for a in joined)
     total_attended_sessions = sum(a["attended_sessions"] for a in joined)
+    total_marked_sessions = sum(a["marked_sessions"] for a in joined)
     overall_attendance_pct = (
-        round((total_attended_sessions / total_joined_sessions) * 100, 1)
-        if total_joined_sessions > 0
+        round((total_attended_sessions / total_marked_sessions) * 100, 1)
+        if total_marked_sessions > 0
         else None
     )
 
@@ -3547,6 +3557,7 @@ async def api_dashboard(req, env):
         "attendance_percentage": overall_attendance_pct,
         "attendance_summary": {
             "total_sessions": total_joined_sessions,
+            "marked_sessions": total_marked_sessions,
             "attended_sessions": total_attended_sessions,
             "attendance_percentage": overall_attendance_pct,
         }
@@ -4033,7 +4044,7 @@ async def api_get_session_attendance(req, env, session_id: str):
     # 1. Fetch active enrollments for this activity with attendance status for this session
     enr_res = await env.DB.prepare(
         "SELECT e.user_id, e.role AS enr_role, e.status AS enr_status,"
-        " u.name, u.username, u.email,"
+        " u.name, u.username,"
         " sa.id AS attendance_id, sa.status AS attendance_status, sa.created_at AS marked_at, sa.updated_at"
         " FROM enrollments e"
         " JOIN users u ON e.user_id = u.id"
@@ -4168,14 +4179,16 @@ async def api_record_session_attendance(req, env, session_id: str):
             return err(f"Invalid status '{item.get('status')}'. Must be one of: attended, missed, registered, unmarked", 400)
         records_to_save.append((uid, raw_status))
 
-    # Verify users exist for attended or missed status before persisting
-    for uid, status in records_to_save:
-        if status in ("attended", "missed"):
-            user_exists = await env.DB.prepare(
-                "SELECT id FROM users WHERE id = ?"
-            ).bind(uid).first()
-            if not user_exists:
-                return err(f"User '{uid}' not found", 400)
+    # Verify every target user is an active enrolled participant in this activity (single query)
+    if records_to_save:
+        enr_res = await env.DB.prepare(
+            "SELECT user_id FROM enrollments"
+            " WHERE activity_id = ? AND status = 'active' AND role = 'participant'"
+        ).bind(session.activity_id).all()
+        enrolled_uids = {r.user_id for r in (enr_res.results or [])}
+        for uid, _status in records_to_save:
+            if uid not in enrolled_uids:
+                return err(f"User '{uid}' is not an active enrolled participant in this activity", 400)
 
     stmts = []
     saved_count = 0

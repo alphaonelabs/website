@@ -669,12 +669,13 @@
       renderCertificateSection(data);
       document.getElementById('member-card').classList.remove('hidden');
       let attHtml = '';
-      if (data.attendance && !data.attendance.unavailable && data.attendance.total_sessions > 0) {
-        const pct = data.attendance.percentage !== null ? data.attendance.percentage : 0;
+      const markedSessions = data.attendance ? (data.attendance.marked_sessions ?? ((data.attendance.attended || 0) + (data.attendance.missed || 0))) : 0;
+      if (data.attendance && !data.attendance.unavailable && markedSessions > 0 && data.attendance.percentage !== null) {
+        const pct = data.attendance.percentage;
         attHtml = '<div class="w-full mt-3 pt-3 border-t border-gray-200 dark:border-gray-700">' +
           '<div class="flex items-center justify-between text-xs mb-1">' +
             '<span class="font-semibold flex items-center"><i class="fas fa-clipboard-check mr-1.5 text-teal-600 dark:text-teal-400"></i>Attendance Rate:</span>' +
-            '<span class="font-bold">' + pct + '% (' + data.attendance.attended + '/' + data.attendance.total_sessions + ' sessions attended)</span>' +
+            '<span class="font-bold">' + pct + '% (' + data.attendance.attended + '/' + markedSessions + ' sessions attended)</span>' +
           '</div>' +
           '<div class="w-full bg-gray-200 dark:bg-gray-700 rounded-full h-2 overflow-hidden">' +
             '<div class="bg-gradient-to-r from-teal-500 to-emerald-500 h-2 rounded-full transition-all duration-500" style="width: ' + Math.min(100, Math.max(0, pct)) + '%"></div>' +

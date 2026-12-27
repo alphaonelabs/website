@@ -282,8 +282,8 @@ function renderDashboard(data) {
     const totalSessions = hosted.reduce((sum, a) => sum + (a.session_count || 0), 0);
     const attRateDisplay = (data.attendance_percentage !== null && data.attendance_percentage !== undefined)
         ? `${data.attendance_percentage}%`
-        : (data.attendance_summary && data.attendance_summary.total_sessions > 0
-            ? `${data.attendance_summary.attendance_percentage || 0}%`
+        : (data.attendance_summary && data.attendance_summary.attendance_percentage !== null && data.attendance_summary.attendance_percentage !== undefined
+            ? `${data.attendance_summary.attendance_percentage}%`
             : 'N/A');
 
     // Render stat cards
@@ -437,7 +437,7 @@ function renderDashboard(data) {
                                 </span>
                                 ${a.attendance_percentage !== null && a.attendance_percentage !== undefined ? `
                                 <span class="inline-block px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-50 dark:bg-emerald-900/30 text-emerald-700 dark:text-emerald-300">
-                                    <i class="fas fa-clipboard-check mr-1"></i>${a.attendance_percentage}% Attendance (${a.attended_sessions || 0}/${a.session_count || 0})
+                                    <i class="fas fa-clipboard-check mr-1"></i>${a.attendance_percentage}% Attendance (${a.attended_sessions || 0}/${a.marked_sessions ?? a.session_count ?? 0})
                                 </span>
                                 ` : (a.session_count > 0 ? `
                                 <span class="inline-block px-2 py-1 rounded bg-gray-100 dark:bg-gray-700">

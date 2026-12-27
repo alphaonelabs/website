@@ -121,14 +121,13 @@ class TestPostSessionAttendance:
     async def test_host_successfully_marks_attendance_direct_list(self):
         tok = _token(uid="host-1")
         session_row = MockRow(id="s-1", activity_id="act-1", title="Week 1", host_id="host-1")
+        enrolled_rows = [MockRow(user_id="u-1"), MockRow(user_id="u-2"), MockRow(user_id="u-3")]
         env = make_env(db=MockDB([
-            make_stmt(first=session_row),          # session check
-            make_stmt(first=MockRow(id="u-1")),   # user check u-1
-            make_stmt(first=MockRow(id="u-2")),   # user check u-2
-            make_stmt(first=MockRow(id="u-3")),   # user check u-3
-            make_stmt(),                           # upsert u-1
-            make_stmt(),                           # upsert u-2
-            make_stmt(),                           # upsert u-3
+            make_stmt(first=session_row),              # session check
+            make_stmt(all_results=enrolled_rows),      # single enrollment check (no N+1)
+            make_stmt(),                               # upsert u-1
+            make_stmt(),                               # upsert u-2
+            make_stmt(),                               # upsert u-3
         ]))
         payload = [
             {"user_id": "u-1", "status": "attended"},
@@ -145,6 +144,12 @@ class TestPostSessionAttendance:
         assert data["records"][0] == {"user_id": "u-1", "status": "attended"}
         assert data["records"][1] == {"user_id": "u-2", "status": "missed"}
         assert data["records"][2] == {"user_id": "u-3", "status": "attended"}
+
+        # Assert single enrollment validation query (no per-user SELECT FROM users)
+        enr_queries = [sql for (sql, _) in env.DB.prepared if "FROM enrollments" in sql]
+        user_queries = [sql for (sql, _) in env.DB.prepared if "FROM users" in sql]
+        assert len(enr_queries) == 1
+        assert len(user_queries) == 0
 
         # Assert DB writes and batched statement execution
         assert env.DB.batch.await_count == 1
@@ -169,9 +174,9 @@ class TestPostSessionAttendance:
         tok = _token(uid="host-1")
         session_row = MockRow(id="s-1", activity_id="act-1", title="Week 1", host_id="host-1")
         env = make_env(db=MockDB([
-            make_stmt(first=session_row),          # session check
-            make_stmt(first=MockRow(id="u-1")),   # user check u-1
-            make_stmt(),                           # upsert u-1
+            make_stmt(first=session_row),                  # session check
+            make_stmt(all_results=[MockRow(user_id="u-1")]),  # enrollment check
+            make_stmt(),                                   # upsert u-1
         ]))
         payload = {
             "attendance": [
@@ -195,27 +200,29 @@ class TestPostSessionAttendance:
         assert upserts[0][1].bind_args[2] == "u-1"
         assert upserts[0][1].bind_args[3] == "attended"
 
-    async def test_unknown_user_id_returns_400(self):
+    async def test_unenrolled_or_unknown_user_id_returns_400(self):
         tok = _token(uid="host-1")
         session_row = MockRow(id="s-1", activity_id="act-1", title="Week 1", host_id="host-1")
         env = make_env(db=MockDB([
-            make_stmt(first=session_row),  # session check
-            make_stmt(first=None),         # user check: not found
+            make_stmt(first=session_row),                      # session check
+            make_stmt(all_results=[MockRow(user_id="u-1")]),   # only u-1 is enrolled
         ]))
-        payload = [{"user_id": "ghost-user", "status": "attended"}]
+        payload = [{"user_id": "unenrolled-user", "status": "attended"}]
         req = self._req("s-1", payload, token=tok)
         r = await worker.api_record_session_attendance(req, env, "s-1")
         assert r.status == 400
         data = _parse(r)
-        assert "User 'ghost-user' not found" in data.get("error", "")
+        assert "not an active enrolled participant" in data.get("error", "")
+        assert env.DB.batch.await_count == 0
 
     async def test_host_successfully_undos_attendance_with_registered_status(self):
         tok = _token(uid="host-1")
         session_row = MockRow(id="s-1", activity_id="act-1", title="Week 1", host_id="host-1")
         env = make_env(db=MockDB([
-            make_stmt(first=session_row),  # session check
-            make_stmt(),                   # delete u-1 from session_attendance
-            make_stmt(),                   # delete u-2 from session_attendance
+            make_stmt(first=session_row),                                      # session check
+            make_stmt(all_results=[MockRow(user_id="u-1"), MockRow(user_id="u-2")]),  # enrollment check
+            make_stmt(),                                                       # delete u-1
+            make_stmt(),                                                       # delete u-2
         ]))
         payload = [
             {"user_id": "u-1", "status": "registered"},
@@ -276,17 +283,17 @@ class TestGetSessionAttendance:
         # Enrolled students with attendance statuses
         student1 = MockRow(
             user_id="u-1", enr_role="participant", enr_status="active",
-            name=_enc("Alice Bob"), username=_enc("alice"), email=_enc("alice@example.com"),
+            name=_enc("Alice Bob"), username=_enc("alice"),
             attendance_id="att-1", attendance_status="attended", marked_at="2026-10-25 10:00:00", updated_at="2026-10-25 10:00:00"
         )
         student2 = MockRow(
             user_id="u-2", enr_role="participant", enr_status="active",
-            name=_enc("Charlie Dan"), username=_enc("charlie"), email=_enc("charlie@example.com"),
+            name=_enc("Charlie Dan"), username=_enc("charlie"),
             attendance_id="att-2", attendance_status="missed", marked_at="2026-10-25 10:00:00", updated_at="2026-10-25 10:00:00"
         )
         student3 = MockRow(
             user_id="u-3", enr_role="participant", enr_status="active",
-            name=_enc("Eve Frank"), username=_enc("eve"), email=_enc("eve@example.com"),
+            name=_enc("Eve Frank"), username=_enc("eve"),
             attendance_id=None, attendance_status=None, marked_at=None, updated_at=None
         )
 
@@ -301,6 +308,7 @@ class TestGetSessionAttendance:
 
         r = await worker.api_get_session_attendance(self._req("s-1", tok), env, "s-1")
         assert r.status == 200
+        assert not any("u.email" in sql for (sql, _) in env.DB.prepared)
         data = _parse(r)
         assert data["success"] is True
         assert data["session_id"] == "s-1"
@@ -336,22 +344,22 @@ class TestAttendancePercentageCalculation:
         tok = _token(uid="student-1", username="student", role="member")
         
         # Student enrolled in two activities:
-        # act-1: 4 sessions, 3 attended -> 75.0%
-        # act-2: 2 sessions, 2 attended -> 100.0%
-        # Overall: 5 attended out of 6 sessions -> 83.3%
+        # act-1: 10 scheduled sessions, 4 marked (3 attended, 1 missed) -> 75.0%
+        # act-2: 2 sessions, 2 marked (2 attended) -> 100.0%
+        # Overall: 5 attended out of 6 marked sessions -> 83.3%
         act1_row = MockRow(
             id="act-1", title="Python 101", description="", slug="python-101",
             type="course", format="self_paced", schedule_type="multi_session",
             enr_role="participant", enr_status="active", joined_at="2026-01-01",
             host_name_enc=_enc("Professor X"),
-            session_count=4, attended_count=3,
+            session_count=10, attended_count=3, marked_count=4,
         )
         act2_row = MockRow(
             id="act-2", title="Web Dev 101", description="", slug="web-dev-101",
             type="course", format="live", schedule_type="multi_session",
             enr_role="participant", enr_status="active", joined_at="2026-01-02",
             host_name_enc=_enc("Professor Y"),
-            session_count=2, attended_count=2,
+            session_count=2, attended_count=2, marked_count=2,
         )
 
         env = make_env(
@@ -372,29 +380,32 @@ class TestAttendancePercentageCalculation:
         joined = data["joined_activities"]
         assert len(joined) == 2
         assert joined[0]["title"] == "Python 101"
-        assert joined[0]["session_count"] == 4
+        assert joined[0]["session_count"] == 10
+        assert joined[0]["marked_sessions"] == 4
         assert joined[0]["attended_sessions"] == 3
         assert joined[0]["attendance_percentage"] == 75.0
 
         assert joined[1]["title"] == "Web Dev 101"
         assert joined[1]["session_count"] == 2
+        assert joined[1]["marked_sessions"] == 2
         assert joined[1]["attended_sessions"] == 2
         assert joined[1]["attendance_percentage"] == 100.0
 
         assert data["attendance_percentage"] == 83.3
         summary = data["attendance_summary"]
-        assert summary["total_sessions"] == 6
+        assert summary["total_sessions"] == 12
+        assert summary["marked_sessions"] == 6
         assert summary["attended_sessions"] == 5
         assert summary["attendance_percentage"] == 83.3
 
-    async def test_dashboard_zero_sessions_safe(self):
+    async def test_dashboard_zero_marked_sessions_safe(self):
         tok = _token(uid="student-1", role="member")
         act_row = MockRow(
-            id="act-1", title="Self Paced Course", description="", slug="self-paced",
-            type="course", format="self_paced", schedule_type="ongoing",
+            id="act-1", title="Upcoming Course", description="", slug="upcoming",
+            type="course", format="live", schedule_type="multi_session",
             enr_role="participant", enr_status="active", joined_at="2026-01-01",
             host_name_enc=_enc("Prof"),
-            session_count=0, attended_count=0,
+            session_count=5, attended_count=0, marked_count=0,
         )
 
         env = make_env(
@@ -412,7 +423,8 @@ class TestAttendancePercentageCalculation:
         data = _parse(r)
         assert data["joined_activities"][0]["attendance_percentage"] is None
         assert data["attendance_percentage"] is None
-        assert data["attendance_summary"]["total_sessions"] == 0
+        assert data["attendance_summary"]["total_sessions"] == 5
+        assert data["attendance_summary"]["marked_sessions"] == 0
 
     async def test_activity_detail_attendance_percentage_for_enrolled_student(self):
         tok = _token(uid="student-1", role="member")
@@ -463,9 +475,48 @@ class TestAttendancePercentageCalculation:
 
         att = data["attendance"]
         assert att["total_sessions"] == 3
+        assert att["marked_sessions"] == 2
         assert att["attended"] == 1
         assert att["missed"] == 1
-        assert att["percentage"] == 33.3
+        assert att["percentage"] == 50.0
+
+    async def test_activity_detail_unmarked_sessions_returns_none_percentage(self):
+        tok = _token(uid="student-1", role="member")
+        act_row = MockRow(
+            id="act-1", title="Data Science", description="", type="course",
+            format="live", schedule_type="multi_session", host_id="host-1",
+            host_uid="host-1", host_name_enc=_enc("Host User"), created_at="2026-01-01",
+            status="published", slug="data-science",
+        )
+        enr_row = MockRow(id="enr-1", role="participant", status="active", user_id="student-1", activity_id="act-1")
+        s1 = MockRow(id="s-1", title="Session 1", description="", start_time="10:00", end_time="11:00", location="")
+        s2 = MockRow(id="s-2", title="Session 2", description="", start_time="10:00", end_time="11:00", location="")
+
+        env = make_env(
+            db=MockDB([
+                make_stmt(first=act_row),
+                make_stmt(first=enr_row),
+                make_stmt(first=None),
+                make_stmt(first=None),
+                make_stmt(all_results=[]),
+                make_stmt(all_results=[s1, s2]),
+                make_stmt(all_results=[]),
+                make_stmt(first=MockRow(cnt=1)),
+                make_stmt(first=MockRow(cnt=0)),
+            ]),
+            enc_key=ENC_KEY,
+        )
+
+        req = MockRequest(method="GET", url="http://localhost/api/activities/act-1", headers=_auth(tok))
+        r = await worker.api_get_activity("act-1", req, env)
+        assert r.status == 200
+        data = _parse(r)
+        att = data["attendance"]
+        assert att["total_sessions"] == 2
+        assert att["marked_sessions"] == 0
+        assert att["attended"] == 0
+        assert att["missed"] == 0
+        assert att["percentage"] is None
 
     async def test_cancelled_enrollment_does_not_receive_attendance(self):
         tok = _token(uid="student-1", role="member")
@@ -567,7 +618,7 @@ class TestAttendanceDispatcher:
         env = make_env(
             db=MockDB([
                 make_stmt(first=session_row),
-                make_stmt(first=MockRow(id="u-1")),
+                make_stmt(all_results=[MockRow(user_id="u-1")]),
                 make_stmt(),
             ]),
             enc_key=ENC_KEY,
