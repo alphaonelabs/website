@@ -51,7 +51,8 @@ export class WhiteboardRenderer {
     ctx.lineJoin = 'round';
     ctx.strokeStyle = event.color || '#7a6418';
     ctx.fillStyle = event.color || '#7a6418';
-    ctx.globalAlpha = Number(event.alpha || 1);
+    const rawAlpha = Number(event.alpha ?? 1);
+    ctx.globalAlpha = Number.isFinite(rawAlpha) ? Math.min(1, Math.max(0, rawAlpha)) : 1;
     ctx.globalCompositeOperation = event.mode === 'eraser' ? 'destination-out' : 'source-over';
   }
 
