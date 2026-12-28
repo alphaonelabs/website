@@ -143,6 +143,7 @@ function renderExperimentList(experiments) {
 }
 
 function selectExperiment(exp) {
+  const isSameExperiment = state.experiment?.id === exp.id;
   state.experiment = exp;
   state.params = {};
   (exp.parameters || []).forEach((p) => { state.params[p.id] = p.default; });
@@ -160,6 +161,7 @@ function selectExperiment(exp) {
   cancelAnimation();
   startSimulation(exp.id);
 
+  if (isSameExperiment) return;
   // Prompt the mentor with context
   const greeting = `I just started the "${exp.title}" experiment. Can you give me a quick overview of what I should look for?`;
   autoMentorGreet(greeting, exp.id);
