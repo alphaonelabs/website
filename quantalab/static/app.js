@@ -883,6 +883,7 @@ const MITOSIS_PHASES = [
 
 function simMitosis() {
   let frame = 0;
+  let lastTime = performance.now();
   const totalFrames = MITOSIS_PHASES.reduce((s, p) => s + p.duration, 0);
 
   function getPhaseIndex(f) {
@@ -894,9 +895,12 @@ function simMitosis() {
     return MITOSIS_PHASES.length - 1;
   }
 
-  function draw() {
+  function draw(now = performance.now()) {
+    // Move by elapsed time, not by redraw count (capped after tab switches)
+    const elapsed = Math.min(Math.max(now - lastTime, 0), 100);
+    lastTime = now;
     const speed = state.params.speed || 1.0;
-    frame = (frame + speed) % totalFrames;
+    frame = (frame + speed * elapsed / (1000 / 60)) % totalFrames;
     const phaseIdx = getPhaseIndex(frame);
     const phase = MITOSIS_PHASES[phaseIdx];
 
