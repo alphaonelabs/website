@@ -4,19 +4,19 @@
 {% include "partials/mentorship-js.html" %}
 <main class="mw">
   <h1 id="title">Learner dashboard</h1>
-  <p><a href="/mentorship">Learner</a> · <a href="/mentorship?view=mentor">Mentor</a> · <a href="/mentors">Find a mentor</a></p>
+  <nav class="tabs"><a class="tab" id="t-learner" href="/mentorship">Learner</a><a class="tab" id="t-mentor" href="/mentorship?view=mentor">Mentor</a><a class="tab" href="/mentors">Find a mentor</a></nav>
   <p id="msg" role="status"></p>
   <div id="list">Loading…</div>
   <div id="availability"></div>
 </main>
 <script>
 const role = new URLSearchParams(location.search).get('view') === 'mentor' ? 'mentor' : 'learner';
-const button = (b, action, label) => `<button class="mb" data-id="${h(b.id)}" data-action="${action}">${label}</button>`;
+const button = (b, action, label) => `<button class="mb ${['reject', 'cancel'].includes(action) ? 'alt' : ''}" data-id="${h(b.id)}" data-action="${action}">${label}</button>`;
 
 function booking(b) {
   const future = b.start_ts * 1000 > Date.now(), mentor = role === 'mentor';
-  let out = `<article class="mc"><b>${h(b.topic)}</b> with ${h(b.other_name)}
-    <p>${h(when(b.start_ts))}, ${(b.end_ts - b.start_ts) / 60} min · ${h(b.status)}</p>
+  let out = `<article class="mc">${badge(b.status)}<h2>${h(b.topic)}</h2>
+    <p><b>${h(when(b.start_ts))}</b> (${(b.end_ts - b.start_ts) / 60} min) with ${h(b.other_name)}</p>
     <p>${h(b.objectives)}</p>`;
   if (b.meeting_link) out += `<p><a href="${h(b.meeting_link)}" target="_blank" rel="noopener noreferrer">Join meeting</a></p>`;
   if (mentor && b.status === 'pending') out += button(b, 'accept', 'Accept') + button(b, 'reject', 'Reject');
@@ -43,7 +43,8 @@ async function load() {
   $('list').innerHTML = groups.map(([title, states]) => {
     const items = all.filter(b => states.includes(b.status));
     if (states[0] === 'confirmed') items.reverse();
-    return `<h2>${title}</h2>${items.map(booking).join('') || '<p>Nothing here yet.</p>'}`;
+    return `<h2>${title} (${items.length})</h2>${items.length
+      ? `<div class="grid-cards">${items.map(booking).join('')}</div>` : empty('Nothing here yet.')}`;
   }).join('');
   $('list').querySelectorAll('form').forEach(f => onSubmit(f, d => {
     if (f.dataset.action === 'review') d.rating = Number(d.rating);
@@ -78,12 +79,13 @@ async function availability() {
     <label>Session length<select class="mi" name="slot_minutes">
       ${[30, 60].map(n => `<option value="${n}" ${n === me.slot_minutes ? 'selected' : ''}>${n} minutes</option>`).join('')}
     </select></label>
-    ${days.map((d, i) => {
+    <div class="days">${days.map((d, i) => {
       const r = a.rules.find(x => x.weekday === i);
-      return `<fieldset><legend>${d} (leave blank if unavailable)</legend>
+      return `<fieldset><legend>${d}</legend>
         <input type="time" class="mi" name="s${i}" aria-label="${d} start" value="${r ? clock(r.start_min) : ''}">
         <input type="time" class="mi" name="e${i}" aria-label="${d} end" value="${r ? clock(r.end_min) : ''}"></fieldset>`;
-    }).join('')}
+    }).join('')}</div>
+    <p class="muted">Leave a day blank if you are unavailable.</p>
     <label>Blocked dates (YYYY-MM-DD, separated by spaces)
       <input class="mi" name="blocked" value="${h(a.blocked_dates.join(' '))}"></label>
     <button class="mb">Save availability</button></form>`;
@@ -100,6 +102,7 @@ async function availability() {
   });
 }
 
+$('t-' + role).setAttribute('aria-current', 'page');
 if (!token) location.href = '/login';
 else guard(null, async () => {
   if (role === 'mentor') { $('title').textContent = 'Mentor dashboard'; await availability(); }

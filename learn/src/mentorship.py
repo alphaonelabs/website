@@ -2,7 +2,7 @@ import datetime as dt
 import re
 import time
 from urllib.parse import urlparse, parse_qs
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 ACTIVE = "('pending','confirmed')"
 OVERLAP = ("SELECT 1 FROM mentorship_bookings x WHERE x.start_ts < ? AND x.end_ts > ?")
@@ -95,6 +95,29 @@ async def schedule(env, mentor_id):
         env, "SELECT day FROM mentor_blocked_dates WHERE mentor_id=?", mentor_id)}
     return rules, blocked
 
+def wall(ts, tz):
+    """Local wall-clock time (naive) for a UTC epoch in an IANA zone."""
+    try:
+        zone = ZoneInfo(tz)
+    except ZoneInfoNotFoundError:
+        # No Python timezone database (Python Workers): ask the JavaScript runtime.
+        import js
+        from pyodide.ffi import to_js
+        options = to_js({"timeZone": tz}, dict_converter=js.Object.fromEntries)
+        return dt.datetime.fromisoformat(
+            js.Date.new(ts * 1000).toLocaleString("sv-SE", options))
+    return dt.datetime.fromtimestamp(ts, zone).replace(tzinfo=None)
+
+
+def epoch(local, tz):
+    """UTC epoch for a naive local time."""
+    as_utc = int(local.replace(tzinfo=dt.timezone.utc).timestamp())
+
+    def offset(ts):
+        return int(wall(ts, tz).replace(tzinfo=dt.timezone.utc).timestamp()) - ts
+
+    return as_utc - offset(as_utc - offset(as_utc))
+
 
 def day_slots(day, rules, blocked, tz, minutes):
     """UTC epoch starts for one mentor-local date (weekday 0 = Monday)."""
@@ -105,18 +128,16 @@ def day_slots(day, rules, blocked, tz, minutes):
         if r.weekday != day.weekday():
             continue
         for m in range(r.start_min, r.end_min - minutes + 1, minutes):
-            local = dt.datetime.combine(day, dt.time(m // 60, m % 60), ZoneInfo(tz))
-            ts = int(local.timestamp())
+            local = dt.datetime.combine(day, dt.time(m // 60, m % 60))
+            ts = epoch(local, tz)
             # skip wall-clock times that do not exist because of a DST jump
-            if dt.datetime.fromtimestamp(ts, ZoneInfo(tz)).replace(tzinfo=None) \
-                    == local.replace(tzinfo=None):
+            if wall(ts, tz) == local:
                 out.add(ts)
     return out
 
-
 async def available(env, mentor, start):
     rules, blocked = await schedule(env, mentor.user_id)
-    day = dt.datetime.fromtimestamp(start, ZoneInfo(mentor.timezone)).date()
+    day = wall(start, mentor.timezone).date()
     return start > time.time() and start in day_slots(
         day, rules, blocked, mentor.timezone, mentor.slot_minutes)
 
@@ -127,7 +148,7 @@ async def slots(env, mentor_id):
     now = int(time.time())
     busy = await many(env, "SELECT start_ts,end_ts FROM mentorship_bookings WHERE mentor_id=?"
                            f" AND status IN {ACTIVE} AND end_ts>?", mentor_id, now)
-    today = dt.datetime.now(ZoneInfo(mentor.timezone)).date()
+    today = wall(now, mentor.timezone).date()
     length = mentor.slot_minutes * 60
     starts = set()
     for i in range(14):
@@ -160,7 +181,7 @@ async def set_availability(env, uid, body):
     await approved(env, uid)
     tz = text(body, "timezone", 64)
     try:
-        ZoneInfo(tz)
+        wall(0, tz)
     except Exception:
         raise Bad("Unknown timezone")
     minutes = integer(body, "slot_minutes", 30, 60)
@@ -306,8 +327,15 @@ async def route(w, req, env, path, method):
         if not w._is_basic_auth_valid(req, env):
             return w._unauthorized_basic()
         if path == "/api/admin/mentors" and method == "GET":
-            rows = await many(env, "SELECT * FROM mentor_profiles WHERE status='pending'")
-            return w.ok([await profile(w, env, r) for r in rows])
+            status = (parse_qs(urlparse(req.url).query).get("status") or ["pending"])[0]
+            if status not in ("pending", "approved", "rejected"):
+                raise Bad("Unknown status")
+            rows = await many(env, "SELECT * FROM mentor_profiles WHERE status=?", status)
+            return w.ok([{**await profile(w, env, r), "status": r.status} for r in rows])
+            # A token can outlive its user (deleted account, or a different database).
+            if not await one(env, "SELECT id FROM users WHERE id=?"
+                             " AND password_hash NOT LIKE 'deleted:%'", uid):
+                raise Bad("Your session is no longer valid. Please sign in again.", 401)
         m = re.fullmatch(r"/api/admin/mentors/([\w-]+)/(approve|reject)", path)
         if m and method == "POST":
             new = "approved" if m[2] == "approve" else "rejected"
@@ -345,6 +373,10 @@ async def route(w, req, env, path, method):
     if not user:
         raise Bad("Authentication required", 401)
     uid = user["id"]
+        # A token can outlive its user (deleted account, or a different database).
+    if not await one(env, "SELECT id FROM users WHERE id=?"
+                          " AND password_hash NOT LIKE 'deleted:%'", uid):
+        raise Bad("Your session is no longer valid. Please sign in again.", 401)
 
     if path == "/api/mentors/apply" and method == "POST":
         await apply(w, env, uid, body)

@@ -212,4 +212,46 @@ async def test_account_deletion_cleans_up(env):
     await book(env, "amy", start)
     env.DB.db.execute("UPDATE users SET password_hash='deleted:x' WHERE id='mentor'")
     assert (await call(env, "GET", "/api/mentors"))[1]["data"] == []
-   
+
+
+@pytest.mark.parametrize("path,body", [
+    (BOOKINGS, "booking"), ("/api/mentors/apply", APPLICATION)])
+async def test_stale_session_is_401_not_500(env, path, body):
+    """A signed token for a user missing from this database must not hit a FK error."""
+    start = (await make_mentor(env))[0]
+    if body == "booking":
+        body = {"mentor_id": "mentor", "start_ts": start, "topic": "t", "objectives": "o"}
+    assert (await call(env, "POST", path, "ghost", body))[0] == 401
+
+
+async def test_admin_status_filter(env):
+    await make_mentor(env)
+    get = lambda q: call(env, "GET", "/api/admin/mentors" + q, admin=True)
+    assert (await get(""))[1]["data"] == []
+    assert [m["status"] for m in (await get("?status=approved"))[1]["data"]] == ["approved"]
+    assert (await get("?status=bogus"))[0] == 400
+
+async def test_slots_without_python_tzdata(env, monkeypatch):
+    """Python Workers have no timezone database, so the JavaScript fallback is used."""
+    import datetime as dt
+    import sys
+    import zoneinfo
+    import mentorship
+
+    real = zoneinfo.ZoneInfo
+
+    def missing(name):
+        raise zoneinfo.ZoneInfoNotFoundError(name)
+
+    class FakeDate:
+        @staticmethod
+        def new(ms):
+            def text(_locale, options):
+                zone = real(options["timeZone"])
+                return dt.datetime.fromtimestamp(ms / 1000, zone).strftime("%Y-%m-%d %H:%M:%S")
+            return SimpleNamespace(toLocaleString=text)
+
+    monkeypatch.setattr(mentorship, "ZoneInfo", missing)
+    monkeypatch.setattr(sys.modules["js"], "Date", FakeDate, raising=False)
+    start = (await make_mentor(env))[0]
+    assert (await book(env, "amy", start))[0] == 200
