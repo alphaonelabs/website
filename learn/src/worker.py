@@ -43,6 +43,8 @@ import json
 import math
 import os
 import re
+import sys
+import mentorship
 import time
 import traceback
 from types import SimpleNamespace
@@ -3736,7 +3738,16 @@ async def api_delete_account(req, env):
             except Exception as cleanup_exc:
                 await capture_exception(cleanup_exc, req, env, "api_delete_account.cleanup")
                 continue
-
+        try:
+            await env.DB.prepare(
+                "UPDATE mentorship_bookings SET status='cancelled' "
+                "WHERE (mentor_id=? OR learner_id=?) "
+                "AND status IN ('pending','confirmed')"
+            ).bind(uid, uid).run()
+        except Exception as cleanup_exc:
+            await capture_exception(
+                cleanup_exc, req, env, "api_delete_account.mentorship"
+            )
         try:
             await env.DB.prepare(
                 "UPDATE activities SET status='archived' WHERE host_id=? AND status <> 'archived'"
@@ -5083,6 +5094,9 @@ STATIC_CLEAN_ROUTES = {
     "/success-stories": "/success-stories.html",
     "/feature-votes": "/feature-votes.html",
     "/messages": "/messages.html",
+    "/mentors": "/mentors.html",
+    "/mentorship": "/mentorship.html",
+    "/mentor-admin": "/mentor-admin.html",
 }
 
 
@@ -10034,6 +10048,11 @@ async def _dispatch(request, env):
             return err("Failed to connect to presence channel", 500)
 
     if path.startswith("/api/"):
+        if re.match(r"/api/(mentors|mentorship|admin/mentors)(/|$)", path):
+            worker_context = SimpleNamespace(**globals())
+            return await mentorship.handle(
+                worker_context, request, env, path, method
+            )
         if path == "/api/init" and method == "POST":
             try:
                 await init_db(env)

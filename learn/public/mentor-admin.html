@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}Mentor applications{% endblock %}
+{% block content %}
+{% include "partials/mentorship-js.html" %}
+<main class="mw"><h1>Mentor applications</h1><p id="msg" role="status"></p><div id="list">Loading…</div></main>
+<script>
+async function load() {
+  const items = await api('/api/admin/mentors');
+  $('list').innerHTML = items.map(m => `<article class="mc"><h2>${h(m.name)}</h2><p>${h(m.bio)}</p>
+    <p>${h(m.expertise)} · ${h(m.skills)} · ${h(m.years)} years</p><p>${h(m.links.join(' '))}</p>
+    <button class="mb" data-id="${h(m.id)}" data-action="approve">Approve</button>
+    <button class="mb" data-id="${h(m.id)}" data-action="reject">Reject</button></article>`).join('')
+    || '<p>No pending applications.</p>';
+}
+$('list').onclick = e => {
+  const b = e.target.closest('button[data-action]');
+  if (b) guard(b, async () => {
+    await api(`/api/admin/mentors/${b.dataset.id}/${b.dataset.action}`, 'POST');
+    await load();
+  });
+};
+guard(null, load);
+</script>
+{% endblock %}

@@ -1,0 +1,215 @@
+import base64
+import json
+import sqlite3
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from tests.helpers import load_worker, MockRequest, json_request
+
+worker = load_worker()
+ROOT = Path(__file__).resolve().parents[1]
+JWT = "test-jwt-secret"
+
+BASE_SCHEMA = """
+CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT, password_hash TEXT);
+CREATE TABLE user_profiles (user_id TEXT PRIMARY KEY, avatar_url TEXT);
+CREATE TABLE notifications (id TEXT PRIMARY KEY, user_id TEXT, type TEXT,
+  title TEXT, message TEXT, related_id TEXT);
+CREATE TABLE notification_preferences (user_id TEXT PRIMARY KEY,
+  enrollment_notify INTEGER, session_notify INTEGER, system_notify INTEGER);
+"""
+
+
+class Stmt:
+    def __init__(self, db, sql, args=()):
+        self.db, self.sql, self.args = db, sql, args
+
+    def bind(self, *args):
+        return Stmt(self.db, self.sql, args)
+
+    def _rows(self):
+        cur = self.db.execute(self.sql, self.args)
+        names = [c[0] for c in cur.description or []]
+        return [SimpleNamespace(**dict(zip(names, row))) for row in cur.fetchall()]
+
+    async def first(self):
+        rows = self._rows()
+        return rows[0] if rows else None
+
+    async def all(self):
+        return SimpleNamespace(results=self._rows())
+
+    async def run(self):
+        self._rows()
+
+
+class SqliteD1:
+    def __init__(self):
+        self.db = sqlite3.connect(":memory:", isolation_level=None)
+        self.db.execute("PRAGMA foreign_keys=ON")
+        self.db.executescript(BASE_SCHEMA)
+        self.db.executescript(
+            (ROOT / "migrations" / "0017_mentorship.sql").read_text(encoding="utf-8"))
+
+    def prepare(self, sql):
+        return Stmt(self.db, sql)
+
+    async def batch(self, stmts):
+        for s in stmts:
+            await s.run()
+
+
+def enc(value):
+    return "v1:" + base64.b64encode(b"\x00" * 12 + value.encode()).decode()
+
+
+@pytest.fixture
+def env():
+    d1 = SqliteD1()
+    for uid in ("mentor", "amy", "ben"):
+        d1.db.execute("INSERT INTO users VALUES (?,?,?)", (uid, enc(uid.title()), "x"))
+    return SimpleNamespace(DB=d1, ENCRYPTION_KEY="k", JWT_SECRET=JWT,
+                           ADMIN_BASIC_USER="admin", ADMIN_BASIC_PASS="pw")
+
+
+async def call(env, method, path, uid=None, body=None, admin=False):
+    headers = {}
+    if uid:
+        headers["Authorization"] = "Bearer " + worker.create_token(uid, uid, "member", JWT)
+    if admin:
+        headers["Authorization"] = "Basic " + base64.b64encode(b"admin:pw").decode()
+    if method == "GET":
+        req = MockRequest(method=method, url="http://localhost" + path, headers=headers)
+    else:
+        req = json_request(path, body or {}, headers=headers, method=method)
+    res = await worker._dispatch(req, env)
+    try:
+        data = json.loads(res.body)
+    except (json.JSONDecodeError, TypeError):
+        data = res.body
+    return res.status, data
+
+
+APPLICATION = {"bio": "Engineer", "expertise": "Python", "skills": "APIs", "years": 5}
+AVAILABILITY = {
+    "timezone": "UTC", "slot_minutes": 60,
+    "rules": [{"weekday": d, "start_min": 0, "end_min": 1440} for d in range(7)],
+}
+AV_PATH = "/api/mentors/me/availability"
+BOOKINGS = "/api/mentorship/bookings"
+
+
+async def make_mentor(env):
+    await call(env, "POST", "/api/mentors/apply", "mentor", APPLICATION)
+    await call(env, "POST", "/api/admin/mentors/mentor/approve", admin=True)
+    await call(env, "PUT", AV_PATH, "mentor", AVAILABILITY)
+    _, res = await call(env, "GET", "/api/mentors/mentor/slots")
+    # skip the first few so no test slot starts while the test is running
+    return [s["start_ts"] for s in res["data"][3:]]
+
+
+async def book(env, uid, start):
+    return await call(env, "POST", BOOKINGS, uid, {
+        "mentor_id": "mentor", "start_ts": start,
+        "topic": "Testing", "objectives": "Learn pytest"})
+
+
+async def action(env, bid, name, uid, body=None):
+    method = "PATCH" if name == "session" else "POST"
+    status, _ = await call(env, method, f"{BOOKINGS}/{bid}/{name}", uid, body)
+    return status
+
+
+def notices(env, uid):
+    return env.DB.db.execute(
+        "SELECT COUNT(*) FROM notifications WHERE user_id=?", (uid,)).fetchone()[0]
+
+
+async def test_application_and_approval(env):
+    apply = ("POST", "/api/mentors/apply", "mentor", APPLICATION)
+    assert (await call(env, *apply))[0] == 200
+    assert (await call(env, *apply))[0] == 409
+    assert (await call(env, "GET", "/api/mentors"))[1]["data"] == []
+    assert (await call(env, "GET", "/api/mentors/mentor"))[0] == 404
+    approve = "/api/admin/mentors/mentor/approve"
+    assert (await call(env, "POST", approve, "amy"))[0] == 401
+    assert (await call(env, "POST", approve, admin=True))[0] == 200
+    found = (await call(env, "GET", "/api/mentors?q=python"))[1]["data"]
+    assert [m["id"] for m in found] == ["mentor"]
+    assert (await call(env, "GET", "/api/mentors/mentor"))[0] == 200
+
+
+async def test_rejected_applicant_can_reapply(env):
+    await call(env, "POST", "/api/mentors/apply", "mentor", APPLICATION)
+    await call(env, "POST", "/api/admin/mentors/mentor/reject", admin=True)
+    assert (await call(env, "GET", "/api/mentors/me", "mentor"))[1]["data"]["status"] == "rejected"
+    assert (await call(env, "POST", "/api/mentors/apply", "mentor", APPLICATION))[0] == 200
+
+
+async def test_availability_validation(env):
+    await make_mentor(env)
+    bad = {**AVAILABILITY, "rules": [{"weekday": 0, "start_min": 600, "end_min": 500}]}
+    assert (await call(env, "PUT", AV_PATH, "mentor", bad))[0] == 400
+    assert (await call(env, "PUT", AV_PATH, "amy", AVAILABILITY))[0] == 404
+    bad = {**AVAILABILITY, "timezone": "Nowhere/City"}
+    assert (await call(env, "PUT", AV_PATH, "mentor", bad))[0] == 400
+
+
+async def test_double_and_overlapping_bookings(env):
+    start = (await make_mentor(env))[0]
+    assert (await book(env, "amy", start))[0] == 200
+    assert notices(env, "mentor") == 1
+    assert (await book(env, "ben", start))[0] == 409
+    await call(env, "PUT", AV_PATH, "mentor", {**AVAILABILITY, "slot_minutes": 30})
+    assert (await book(env, "ben", start + 1800))[0] == 409
+
+
+async def test_accept_revalidates_availability(env):
+    start = (await make_mentor(env))[0]
+    bid = (await book(env, "amy", start))[1]["data"]["id"]
+    await call(env, "PUT", AV_PATH, "mentor", {**AVAILABILITY, "rules": []})
+    assert await action(env, bid, "accept", "mentor") == 409
+
+
+async def test_reject_cancel_and_permissions(env):
+    slots = await make_mentor(env)
+    bid = (await book(env, "amy", slots[0]))[1]["data"]["id"]
+    assert await action(env, bid, "accept", "amy") == 403
+    assert await action(env, bid, "cancel", "ben") == 404
+    assert await action(env, bid, "reject", "mentor") == 200
+    assert await action(env, bid, "accept", "mentor") == 409
+    bid = (await book(env, "amy", slots[0]))[1]["data"]["id"]
+    assert await action(env, bid, "cancel", "amy") == 200
+    assert notices(env, "amy") == 1
+    assert notices(env, "mentor") == 3
+
+
+async def test_session_and_review(env):
+    start = (await make_mentor(env))[0]
+    bid = (await book(env, "amy", start))[1]["data"]["id"]
+    review = {"rating": 5, "comment": "Great"}
+    assert await action(env, bid, "accept", "mentor") == 200
+    assert await action(env, bid, "complete", "mentor") == 409
+    assert await action(env, bid, "review", "amy", review) == 409
+    assert await action(env, bid, "session", "mentor", {
+        "meeting_link": "https://meet.example.com/a", "private_notes": "secret"}) == 200
+    seen = (await call(env, "GET", f"{BOOKINGS}/{bid}", "amy"))[1]["data"]
+    assert seen["meeting_link"] == "https://meet.example.com/a"
+    assert "private_notes" not in seen
+    env.DB.db.execute("UPDATE mentorship_bookings SET start_ts=1, end_ts=3601")
+    assert await action(env, bid, "complete", "mentor") == 200
+    assert await action(env, bid, "review", "mentor", review) == 403
+    assert await action(env, bid, "review", "ben", review) == 404
+    assert await action(env, bid, "review", "amy", review) == 200
+    assert await action(env, bid, "review", "amy", review) == 409
+    assert notices(env, "amy") == 2
+
+
+async def test_account_deletion_cleans_up(env):
+    start = (await make_mentor(env))[0]
+    await book(env, "amy", start)
+    env.DB.db.execute("UPDATE users SET password_hash='deleted:x' WHERE id='mentor'")
+    assert (await call(env, "GET", "/api/mentors"))[1]["data"] == []
+   

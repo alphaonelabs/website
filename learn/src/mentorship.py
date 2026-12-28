@@ -1,0 +1,391 @@
+import datetime as dt
+import re
+import time
+from urllib.parse import urlparse, parse_qs
+from zoneinfo import ZoneInfo
+
+ACTIVE = "('pending','confirmed')"
+OVERLAP = ("SELECT 1 FROM mentorship_bookings x WHERE x.start_ts < ? AND x.end_ts > ?")
+
+
+class Bad(Exception):
+    def __init__(self, msg, status=400):
+        self.msg, self.status = msg, status
+
+
+def text(body, key, limit, required=True):
+    v = body.get(key, "")
+    if not isinstance(v, str):
+        raise Bad(f"{key} must be text")
+    v = v.strip()
+    if (required and not v) or len(v) > limit:
+        raise Bad(f"{key} is required (max {limit} characters)" if required
+                  else f"{key} is too long")
+    return v
+
+
+def integer(body, key, lo, hi):
+    v = body.get(key)
+    if type(v) is not int or not lo <= v <= hi:
+        raise Bad(f"{key} must be a whole number from {lo} to {hi}")
+    return v
+
+
+def https(value):
+    p = urlparse(value)
+    if value and (p.scheme != "https" or not p.netloc):
+        raise Bad("Links must start with https://")
+    return value
+
+
+async def one(env, sql, *args):
+    return await env.DB.prepare(sql).bind(*args).first()
+
+
+async def many(env, sql, *args):
+    return (await env.DB.prepare(sql).bind(*args).all()).results or []
+
+
+async def run(env, sql, *args):
+    await env.DB.prepare(sql).bind(*args).run()
+
+
+async def dec(w, env, value):
+    return await w.decrypt_aes(value or "", env.ENCRYPTION_KEY)
+
+
+async def enc(w, env, value):
+    return await w.encrypt_aes(value, env.ENCRYPTION_KEY)
+
+
+async def notify(w, env, user_id, title, message, ref):
+    await w._create_notification(env, user_id, "info", title, message,
+                                 related_id=ref, category="session")
+
+
+async def approved(env, mentor_id):
+    row = await one(
+        env,
+        "SELECT mp.* FROM mentor_profiles mp "
+        "JOIN users u ON u.id=mp.user_id "
+        "WHERE mp.user_id=? AND mp.status='approved' "
+        "AND u.password_hash NOT LIKE 'deleted:%'",
+        mentor_id,
+    )
+    if not row:
+        raise Bad("Mentor not found", 404)
+    return row
+
+
+async def profile(w, env, r):
+    user = await one(env, "SELECT u.name,p.avatar_url FROM users u LEFT JOIN user_profiles p"
+                          " ON p.user_id=u.id WHERE u.id=?", r.user_id)
+    return {"id": r.user_id, "name": await dec(w, env, user.name),
+            "avatar_url": getattr(user, "avatar_url", "") or "",
+            "bio": await dec(w, env, r.bio), "expertise": await dec(w, env, r.expertise),
+            "skills": await dec(w, env, r.skills), "years": r.years,
+            "links": (await dec(w, env, r.links)).split(),
+            "timezone": r.timezone, "slot_minutes": r.slot_minutes}
+
+
+async def schedule(env, mentor_id):
+    rules = await many(env, "SELECT weekday,start_min,end_min FROM mentor_availability"
+                            " WHERE mentor_id=?", mentor_id)
+    blocked = {r.day for r in await many(
+        env, "SELECT day FROM mentor_blocked_dates WHERE mentor_id=?", mentor_id)}
+    return rules, blocked
+
+
+def day_slots(day, rules, blocked, tz, minutes):
+    """UTC epoch starts for one mentor-local date (weekday 0 = Monday)."""
+    out = set()
+    if day.isoformat() in blocked:
+        return out
+    for r in rules:
+        if r.weekday != day.weekday():
+            continue
+        for m in range(r.start_min, r.end_min - minutes + 1, minutes):
+            local = dt.datetime.combine(day, dt.time(m // 60, m % 60), ZoneInfo(tz))
+            ts = int(local.timestamp())
+            # skip wall-clock times that do not exist because of a DST jump
+            if dt.datetime.fromtimestamp(ts, ZoneInfo(tz)).replace(tzinfo=None) \
+                    == local.replace(tzinfo=None):
+                out.add(ts)
+    return out
+
+
+async def available(env, mentor, start):
+    rules, blocked = await schedule(env, mentor.user_id)
+    day = dt.datetime.fromtimestamp(start, ZoneInfo(mentor.timezone)).date()
+    return start > time.time() and start in day_slots(
+        day, rules, blocked, mentor.timezone, mentor.slot_minutes)
+
+
+async def slots(env, mentor_id):
+    mentor = await approved(env, mentor_id)
+    rules, blocked = await schedule(env, mentor_id)
+    now = int(time.time())
+    busy = await many(env, "SELECT start_ts,end_ts FROM mentorship_bookings WHERE mentor_id=?"
+                           f" AND status IN {ACTIVE} AND end_ts>?", mentor_id, now)
+    today = dt.datetime.now(ZoneInfo(mentor.timezone)).date()
+    length = mentor.slot_minutes * 60
+    starts = set()
+    for i in range(14):
+        starts |= day_slots(today + dt.timedelta(days=i), rules, blocked,
+                            mentor.timezone, mentor.slot_minutes)
+    return [{"start_ts": s, "end_ts": s + length} for s in sorted(starts)
+            if s > now and not any(s < b.end_ts and s + length > b.start_ts for b in busy)]
+
+
+async def apply(w, env, uid, body):
+    links = body.get("links", [])
+    if not isinstance(links, list) or len(links) > 3 or \
+            any(not isinstance(x, str) or len(x) > 300 or re.search(r"\s", x) for x in links):
+        raise Bad("links must be a list of up to 3 URLs")
+    values = [await enc(w, env, text(body, k, n)) for k, n in
+              (("bio", 3000), ("expertise", 500), ("skills", 500))]
+    years = integer(body, "years", 0, 60)
+    joined = "\n".join(https(x) for x in links if x)
+    row = await one(env,
+        "INSERT INTO mentor_profiles (user_id,bio,expertise,skills,years,links)"
+        " VALUES (?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET bio=excluded.bio,"
+        " expertise=excluded.expertise,skills=excluded.skills,years=excluded.years,"
+        " links=excluded.links,status='pending' WHERE mentor_profiles.status='rejected'"
+        " RETURNING user_id", uid, *values, years, await enc(w, env, joined))
+    if not row:
+        raise Bad("You already have an application", 409)
+
+
+async def set_availability(env, uid, body):
+    await approved(env, uid)
+    tz = text(body, "timezone", 64)
+    try:
+        ZoneInfo(tz)
+    except Exception:
+        raise Bad("Unknown timezone")
+    minutes = integer(body, "slot_minutes", 30, 60)
+    if minutes not in (30, 60):
+        raise Bad("slot_minutes must be 30 or 60")
+    rules, days = body.get("rules"), body.get("blocked_dates", [])
+    if not isinstance(rules, list) or len(rules) > 21 or \
+            not isinstance(days, list) or len(days) > 100:
+        raise Bad("Invalid rules or blocked_dates")
+    q = env.DB.prepare
+    stmts = [q("UPDATE mentor_profiles SET timezone=?,slot_minutes=? WHERE user_id=?")
+             .bind(tz, minutes, uid),
+             q("DELETE FROM mentor_availability WHERE mentor_id=?").bind(uid),
+             q("DELETE FROM mentor_blocked_dates WHERE mentor_id=?").bind(uid)]
+    seen = []
+    for r in rules:
+        if not isinstance(r, dict):
+            raise Bad("Invalid rule")
+        day = integer(r, "weekday", 0, 6)
+        a, b = integer(r, "start_min", 0, 1439), integer(r, "end_min", 1, 1440)
+        if a >= b or any(d == day and a < y and b > x for d, x, y in seen):
+            raise Bad("Rules must have start before end and must not overlap")
+        seen.append((day, a, b))
+        stmts.append(q("INSERT INTO mentor_availability VALUES (?,?,?,?)").bind(uid, day, a, b))
+    try:
+        days = {dt.date.fromisoformat(d).isoformat() for d in days}
+    except (TypeError, ValueError):
+        raise Bad("Dates must be YYYY-MM-DD")
+    stmts += [q("INSERT INTO mentor_blocked_dates VALUES (?,?)").bind(uid, d) for d in days]
+    await env.DB.batch(stmts)
+
+
+async def book(w, env, uid, body):
+    mentor = await approved(env, text(body, "mentor_id", 64))
+    if mentor.user_id == uid:
+        raise Bad("You cannot book yourself")
+    start = integer(body, "start_ts", 0, 4102444800)
+    topic, goals = text(body, "topic", 200), text(body, "objectives", 2000)
+    if not await available(env, mentor, start):
+        raise Bad("That time is not available", 409)
+    end, bid = start + mentor.slot_minutes * 60, w.new_id()
+    # One statement, so two requests cannot both take the slot.
+    row = await one(env,
+        "INSERT INTO mentorship_bookings"
+        " (id,mentor_id,learner_id,start_ts,end_ts,topic,objectives)"
+        f" SELECT ?,?,?,?,?,?,? WHERE NOT EXISTS ({OVERLAP} AND x.status IN {ACTIVE}"
+        " AND (x.mentor_id IN (?,?) OR x.learner_id IN (?,?))) RETURNING id",
+        bid, mentor.user_id, uid, start, end, await enc(w, env, topic),
+        await enc(w, env, goals), end, start, mentor.user_id, uid, mentor.user_id, uid)
+    if not row:
+        raise Bad("That time overlaps another booking", 409)
+    await notify(w, env, mentor.user_id, "New booking request",
+                 "A learner requested a mentorship session.", bid)
+    return {"id": bid}
+
+
+async def view(w, env, b, uid):
+    s = await one(env, "SELECT * FROM mentorship_sessions WHERE booking_id=?", b.id)
+    reviewed = await one(env, "SELECT 1 AS x FROM mentorship_reviews WHERE booking_id=?", b.id)
+    other = await one(env, "SELECT name FROM users WHERE id=?",
+                      b.learner_id if uid == b.mentor_id else b.mentor_id)
+    status = b.status
+    if status == "pending" and b.start_ts <= time.time():
+        status = "expired"
+    out = {"id": b.id, "role": "mentor" if uid == b.mentor_id else "learner",
+           "other_name": await dec(w, env, other.name), "status": status,
+           "start_ts": b.start_ts, "end_ts": b.end_ts, "reviewed": bool(reviewed),
+           "topic": await dec(w, env, b.topic), "objectives": await dec(w, env, b.objectives),
+           "meeting_link": ""}
+    if s and b.status in ("confirmed", "completed"):
+        out["meeting_link"] = await dec(w, env, s.meeting_link)
+    if uid == b.mentor_id:
+        out["private_notes"] = await dec(w, env, s.private_notes) if s else ""
+    return out
+
+
+async def act(w, env, uid, b, action, body):
+    mentor, now = uid == b.mentor_id, int(time.time())
+    if action in ("accept", "reject", "complete", "session") and not mentor:
+        raise Bad("Only the mentor can do this", 403)
+    if action == "session":
+        if b.status not in ("confirmed", "completed"):
+            raise Bad("Booking is not confirmed", 409)
+        old = await one(env, "SELECT * FROM mentorship_sessions WHERE booking_id=?", b.id)
+        link = getattr(old, "meeting_link", "") if old else ""
+        notes = getattr(old, "private_notes", "") if old else ""
+        if "meeting_link" in body:
+            link = await enc(w, env, https(text(body, "meeting_link", 500, False)))
+        if "private_notes" in body:
+            notes = await enc(w, env, text(body, "private_notes", 5000, False))
+        await run(env, "INSERT INTO mentorship_sessions VALUES (?,?,?)"
+                       " ON CONFLICT(booking_id) DO UPDATE SET"
+                       " meeting_link=excluded.meeting_link,"
+                       " private_notes=excluded.private_notes", b.id, link, notes)
+        return
+    if action == "review":
+        if mentor:
+            raise Bad("Only the learner can review", 403)
+        if b.status != "completed":
+            raise Bad("The session is not completed", 409)
+        row = await one(env, "INSERT INTO mentorship_reviews (booking_id,rating,comment)"
+                             " VALUES (?,?,?) ON CONFLICT DO NOTHING RETURNING booking_id",
+                        b.id, integer(body, "rating", 1, 5),
+                        await enc(w, env, text(body, "comment", 2000, False)))
+        if not row:
+            raise Bad("Already reviewed", 409)
+        return
+
+    # action: (allowed current statuses, new status)
+    rules = {"accept": (("pending",), "confirmed"), "reject": (("pending",), "rejected"),
+             "cancel": (("confirmed",) if mentor else ("pending", "confirmed"), "cancelled"),
+             "complete": (("confirmed",), "completed")}
+    allowed, new = rules[action]
+    started = b.start_ts <= now
+    if b.status not in allowed or (action == "complete") != started:
+        raise Bad(f"Cannot {action} this booking now", 409)
+    sql, args = "UPDATE mentorship_bookings SET status=? WHERE id=? AND status=?", \
+        [new, b.id, b.status]
+    if action == "accept":
+        profile_row = await approved(env, uid)
+        if not await available(env, profile_row, b.start_ts) or \
+                b.end_ts - b.start_ts != profile_row.slot_minutes * 60:
+            raise Bad("That time is no longer available", 409)
+        sql += (f" AND NOT EXISTS ({OVERLAP} AND x.status='confirmed' AND x.id<>?"
+                " AND (x.mentor_id IN (?,?) OR x.learner_id IN (?,?)))")
+        args += [b.end_ts, b.start_ts, b.id, b.mentor_id, b.learner_id,
+                 b.mentor_id, b.learner_id]
+    if not await one(env, sql + " RETURNING id", *args):
+        raise Bad("The booking changed, please refresh", 409)
+    await notify(w, env, b.learner_id if mentor else b.mentor_id, f"Booking {new}",
+                 f"Your mentorship booking is now {new}.", b.id)
+
+
+async def route(w, req, env, path, method):
+    body = {}
+    if method in ("POST", "PUT", "PATCH") and re.search(
+            r"(apply|availability|bookings|session|review)$", path):
+        body, bad = await w.parse_json_object(req)
+        if bad:
+            return bad
+
+    if path.startswith("/api/admin/mentors"):
+        if not w._is_basic_auth_valid(req, env):
+            return w._unauthorized_basic()
+        if path == "/api/admin/mentors" and method == "GET":
+            rows = await many(env, "SELECT * FROM mentor_profiles WHERE status='pending'")
+            return w.ok([await profile(w, env, r) for r in rows])
+        m = re.fullmatch(r"/api/admin/mentors/([\w-]+)/(approve|reject)", path)
+        if m and method == "POST":
+            new = "approved" if m[2] == "approve" else "rejected"
+            if not await one(env, "UPDATE mentor_profiles SET status=? WHERE user_id=?"
+                                  " AND status='pending' RETURNING user_id", new, m[1]):
+                raise Bad("No pending application", 409)
+            return w.ok(msg=f"Application {new}")
+        raise Bad("Not found", 404)
+
+    m = re.fullmatch(r"/api/mentors(?:/([\w-]+))?(/slots)?", path)
+    if m and method == "GET" and m[1] != "me":
+        if m[2]:
+            return w.ok(await slots(env, m[1]))
+        if m[1]:
+            data = await profile(w, env, await approved(env, m[1]))
+            rows = await many(env, "SELECT r.rating,r.comment,r.created_at FROM mentorship_reviews r"
+                              " JOIN mentorship_bookings b ON b.id=r.booking_id"
+                              " WHERE b.mentor_id=? ORDER BY r.created_at DESC LIMIT 50", m[1])
+            data["reviews"] = [{"rating": r.rating, "comment": await dec(w, env, r.comment),
+                                "created_at": r.created_at} for r in rows]
+            return w.ok(data)
+        q = (parse_qs(urlparse(req.url).query).get("q") or [""])[0].strip().lower()
+        rows = await many(
+            env,
+            "SELECT mp.* FROM mentor_profiles mp "
+            "JOIN users u ON u.id=mp.user_id "
+            "WHERE mp.status='approved' "
+            "AND u.password_hash NOT LIKE 'deleted:%'"
+        )
+        people = [await profile(w, env, r) for r in rows]
+        return w.ok([p for p in people
+                     if q in f"{p['name']} {p['expertise']} {p['skills']}".lower()])
+
+    user = w.verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        raise Bad("Authentication required", 401)
+    uid = user["id"]
+
+    if path == "/api/mentors/apply" and method == "POST":
+        await apply(w, env, uid, body)
+        return w.ok(msg="Application submitted")
+    if path == "/api/mentors/me" and method == "GET":
+        r = await one(env, "SELECT * FROM mentor_profiles WHERE user_id=?", uid)
+        return w.ok({"status": r.status, **await profile(w, env, r)} if r else {"status": "none"})
+    if path == "/api/mentors/me/availability":
+        if method == "PUT":
+            await set_availability(env, uid, body)
+            return w.ok(msg="Availability saved")
+        if method == "GET":
+            await approved(env, uid)
+            rules, blocked = await schedule(env, uid)
+            return w.ok({"rules": [{"weekday": r.weekday, "start_min": r.start_min,
+                                    "end_min": r.end_min} for r in rules],
+                         "blocked_dates": sorted(blocked)})
+    if path == "/api/mentorship/bookings":
+        if method == "POST":
+            return w.ok(await book(w, env, uid, body), "Request sent")
+        if method == "GET":
+            rows = await many(env, "SELECT * FROM mentorship_bookings WHERE mentor_id=?"
+                                   " OR learner_id=? ORDER BY start_ts DESC LIMIT 100", uid, uid)
+            return w.ok([await view(w, env, b, uid) for b in rows])
+    m = re.fullmatch(r"/api/mentorship/bookings/([\w-]+)"
+                     r"(?:/(accept|reject|cancel|complete|session|review))?", path)
+    if m:
+        b = await one(env, "SELECT * FROM mentorship_bookings WHERE id=?"
+                           " AND (mentor_id=? OR learner_id=?)", m[1], uid, uid)
+        if not b:
+            raise Bad("Booking not found", 404)
+        if not m[2] and method == "GET":
+            return w.ok(await view(w, env, b, uid))
+        if m[2] and method == ("PATCH" if m[2] == "session" else "POST"):
+            await act(w, env, uid, b, m[2], body)
+            return w.ok(msg="Saved")
+    raise Bad("Not found", 404)
+
+
+async def handle(w, req, env, path, method):
+    try:
+        return await route(w, req, env, path, method)
+    except Bad as e:
+        return w.err(e.msg, e.status)
