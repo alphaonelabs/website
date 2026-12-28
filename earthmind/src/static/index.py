@@ -291,6 +291,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   // State
   let map = null;
   let trendChart = null;
+  let trendRequest = null;
   let markers = [];
 
   // Read brand/site colour tokens so canvas + map colours follow the light/dark theme
@@ -424,21 +425,33 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   // ──────────────────────────────────────────────
   // Trend Chart
   async function loadTrendChart() {
+    trendRequest?.abort();
+    trendRequest = new AbortController();
+    const { signal } = trendRequest;
     const param = document.getElementById('trend-param').value;
     const summaryEl = document.getElementById('trend-summary');
+    const narrative = document.getElementById('ai-trend');
     summaryEl.textContent = 'Loading…';
+    narrative.className = 'insight-text loading';
+    narrative.textContent = 'Waiting for trend data…';
+    if (trendChart) {
+      trendChart.destroy();
+      trendChart = null;
+    }
     try {
-      const res = await fetch(`/api/trends?parameter=${param}&limit=100`);
-      const data = await res.json();
+      const [res, readRes] = await Promise.all([
+        fetch(`/api/trends?parameter=${param}&limit=100`, { signal }),
+        fetch(`/api/data?parameter=${param}&limit=100`, { signal }),
+      ]);
+      if (!res.ok || !readRes.ok) throw new Error('Trend data request failed');
+      const [data, readData] = await Promise.all([res.json(), readRes.json()]);
+      if (signal.aborted) return;
       const trend = data.trend || {};
-      const readRes = await fetch(`/api/data?parameter=${param}&limit=100`);
-      const readData = await readRes.json();
       const readings = (readData.data || []).reverse();
       const labels = readings.map(r => r.timestamp ? r.timestamp.slice(11, 16) : '');
       const values = readings.map(r => r.value);
       const sma = computeSMA(values, 5);
 
-      if (trendChart) trendChart.destroy();
       const cAccent = cssVar('--accent'), cText = cssVar('--text'), cMuted = cssVar('--muted'), cGrid = cssVar('--border');
       const ctx = document.getElementById('trend-chart').getContext('2d');
       trendChart = new Chart(ctx, {
@@ -486,9 +499,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       summaryEl.textContent = `Direction: ${dir} | Risk: ${risk.toUpperCase()}`;
 
       // Load AI trend narrative
-      loadAiTrendNarrative(param);
+      loadAiTrendNarrative(param, signal);
     } catch (e) {
+      if (signal.aborted) return;
       summaryEl.textContent = 'Failed to load';
+      narrative.className = 'insight-text';
+      narrative.textContent = 'AI analysis unavailable.';
       console.error(e);
     }
   }
@@ -571,16 +587,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
   }
 
-  async function loadAiTrendNarrative(param) {
+  async function loadAiTrendNarrative(param, signal) {
     const el = document.getElementById('ai-trend');
     el.className = 'insight-text loading';
     el.textContent = 'Generating AI analysis…';
     try {
-      const res = await fetch(`/api/analytics/trends?parameter=${param}`);
+      const res = await fetch(`/api/analytics/trends?parameter=${param}`, { signal });
+      if (!res.ok) throw new Error('AI trend request failed');
       const data = await res.json();
+      if (signal.aborted) return;
       el.className = 'insight-text';
       el.innerHTML = (data.analysis || 'No analysis.').replace(/\\n/g, '<br>');
     } catch (e) {
+      if (signal.aborted) return;
       el.className = 'insight-text';
       el.textContent = 'AI analysis unavailable.';
     }
