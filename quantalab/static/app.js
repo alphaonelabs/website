@@ -556,8 +556,8 @@ function drawAmmeter(x, y, I) {
 
 let _dotOffset = 0;
 function drawCurrentFlow(cx, cy, cw, ch, I) {
-    // Keep each step well under the 60px dot spacing so dots never look frozen
-  const step = Math.min(20, 40 * Math.sqrt(I));
+      // Faster with more current: 20px max at 2.4 A, well under the 60px spacing
+  const step = 20 * Math.cbrt(I / 2.4);
   _dotOffset = (_dotOffset + step) % 60;
   ctx.fillStyle = accentA(0.7);
   const perimeter = 2 * (cw + ch);
