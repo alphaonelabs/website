@@ -12,6 +12,7 @@ const state = {
   experiment: null,        // current experiment object
   params: {},              // current parameter values
   animFrame: null,         // requestAnimationFrame handle
+  playback: null,          // active simulation playback controller, if any
   chatHistory: [],         // [{role, content}, ...]
   mentorVisible: window.matchMedia('(min-width: 901px)').matches,
 };
@@ -145,6 +146,7 @@ function renderExperimentList(experiments) {
 function selectExperiment(exp) {
   state.experiment = exp;
   state.params = {};
+  state.playback = null;
   (exp.parameters || []).forEach((p) => { state.params[p.id] = p.default; });
 
   document.querySelectorAll('.exp-item').forEach((li) => {
@@ -204,6 +206,58 @@ function renderControls(params) {
     group.append(labelRow, slider);
     controlsPanel.appendChild(group);
   });
+
+  if (state.experiment?.id === 'mitosis') {
+    renderPlaybackControls();
+  }
+}
+
+function renderPlaybackControls() {
+  const group = document.createElement('div');
+  group.className = 'control-group playback-controls';
+
+  const label = document.createElement('div');
+  label.className = 'playback-label';
+  label.textContent = 'Playback';
+
+  const buttons = document.createElement('div');
+  buttons.className = 'playback-buttons';
+
+  const pauseBtn = document.createElement('button');
+  pauseBtn.type = 'button';
+  pauseBtn.id = 'pausePlayBtn';
+  pauseBtn.className = 'btn-secondary';
+  pauseBtn.textContent = 'Pause';
+  pauseBtn.setAttribute('aria-label', 'Pause');
+  pauseBtn.setAttribute('aria-pressed', 'false');
+
+  const nextBtn = document.createElement('button');
+  nextBtn.type = 'button';
+  nextBtn.id = 'nextPhaseBtn';
+  nextBtn.className = 'btn-secondary';
+  nextBtn.textContent = 'Next phase';
+  nextBtn.setAttribute('aria-label', 'Next phase');
+
+  pauseBtn.addEventListener('click', () => {
+    if (state.playback) state.playback.setPaused(!state.playback.paused);
+  });
+
+  nextBtn.addEventListener('click', () => {
+    if (state.playback) state.playback.nextPhase();
+  });
+
+  buttons.append(pauseBtn, nextBtn);
+  group.append(label, buttons);
+  controlsPanel.appendChild(group);
+}
+
+function syncPlaybackControls() {
+  const pauseBtn = document.getElementById('pausePlayBtn');
+  if (!pauseBtn || !state.playback) return;
+  const paused = state.playback.paused;
+  pauseBtn.textContent = paused ? 'Play' : 'Pause';
+  pauseBtn.setAttribute('aria-label', paused ? 'Play' : 'Pause');
+  pauseBtn.setAttribute('aria-pressed', String(paused));
 }
 
 function renderObjectives(objectives) {
@@ -248,6 +302,7 @@ function setMeasurements(items) {
 // ── Simulation Dispatcher ─────────────────────────────────────────────────
 
 function startSimulation(id) {
+  state.playback = null;
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   simOverlay.innerHTML = '';
   measurements.innerHTML = '';
@@ -883,6 +938,7 @@ const MITOSIS_PHASES = [
 
 function simMitosis() {
   let frame = 0;
+  let paused = false;
   const totalFrames = MITOSIS_PHASES.reduce((s, p) => s + p.duration, 0);
 
   function getPhaseIndex(f) {
@@ -894,14 +950,35 @@ function simMitosis() {
     return MITOSIS_PHASES.length - 1;
   }
 
+  function getPhaseStart(index) {
+    let acc = 0;
+    for (let i = 0; i < index; i++) acc += MITOSIS_PHASES[i].duration;
+    return acc;
+  }
+
+  function nextPhase() {
+    const nextIndex = (getPhaseIndex(frame) + 1) % MITOSIS_PHASES.length;
+    frame = getPhaseStart(nextIndex);
+    paused = true;
+    syncPlaybackControls();
+  }
+
+  state.playback = {
+    get paused() { return paused; },
+    setPaused(value) {
+      paused = Boolean(value);
+      syncPlaybackControls();
+    },
+    nextPhase,
+  };
+
   function draw() {
     const speed = state.params.speed || 1.0;
-    frame = (frame + speed) % totalFrames;
+    if (!paused) frame = (frame + speed) % totalFrames;
     const phaseIdx = getPhaseIndex(frame);
     const phase = MITOSIS_PHASES[phaseIdx];
 
-    let accBefore = 0;
-    for (let i = 0; i < phaseIdx; i++) accBefore += MITOSIS_PHASES[i].duration;
+    const accBefore = getPhaseStart(phaseIdx);
     const phaseProgress = (frame - accBefore) / phase.duration;
 
     const W = canvas.width, H = canvas.height;

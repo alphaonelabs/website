@@ -240,10 +240,10 @@ EXPERIMENTS: dict[str, list[dict]] = {
                 {
                     "id": "speed",
                     "label": "Animation Speed",
-                    "min": 0.5,
+                    "min": 0.1,
                     "max": 3.0,
                     "default": 1.0,
-                    "step": 0.5,
+                    "step": 0.1,
                 },
             ],
             "learning_objectives": [
