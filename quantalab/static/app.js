@@ -229,7 +229,6 @@ function renderPlaybackControls() {
   pauseBtn.className = 'btn-secondary';
   pauseBtn.textContent = 'Pause';
   pauseBtn.setAttribute('aria-label', 'Pause');
-  pauseBtn.setAttribute('aria-pressed', 'false');
 
   const nextBtn = document.createElement('button');
   nextBtn.type = 'button';
@@ -257,7 +256,6 @@ function syncPlaybackControls() {
   const paused = state.playback.paused;
   pauseBtn.textContent = paused ? 'Play' : 'Pause';
   pauseBtn.setAttribute('aria-label', paused ? 'Play' : 'Pause');
-  pauseBtn.setAttribute('aria-pressed', String(paused));
 }
 
 function renderObjectives(objectives) {
