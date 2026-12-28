@@ -10,7 +10,9 @@ API Routes
   POST /api/activities        – create activity              [host]
   GET  /api/activities/:id    – activity + sessions + state
   GET  /api/activities/:id/calendar.ics – export course sessions (.ics)
-  GET  /api/calendar/user.ics – student/instructor iCal feed (?token=...)
+  GET  /api/calendar/user.ics – student/instructor iCal feed (?token=<calendar feed token>)
+  GET  /api/calendar/feed     – personal iCal feed URL (created on first use)
+  POST /api/calendar/feed/reset – replace the feed URL and revoke the old one
   POST /api/join              – join an activity
   GET  /api/dashboard         – personal dashboard
   POST /api/sessions          – add a session to activity    [host]
@@ -1214,6 +1216,14 @@ _DDL = [
         created_at       TEXT NOT NULL DEFAULT (datetime('now'))
     )""",
     "CREATE INDEX IF NOT EXISTS idx_breakouts_parent ON classroom_breakouts(parent_room_id)",
+    # Calendar feed tokens (one read-only iCal feed token per user)
+    """CREATE TABLE IF NOT EXISTS calendar_feed_tokens (
+        user_id    TEXT PRIMARY KEY,
+        token_enc  TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    )""",
 ]
 
 
@@ -2892,9 +2902,8 @@ async def api_activity_calendar_ics(activity_ref: str, req, env):
     enc = getattr(env, "ENCRYPTION_KEY", "")
     jwt_secret = getattr(env, "JWT_SECRET", "")
 
-    params = parse_qs(urlparse(req.url).query)
-    token = (params.get("token") or [None])[0] or req.headers.get("Authorization")
-    user = verify_token(token or "", jwt_secret) if token and jwt_secret else None
+    auth_header = req.headers.get("Authorization")
+    user = verify_token(auth_header or "", jwt_secret)
 
     act = await env.DB.prepare(
         "SELECT a.*, u.name AS host_name_enc, u.id AS host_uid"
@@ -3003,20 +3012,130 @@ async def api_activity_calendar_ics(activity_ref: str, req, env):
         headers={
             "Content-Type": "text/calendar; charset=utf-8",
             "Content-Disposition": f'attachment; filename="{filename}"',
-            "Cache-Control": "public, max-age=60",
+            # The same URL serves public and unlocked content, so never share the latter.
+            "Cache-Control": "private, no-store" if auth_header else "public, max-age=60",
+            "Vary": "Authorization",
             **_CORS,
         },
     )
 
 
+async def _new_calendar_feed_token(enc: str) -> tuple:
+    """Return a new (plaintext, encrypted, hash) calendar feed token."""
+    token = generate_secure_token()
+    return token, await encrypt_aes(token, enc), hash_token(token)
+
+
+async def _get_or_create_calendar_feed_token(env, user_id: str) -> str:
+    """Return the user's calendar feed token, creating or repairing it when needed."""
+    enc = env.ENCRYPTION_KEY
+    select_sql = "SELECT token_enc, token_hash FROM calendar_feed_tokens WHERE user_id=?"
+
+    # Concurrent requests may both insert; only one wins and everyone reads that row.
+    _, token_enc, token_hash = await _new_calendar_feed_token(enc)
+    await env.DB.prepare(
+        "INSERT INTO calendar_feed_tokens (user_id, token_enc, token_hash) VALUES (?, ?, ?)"
+        " ON CONFLICT(user_id) DO NOTHING"
+    ).bind(user_id, token_enc, token_hash).run()
+    row = await env.DB.prepare(select_sql).bind(user_id).first()
+    token = await decrypt_aes(row.token_enc, enc)
+    if hash_token(token) == row.token_hash:
+        return token
+
+    # Unreadable ("[decryption error]" or garbage, e.g. after a key change): replace it,
+    # but only if no other request has replaced it already.
+    _, token_enc, token_hash = await _new_calendar_feed_token(enc)
+    await env.DB.prepare(
+        "UPDATE calendar_feed_tokens SET token_enc=?, token_hash=?, created_at=datetime('now')"
+        " WHERE user_id=? AND token_hash=?"
+    ).bind(token_enc, token_hash, user_id, row.token_hash).run()
+    row = await env.DB.prepare(select_sql).bind(user_id).first()
+    token = await decrypt_aes(row.token_enc, enc)
+    if hash_token(token) != row.token_hash:
+        raise RuntimeError("Calendar feed token could not be decrypted after replacement")
+    return token
+
+
+async def _reset_calendar_feed_token(env, user_id: str) -> str:
+    """Replace the user's calendar feed token, which revokes the previous feed URL."""
+    token, token_enc, token_hash = await _new_calendar_feed_token(env.ENCRYPTION_KEY)
+    await env.DB.prepare(
+        "INSERT INTO calendar_feed_tokens (user_id, token_enc, token_hash) VALUES (?, ?, ?)"
+        " ON CONFLICT(user_id) DO UPDATE SET"
+        " token_enc=excluded.token_enc, token_hash=excluded.token_hash, created_at=datetime('now')"
+    ).bind(user_id, token_enc, token_hash).run()
+    return token
+
+
+async def _calendar_feed_user(env, token: str) -> Optional[Dict[str, Any]]:
+    """Return {"id": ...} for the owner of a calendar feed token, or None if it is unknown."""
+    try:
+        row = await env.DB.prepare(
+            "SELECT user_id FROM calendar_feed_tokens WHERE token_hash=?"
+        ).bind(hash_token(token)).first()
+    except Exception as exc:
+        if _is_no_such_table_error(exc):
+            return None
+        raise
+    return {"id": row.user_id} if row else None
+
+
+def _calendar_feed_resp(data, status: int = 200):
+    """Return a JSON response that is never cached, because it can carry a feed token."""
+    return Response(
+        json.dumps(data),
+        status=status,
+        headers={"Content-Type": "application/json", "Cache-Control": "no-store", **_CORS},
+    )
+
+
+async def _calendar_feed_url_response(req, env, get_token, where: str):
+    """Authenticate by login JWT, then return the feed URL for the token from get_token."""
+    user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+    if not user or not user.get("id"):
+        return _calendar_feed_resp({"error": "Authentication required"}, 401)
+
+    try:
+        try:
+            token = await get_token(env, user["id"])
+        except Exception as exc:
+            if not _is_no_such_table_error(exc):
+                raise
+            await init_db(env)
+            token = await get_token(env, user["id"])
+    except Exception as exc:
+        await capture_exception(exc, req, env, where)
+        return _calendar_feed_resp({"error": "Could not load the calendar feed URL"}, 500)
+
+    feed_url = f"{_frontend_url(env, req)}/api/calendar/user.ics?token={quote(token, safe='')}"
+    return _calendar_feed_resp({"feed_url": feed_url})
+
+
+async def api_get_calendar_feed(req, env):
+    """GET /api/calendar/feed — return the user's iCal feed URL, creating its token if missing."""
+    return await _calendar_feed_url_response(
+        req, env, _get_or_create_calendar_feed_token, "api_get_calendar_feed"
+    )
+
+
+async def api_reset_calendar_feed(req, env):
+    """POST /api/calendar/feed/reset — replace the feed token and return the new feed URL."""
+    return await _calendar_feed_url_response(
+        req, env, _reset_calendar_feed_token, "api_reset_calendar_feed"
+    )
+
+
 async def api_user_calendar_ics(req, env):
-    """GET /api/calendar/user.ics?token=... — iCal subscription feed for student/host schedule."""
+    """GET /api/calendar/user.ics — iCal schedule, by ?token=<feed token> or login JWT header."""
     enc = getattr(env, "ENCRYPTION_KEY", "")
     jwt_secret = getattr(env, "JWT_SECRET", "")
 
-    params = parse_qs(urlparse(req.url).query)
-    token = (params.get("token") or [None])[0] or req.headers.get("Authorization")
-    user = verify_token(token or "", jwt_secret) if token and jwt_secret else None
+    # A ?token= is only ever a calendar feed token: no login JWTs, no fallback to the header.
+    params = parse_qs(urlparse(req.url).query, keep_blank_values=True)
+    if "token" in params:
+        user = await _calendar_feed_user(env, params["token"][0])
+    else:
+        user = verify_token(req.headers.get("Authorization") or "", jwt_secret)
 
     if not user or not user.get("id"):
         return Response(
@@ -3729,6 +3848,7 @@ async def api_delete_account(req, env):
             "DELETE FROM activity_checkout_sessions WHERE user_id=?",
             "DELETE FROM feedback_messages WHERE user_id=?",
             "DELETE FROM user_profiles WHERE user_id=?",
+            "DELETE FROM calendar_feed_tokens WHERE user_id=?",
         ]
         for sql in cleanup_sql:
             try:
@@ -10109,6 +10229,12 @@ async def _dispatch(request, env):
 
         if path == "/api/calendar/user.ics" and method == "GET":
             return await api_user_calendar_ics(request, env)
+
+        if path == "/api/calendar/feed" and method == "GET":
+            return await api_get_calendar_feed(request, env)
+
+        if path == "/api/calendar/feed/reset" and method == "POST":
+            return await api_reset_calendar_feed(request, env)
 
         if path == "/api/profile" and method in ("GET", "PATCH", "DELETE"):
             return await (api_delete_account(request, env) if method == "DELETE" else api_profile(request, env))
