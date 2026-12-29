@@ -163,6 +163,9 @@ http://localhost:3000
 | GET | /api/activities | List activities |
 | POST | /api/activities | Create activity |
 | GET | /api/activities/:id | Get activity details |
+| GET | /api/activities/:ref/waitlist | List waiting learners and messages (host only) |
+| POST | /api/activities/:ref/open | Publish a waiting class and invite eligible learners (host only) |
+| DELETE | /api/activities/:ref/interest | Leave the waiting room |
 | POST | /api/join | Join activity |
 
 ### Dashboard
