@@ -16,9 +16,25 @@ async def handle_get_issues(request, env, session, cors_headers):
     assignee = url.searchParams.get('assignee')
     sort_by = url.searchParams.get('sort') or 'updated_at'
     order = url.searchParams.get('order') or 'desc'
-    page = int(url.searchParams.get('page') or '1')
-    per_page = int(url.searchParams.get('per_page') or '50')
-    
+    try:
+        page = int(url.searchParams.get('page') or '1')
+        per_page = int(url.searchParams.get('per_page') or '50')
+        if page < 1 or not 1 <= per_page <= 100:
+            raise ValueError('Pagination values are out of range')
+        offset = (page - 1) * per_page
+        # D1 runs on JavaScript; avoid binding an imprecise integer offset.
+        if offset > 2**53 - 1:
+            raise ValueError('Pagination offset is out of range')
+    except ValueError:
+        headers = Headers.new()
+        for key, value in cors_headers.items():
+            headers.set(key, value)
+        headers.set('Content-Type', 'application/json')
+        return Response.new(json.dumps({
+            'error': 'page must be a positive integer and per_page must be between 1 and 100; '
+                     'the pagination offset must be within the supported integer range'
+        }), status=400, headers=headers)
+
     try:
         # Build query
         query = 'SELECT DISTINCT i.* FROM issues i'
@@ -56,7 +72,6 @@ async def handle_get_issues(request, env, session, cors_headers):
         query += f' ORDER BY i.{sort_field} {sort_order}'
         
         # Add pagination
-        offset = (page - 1) * per_page
         query += ' LIMIT ? OFFSET ?'
         bindings.extend([per_page, offset])
         
