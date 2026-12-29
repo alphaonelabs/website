@@ -64,7 +64,7 @@ List issues with filtering and sorting.
 | `page` | integer | `1` | Positive page number for pagination |
 | `per_page` | integer | `50` | Results per page (1–100) |
 
-Invalid pagination values return `400 Bad Request` before database queries run.
+For authenticated requests, invalid pagination values return `400 Bad Request` before issue-list queries run. Session verification may still query the database.
 
 **Example Request**:
 ```bash
