@@ -2251,7 +2251,7 @@ async def _activity_list_payload(req, env):
         "a.max_students,a.level,a.is_featured,u.name AS host_name_enc,"
         "(SELECT COUNT(*) FROM enrollments WHERE activity_id=a.id AND status='active')"
         " AS participant_count,"
-        "(SELECT COUNT(*) FROM activity_interest WHERE activity_id=a.id AND status='interested')"
+        "(SELECT COUNT(*) FROM activity_interest WHERE activity_id=a.id AND status='interested' AND user_id<>a.host_id)"
         " AS interest_count,"
         "(SELECT COUNT(*) FROM sessions WHERE activity_id=a.id) AS session_count"
         " FROM activities a JOIN users u ON a.host_id=u.id"
@@ -2582,8 +2582,8 @@ async def api_get_activity(activity_ref: str, req, env):
         "SELECT COUNT(*) AS cnt FROM enrollments WHERE activity_id=? AND status='active'"
     ).bind(act_id).first()
     interest_count_row = await env.DB.prepare(
-        "SELECT COUNT(*) AS cnt FROM activity_interest WHERE activity_id=? AND status='interested'"
-    ).bind(act_id).first()
+        "SELECT COUNT(*) AS cnt FROM activity_interest WHERE activity_id=? AND status='interested' AND user_id<>?"
+    ).bind(act_id, act.host_uid).first()
 
     legacy_metadata = {}
     raw_metadata = await decrypt_aes(getattr(act, "legacy_metadata", "") or "", enc)
@@ -3169,6 +3169,9 @@ async def api_express_activity_interest(activity_ref: str, req, env):
     if not act:
         return err("Activity not found", 404)
 
+    if act.host_id == user["id"]:
+        return err("Hosts cannot join their own waiting room", 403)
+
     message = (body.get("message") or "").strip()[:500]
     interest_id = new_id()
     await env.DB.prepare(
@@ -3185,8 +3188,8 @@ async def api_express_activity_interest(activity_ref: str, req, env):
     ).run()
 
     count_row = await env.DB.prepare(
-        "SELECT COUNT(*) AS cnt FROM activity_interest WHERE activity_id=? AND status='interested'"
-    ).bind(act.id).first()
+        "SELECT COUNT(*) AS cnt FROM activity_interest WHERE activity_id=? AND status='interested' AND user_id<>?"
+    ).bind(act.id, act.host_id).first()
 
     await emit_event(env, "ACTIVITY_INTEREST_EXPRESSED", {
         "user_id": user["id"],
@@ -3206,7 +3209,7 @@ async def _host_waitlist_activity(activity_ref, req, env):
     if not user:
         return None, err("Authentication required", 401)
     act = await env.DB.prepare(
-        "SELECT id,slug,title,host_id FROM activities WHERE slug=? OR id=? LIMIT 1"
+        "SELECT id,slug,title,host_id,status FROM activities WHERE slug=? OR id=? LIMIT 1"
     ).bind(activity_ref, activity_ref).first()
     if not act:
         return None, err("Activity not found", 404)
@@ -3251,6 +3254,15 @@ async def api_open_activity(activity_ref, req, env):
     if error:
         return error
 
+    if act.status != "waitlist":
+        return err("This class is no longer in the waiting room", 409)
+
+    try:
+        recipients, key = await _prepare_waitlist_invitations(env, act)
+    except Exception as exc:
+        print(f"[WAITLIST_OPENED] Preparation failed: {type(exc).__name__}")
+        return err("Could not prepare invitations. Please try again.", 503)
+
     result = await env.DB.prepare(
         "UPDATE activities SET status='published' WHERE id=? AND host_id=? AND status='waitlist'"
     ).bind(act.id, act.host_id).run()
@@ -3263,7 +3275,8 @@ async def api_open_activity(activity_ref, req, env):
         "activity_id": act.id,
         "activity_title": act.title,
         "slug": act.slug,
-        "host_id": act.host_id,
+        "recipients": recipients,
+        "key": key,
     })
     return ok({"id": act.id, "status": "published"})
 
@@ -3273,7 +3286,7 @@ async def api_leave_activity_waitlist(activity_ref, req, env):
     if not user:
         return err("Authentication required", 401)
     act = await env.DB.prepare(
-        "SELECT id FROM activities WHERE slug=? OR id=? LIMIT 1"
+        "SELECT id,host_id FROM activities WHERE slug=? OR id=? LIMIT 1"
     ).bind(activity_ref, activity_ref).first()
     if not act:
         return err("Activity not found", 404)
@@ -3282,8 +3295,8 @@ async def api_leave_activity_waitlist(activity_ref, req, env):
         "DELETE FROM activity_interest WHERE activity_id=? AND user_id=?"
     ).bind(act.id, user["id"]).run()
     count = await env.DB.prepare(
-        "SELECT COUNT(*) AS cnt FROM activity_interest WHERE activity_id=? AND status='interested'"
-    ).bind(act.id).first()
+        "SELECT COUNT(*) AS cnt FROM activity_interest WHERE activity_id=? AND status='interested' AND user_id<>?"
+    ).bind(act.id, act.host_id).first()
     return ok({"interest_count": count.cnt})
 
 
@@ -7003,7 +7016,7 @@ async def _server_list_activities(env, *, limit: int = 1000, atype: str = "", fm
         "a.created_at,a.status,a.slug,a.image_url,a.price_cents,a.price_currency,"
         "a.max_students,a.level,a.is_featured,u.name AS host_name_enc,"
         "(SELECT COUNT(*) FROM enrollments WHERE activity_id=a.id AND status='active') AS participant_count,"
-        "(SELECT COUNT(*) FROM activity_interest WHERE activity_id=a.id AND status='interested') AS interest_count,"
+        "(SELECT COUNT(*) FROM activity_interest WHERE activity_id=a.id AND status='interested' AND user_id<>a.host_id) AS interest_count,"
         "(SELECT COUNT(*) FROM sessions WHERE activity_id=a.id) AS session_count"
         " FROM activities a JOIN users u ON a.host_id=u.id"
     )
@@ -7203,8 +7216,8 @@ async def _server_activity_detail_payload(env, activity_ref: str) -> Optional[Di
         "SELECT COUNT(*) AS cnt FROM enrollments WHERE activity_id=? AND status='active'"
     ).bind(act.id).first()
     interest_count_row = await env.DB.prepare(
-        "SELECT COUNT(*) AS cnt FROM activity_interest WHERE activity_id=? AND status='interested'"
-    ).bind(act.id).first()
+        "SELECT COUNT(*) AS cnt FROM activity_interest WHERE activity_id=? AND status='interested' AND user_id<>?"
+    ).bind(act.id, act.host_uid).first()
 
     legacy_metadata = {}
     raw_metadata = await decrypt_aes(getattr(act, "legacy_metadata", "") or "", enc)
@@ -10529,10 +10542,7 @@ async def emit_event(env, event: str, payload: dict) -> None:
             print(f"[emit_event ERROR] {event}: {type(exc).__name__}: {exc}")
 
 
-@_event_handler("WAITLIST_OPENED")
-async def _on_waitlist_opened(env, p: dict) -> None:
-    act_id = p["activity_id"]
-    title = p["activity_title"]
+async def _prepare_waitlist_invitations(env, act):
     rows = await env.DB.prepare(
         "SELECT u.id,u.name,u.email FROM activity_interest i"
         " JOIN users u ON u.id=i.user_id"
@@ -10541,8 +10551,18 @@ async def _on_waitlist_opened(env, p: dict) -> None:
         " AND COALESCE(np.enrollment_notify,1)=1"
         " AND NOT EXISTS (SELECT 1 FROM enrollments e"
         " WHERE e.activity_id=i.activity_id AND e.user_id=i.user_id)"
-    ).bind(act_id, p["host_id"]).all()
+    ).bind(act.id, act.host_id).all()
     recipients = list(rows.results or [])
+    key = await _import_aes_key(_derive_aes_key_bytes(env.ENCRYPTION_KEY)) if recipients else None
+    return recipients, key
+
+
+@_event_handler("WAITLIST_OPENED")
+async def _on_waitlist_opened(env, p: dict) -> None:
+    act_id = p["activity_id"]
+    title = p["activity_title"]
+    recipients = p["recipients"]
+    key = p["key"]
     for row in recipients:
         await _create_notification(
             env, row.id, "info", "Class open for enrollment",
@@ -10553,7 +10573,6 @@ async def _on_waitlist_opened(env, p: dict) -> None:
     frontend = _frontend_url(env)
     link = frontend + "/activity/" + quote(p["slug"] or act_id, safe="")
     enc = env.ENCRYPTION_KEY
-    key = await _import_aes_key(_derive_aes_key_bytes(enc))
 
     async def invite(row):
         email = await _waitlist_text(row.email, key, enc)

@@ -211,3 +211,33 @@ async def test_leave_and_rejoin(env):
     assert (await request(env, "GET", "web", "two"))["user_interested"]
     assert (await request(env, "POST", "web/interest", "one"))["interest_count"] == 2
     assert (await request(env, "GET", "web", "one"))["user_interested"]
+
+
+@pytest.mark.parametrize("failure", ["query", "key"])
+async def test_open_retries_after_preparation_failure(env, monkeypatch, failure):
+    await wait(env, "one")
+
+    async def fail(*args):
+        raise RuntimeError("unavailable")
+
+    with monkeypatch.context() as patch:
+        if failure == "query":
+            patch.setattr(Statement, "all", fail)
+        else:
+            patch.setattr(worker, "_import_aes_key", fail)
+        await request(env, "POST", "web/open", status=503)
+    assert env.DB.execute("SELECT status FROM activities").fetchone()[0] == "waitlist"
+    assert not notified(env) and not env.sent
+    await request(env, "POST", "web/open")
+    assert notified(env) == ["one"]
+    assert len(env.sent["one@example.org"]) == 1
+
+
+async def test_host_excluded_from_interest_counts(env):
+    await request(env, "POST", "web/interest", status=403)
+    await wait(env, "host")
+    await add_user(env, "one")
+    assert (await request(env, "POST", "web/interest", "one"))["interest_count"] == 1
+    assert (await request(env, "GET", "web"))["activity"]["interest_count"] == 1
+    assert (await request(env, "GET", "web/waitlist"))["total"] == 1
+    assert (await request(env, "DELETE", "web/interest", "one"))["interest_count"] == 0

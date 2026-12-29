@@ -603,7 +603,7 @@
       list.innerHTML = learners.map(learner =>
         '<li class="py-3" style="overflow-wrap:anywhere">' +
           '<strong>' + esc(learner.name) + '</strong> ' +
-          '<span class="a1s-muted text-sm">Joined ' + esc(new Date(learner.joined_at).toLocaleDateString()) + '</span>' +
+          '<span class="a1s-muted text-sm">Joined ' + esc(new Date(learner.joined_at.replace(' ', 'T') + 'Z').toLocaleString()) + '</span>' +
           (learner.message ? '<p class="text-sm whitespace-pre-wrap">' + esc(learner.message) + '</p>' : '') +
         '</li>'
       ).join('');
@@ -626,10 +626,18 @@
     }
   });
 
-  async function leaveWaitingRoom(event) {
+  let interestPending = false;
+
+  async function updateInterest(event) {
+    if (interestPending) return;
+    interestPending = true;
     const button = event.currentTarget;
     button.disabled = true;
     try {
+      if (button.id === 'detail-express-interest') {
+        await expressInterest();
+        return;
+      }
       const result = await waitingRoomRequest(currentActivity, 'interest', 'DELETE');
       currentActivity.interest_count = result.interest_count;
       currentActivityData.user_interested = false;
@@ -638,6 +646,8 @@
       setText('welcome-text', 'You left the waiting room. You can join again at any time.');
     } catch (err) {
       setText('welcome-text', err.message);
+    } finally {
+      interestPending = false;
       button.disabled = false;
     }
   }
@@ -699,8 +709,8 @@
   function bindWaitingRoomAction() {
     const join = document.getElementById('detail-express-interest');
     const leave = document.getElementById('leave-waiting-room');
-    if (join) join.addEventListener('click', expressInterest);
-    if (leave) leave.addEventListener('click', leaveWaitingRoom);
+    if (join) join.addEventListener('click', updateInterest);
+    if (leave) leave.addEventListener('click', updateInterest);
   }
 
   function loginWaitingRoomHtml() {
