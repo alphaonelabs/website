@@ -83,8 +83,9 @@ async function detail(id) {
       || empty('No reviews yet.')}`;
   const loadSlots = async () => {
     const old = $('bf') ? Object.fromEntries(new FormData($('bf'))) : {};
-    Object.assign(m, await api('/api/mentors/' + encodeURIComponent(id)));
+    const fresh = await api('/api/mentors/' + encodeURIComponent(id));
     const slots = await api(`/api/mentors/${encodeURIComponent(id)}/slots`);
+    Object.assign(m, fresh); // only after both requests succeed
     if (!slots.length) { $('book').textContent = 'No open times in the next 14 days.'; return; }
     $('book').innerHTML = `<form id="bf">
       <label>Time (${h(zone)})<select class="mi" name="start_ts">

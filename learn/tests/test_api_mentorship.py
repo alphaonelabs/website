@@ -330,3 +330,8 @@ async def test_booking_keeps_its_price(env):
     await call(env, "PUT", "/api/mentors/me", "mentor", {**EDIT, "price_cents": 9000})
     mine = (await call(env, "GET", BOOKINGS, "amy"))[1]["data"]
     assert mine[0]["price_cents"] == 2500
+
+def test_schema_sql_matches_mentorship_ddl():
+    schema = " ".join((ROOT / "schema.sql").read_text(encoding="utf-8").split())
+    for statement in worker._MENTORSHIP_DDL:
+        assert " ".join(statement.split()) in schema
