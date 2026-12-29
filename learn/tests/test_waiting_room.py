@@ -41,6 +41,12 @@ class Statement:
 class Database(sqlite3.Connection):
     object_meta = False
 
+    async def batch(self, statements):
+        self.commit()
+        with self:
+            return [await stmt.all() if stmt.sql.startswith("SELECT") else await stmt.run()
+                    for stmt in statements]
+
     def prepare(self, sql):
         return Statement(self, sql)
 
@@ -128,6 +134,12 @@ async def test_list(env, ref):
     await wait(env, "inactive", "withdrawn")
     for n in range(201):
         await wait(env, f"user{n:03}")
+    # Force timestamps to tie and UUIDs to sort in reverse insertion order.
+    for n in range(200):
+        env.DB.execute(
+            "UPDATE activity_interest SET id=?, created_at='2025-01-01 00:00:00' WHERE user_id=?",
+            (f"00000000-0000-4000-8000-{200 - n:012d}", f"user{n:03}"),
+        )
     env.DB.execute("UPDATE activity_interest SET created_at='2020-01-01' WHERE user_id='user200'")
     data = await request(env, "GET", f"{ref}/waitlist")
     assert set(data) == {"total", "learners"}
@@ -136,7 +148,7 @@ async def test_list(env, ref):
     assert len(rows) == 200
     assert rows[0] == {"name": "<user200>", "message": "Learn <html>", "joined_at": "2020-01-01"}
     assert all(set(row) == {"name", "message", "joined_at"} for row in rows)
-    assert all(row["name"].startswith("<user") for row in rows)
+    assert [row["name"] for row in rows[1:]] == [f"<user{n:03}>" for n in range(199)]
     assert "@example.org" not in json.dumps(data)
 
 
@@ -241,3 +253,19 @@ async def test_host_excluded_from_interest_counts(env):
     assert (await request(env, "GET", "web"))["activity"]["interest_count"] == 1
     assert (await request(env, "GET", "web/waitlist"))["total"] == 1
     assert (await request(env, "DELETE", "web/interest", "one"))["interest_count"] == 0
+
+
+async def test_eligibility_at_publication(env, monkeypatch):
+    for uid in ("left", "off", "waiting"):
+        await wait(env, uid)
+    batch = env.DB.batch
+
+    async def before_publication(statements):
+        env.DB.execute("DELETE FROM activity_interest WHERE user_id='left'")
+        env.DB.execute("INSERT INTO notification_preferences(user_id,enrollment_notify) VALUES ('off',0)")
+        return await batch(statements)
+
+    monkeypatch.setattr(env.DB, "batch", before_publication)
+    await request(env, "POST", "web/open")
+    assert notified(env) == ["waiting"]
+    assert list(env.sent) == ["waiting@example.org"]

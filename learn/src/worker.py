@@ -3232,7 +3232,7 @@ async def api_activity_waitlist(activity_ref, req, env):
         "SELECT u.name,i.message,i.created_at,COUNT(*) OVER () AS total"
         " FROM activity_interest i JOIN users u ON u.id=i.user_id"
         " WHERE i.activity_id=? AND i.status='interested' AND i.user_id<>?"
-        " ORDER BY i.created_at,i.id LIMIT 200"
+        " ORDER BY i.created_at,i.rowid LIMIT 200"
     ).bind(act.id, act.host_id).all()
 
     enc = env.ENCRYPTION_KEY
@@ -3258,14 +3258,17 @@ async def api_open_activity(activity_ref, req, env):
         return err("This class is no longer in the waiting room", 409)
 
     try:
-        recipients, key = await _prepare_waitlist_invitations(env, act)
+        key = await _import_aes_key(_derive_aes_key_bytes(env.ENCRYPTION_KEY))
+        publish = env.DB.prepare(
+            "UPDATE activities SET status='published' WHERE id=? AND host_id=? AND status='waitlist'"
+        ).bind(act.id, act.host_id)
+        # D1 batches are transactional. Read eligibility at publication and
+        # roll back publication if the recipient query fails.
+        result, rows = await env.DB.batch([publish, _waitlist_recipients_query(env, act)])
     except Exception as exc:
         print(f"[WAITLIST_OPENED] Preparation failed: {type(exc).__name__}")
         return err("Could not prepare invitations. Please try again.", 503)
 
-    result = await env.DB.prepare(
-        "UPDATE activities SET status='published' WHERE id=? AND host_id=? AND status='waitlist'"
-    ).bind(act.id, act.host_id).run()
     meta = getattr(result, "meta", None)
     changes = meta.get("changes") if isinstance(meta, dict) else getattr(meta, "changes", None)
     if changes != 1:
@@ -3275,7 +3278,7 @@ async def api_open_activity(activity_ref, req, env):
         "activity_id": act.id,
         "activity_title": act.title,
         "slug": act.slug,
-        "recipients": recipients,
+        "recipients": list(rows.results or []),
         "key": key,
     })
     return ok({"id": act.id, "status": "published"})
@@ -10542,8 +10545,8 @@ async def emit_event(env, event: str, payload: dict) -> None:
             print(f"[emit_event ERROR] {event}: {type(exc).__name__}: {exc}")
 
 
-async def _prepare_waitlist_invitations(env, act):
-    rows = await env.DB.prepare(
+def _waitlist_recipients_query(env, act):
+    return env.DB.prepare(
         "SELECT u.id,u.name,u.email FROM activity_interest i"
         " JOIN users u ON u.id=i.user_id"
         " LEFT JOIN notification_preferences np ON np.user_id=u.id"
@@ -10551,10 +10554,7 @@ async def _prepare_waitlist_invitations(env, act):
         " AND COALESCE(np.enrollment_notify,1)=1"
         " AND NOT EXISTS (SELECT 1 FROM enrollments e"
         " WHERE e.activity_id=i.activity_id AND e.user_id=i.user_id)"
-    ).bind(act.id, act.host_id).all()
-    recipients = list(rows.results or [])
-    key = await _import_aes_key(_derive_aes_key_bytes(env.ENCRYPTION_KEY)) if recipients else None
-    return recipients, key
+    ).bind(act.id, act.host_id)
 
 
 @_event_handler("WAITLIST_OPENED")
