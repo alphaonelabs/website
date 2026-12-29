@@ -16,7 +16,7 @@ const button = (b, action, label) => `<button class="mb ${['reject', 'cancel'].i
 function booking(b) {
   const future = b.start_ts * 1000 > Date.now(), mentor = role === 'mentor';
   let out = `<article class="mc">${badge(b.status)}<h2>${h(b.topic)}</h2>
-    <p><b>${h(when(b.start_ts))}</b> (${(b.end_ts - b.start_ts) / 60} min) with ${h(b.other_name)}</p>
+  <p><b>${h(when(b.start_ts))}</b> (${(b.end_ts - b.start_ts) / 60} min) with ${h(b.other_name)} · ${money(b.price_cents)}</p>
     <p>${h(b.objectives)}</p>`;
   if (b.meeting_link) out += `<p><a href="${h(b.meeting_link)}" target="_blank" rel="noopener noreferrer">Join meeting</a></p>`;
   if (mentor && b.status === 'pending') out += button(b, 'accept', 'Accept') + button(b, 'reject', 'Reject');
@@ -66,12 +66,28 @@ $('list').onclick = e => {
 const minutes = t => Number(t.slice(0, 2)) * 60 + Number(t.slice(3));
 const clock = m => String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0');
 
+function editProfile(m) {
+  const area = (name, label, value) => `<label>${label}<textarea class="mi" name="${name}" required>${h(value)}</textarea></label>`;
+  const input = (name, label, value) => `<label>${label}<input class="mi" name="${name}" value="${h(value)}"></label>`;
+  $('availability').insertAdjacentHTML('beforebegin', `<h2>My profile</h2><form id="pf" class="mc">
+    ${area('bio', 'Biography', m.bio)}${area('expertise', 'Expertise', m.expertise)}${area('skills', 'Skills', m.skills)}
+    ${input('years', 'Years of experience', m.years)}${input('languages', 'Languages (comma separated)', m.languages.join(', '))}
+    ${input('links', 'Links (comma separated)', m.links.join(', '))}${input('price', 'Price per session in USD (0 is free)', m.price_cents / 100)}
+    <button class="mb">Save profile</button></form>`);
+  onSubmit($('pf'), async ({price, ...d}) => {
+    await api('/api/mentors/me', 'PUT', {...d, years: Number(d.years), languages: list(d.languages),
+      links: list(d.links), price_cents: Math.round(Number(price) * 100)});
+    say('Profile saved.');
+  });
+}
+
 async function availability() {
   const me = await api('/api/mentors/me');
   if (me.status !== 'approved') {
     $('availability').textContent = 'Mentor status: ' + me.status + '. Apply on the Mentors page.';
     return;
   }
+  editProfile(me);   
   const a = await api('/api/mentors/me/availability');
   const days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
   $('availability').innerHTML = `<h2>Availability</h2><form id="av" class="mc">

@@ -11,24 +11,44 @@
 <script>
 const card = m => `
   ${who(m, `<span class="muted">${h(m.years)} years of experience</span>`)}
+  <span class="badge">${money(m.price_cents)}${m.price_cents ? ' per session' : ''}</span>
   <p>${h(m.bio)}</p>
-  <p><b>Expertise:</b> ${h(m.expertise)}</p><p><b>Skills:</b> ${h(m.skills)}</p>`;
+  <p><b>Expertise:</b> ${h(m.expertise)}</p><p><b>Skills:</b> ${h(m.skills)}</p>
+  <p><b>Languages:</b> ${h(m.languages.join(', ') || 'Not specified')}</p>`;
 
 async function directory() {
   $('view').innerHTML = `
-    <form id="search"><input class="mi" type="search" name="q" aria-label="Search mentors" placeholder="Search by name, expertise or skill">
-      <button class="mb">Search</button></form>
+    <form id="search" class="mc">
+      <div class="days">
+        <input class="mi" name="q" aria-label="Search" placeholder="Name or keyword">
+        <input class="mi" name="expertise" aria-label="Expertise" placeholder="Expertise">
+        <input class="mi" name="skill" aria-label="Skill" placeholder="Technical skill">
+        <input class="mi" name="language" aria-label="Language" placeholder="Language">
+        <input class="mi" name="min_years" type="number" min="0" aria-label="Minimum years" placeholder="Minimum years">
+        <input class="mi" name="max_price" type="number" min="0" step="0.01" aria-label="Maximum price in USD" placeholder="Maximum price (USD)">
+        <select class="mi" name="price" aria-label="Free or paid">
+          <option value="">Free and paid</option>
+          <option value="free">Free</option>
+          <option value="paid">Paid</option>
+        </select>
+      </div>
+      <button class="mb">Apply filters</button>
+      <button type="reset" class="mb alt">Clear</button>
+    </form>
     <div id="list" class="grid-cards"></div>
     <details class="mc" style="margin-top:1.5rem"><summary>Become a mentor</summary><div id="apply">Sign in to apply.</div></details>`;
-  const load = async q => {
+    const load = async (filters = {}) => {
     $('list').textContent = 'Loading…';
-    const items = await api('/api/mentors?q=' + encodeURIComponent(q));
+    const {max, ...query} = filters;
+    if (max) query.max_price = Math.round(Number(max) * 100);
+    const items = await api('/api/mentors?' + new URLSearchParams(query));
     $('list').innerHTML = items.map(m => `<article class="mc">${card(m)}
       <a class="mb" href="/mentors?id=${h(m.id)}">View profile / Book Session</a></article>`).join('')
       || empty('No mentors match. Try a different search.');
   };
-  onSubmit($('search'), d => load(d.q));
-  await load('');
+  onSubmit($('search'), load);
+  $('search').onreset = () => guard(null, () => load());
+  await load();
   if (!token) return;
   const me = await api('/api/mentors/me');
   if (me.status === 'pending' || me.status === 'approved') {
@@ -69,10 +89,16 @@ async function detail(id) {
       </select></label>
       <label>Topic<input class="mi" name="topic" maxlength="200" required></label>
       <label>Learning objectives<textarea class="mi" name="objectives" maxlength="2000" required></textarea></label>
+      <p><b>Price:</b> ${money(m.price_cents)}${m.price_cents ? ' (payment is not collected yet)' : ''}</p>
       <button class="mb">Request session</button></form>`;
     onSubmit($('bf'), async d => {
       try {
-        await api('/api/mentorship/bookings', 'POST', {...d, mentor_id: id, start_ts: Number(d.start_ts)});
+        await api('/api/mentorship/bookings', 'POST', {
+          ...d,
+          mentor_id: id,
+          start_ts: Number(d.start_ts),
+          price_cents: m.price_cents
+        });
       } catch (e) { await loadSlots(); throw e; }
       say('Request sent. Track it on your dashboard.');
       await loadSlots();

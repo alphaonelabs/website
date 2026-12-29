@@ -85,7 +85,9 @@ async def profile(w, env, r):
             "bio": await dec(w, env, r.bio), "expertise": await dec(w, env, r.expertise),
             "skills": await dec(w, env, r.skills), "years": r.years,
             "links": (await dec(w, env, r.links)).split(),
-            "timezone": r.timezone, "slot_minutes": r.slot_minutes}
+            "timezone": r.timezone, "slot_minutes": r.slot_minutes,
+            "languages": [x.title() for x in r.languages.split(",") if x],
+            "price_cents": r.price_cents}
 
 
 async def schedule(env, mentor_id):
@@ -157,8 +159,7 @@ async def slots(env, mentor_id):
     return [{"start_ts": s, "end_ts": s + length} for s in sorted(starts)
             if s > now and not any(s < b.end_ts and s + length > b.start_ts for b in busy)]
 
-
-async def apply(w, env, uid, body):
+async def fields(w, env, body):
     links = body.get("links", [])
     if not isinstance(links, list) or len(links) > 3 or \
             any(not isinstance(x, str) or len(x) > 300 or re.search(r"\s", x) for x in links):
@@ -167,15 +168,35 @@ async def apply(w, env, uid, body):
               (("bio", 3000), ("expertise", 500), ("skills", 500))]
     years = integer(body, "years", 0, 60)
     joined = "\n".join(https(x) for x in links if x)
+    return [*values, years, await enc(w, env, joined)]
+
+
+def languages(body):
+    v = body.get("languages")
+    if not isinstance(v, list) or len(v) > 10 or any(
+            not isinstance(x, str) or not x.strip() or len(x) > 30 or "," in x for x in v):
+        raise Bad("languages must be a list of up to 10 names")
+    names = sorted({x.strip().lower() for x in v})
+    return f",{','.join(names)}," if names else ""
+
+
+async def apply(w, env, uid, body):
     row = await one(env,
         "INSERT INTO mentor_profiles (user_id,bio,expertise,skills,years,links)"
         " VALUES (?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET bio=excluded.bio,"
         " expertise=excluded.expertise,skills=excluded.skills,years=excluded.years,"
         " links=excluded.links,status='pending' WHERE mentor_profiles.status='rejected'"
-        " RETURNING user_id", uid, *values, years, await enc(w, env, joined))
+        " RETURNING user_id", uid, *await fields(w, env, body))
     if not row:
         raise Bad("You already have an application", 409)
 
+
+async def update_profile(w, env, uid, body):
+    await approved(env, uid)
+    values = await fields(w, env, body)
+    await run(env, "UPDATE mentor_profiles SET bio=?,expertise=?,skills=?,years=?,links=?,"
+                   "languages=?,price_cents=? WHERE user_id=?",
+              *values, languages(body), integer(body, "price_cents", 0, 100000), uid)
 
 async def set_availability(env, uid, body):
     await approved(env, uid)
@@ -223,14 +244,18 @@ async def book(w, env, uid, body):
     if not await available(env, mentor, start):
         raise Bad("That time is not available", 409)
     end, bid = start + mentor.slot_minutes * 60, w.new_id()
+    price = mentor.price_cents
+    if "price_cents" in body and body["price_cents"] != price:
+        raise Bad("The price changed. Reload the page and try again.", 409)
     # One statement, so two requests cannot both take the slot.
     row = await one(env,
         "INSERT INTO mentorship_bookings"
-        " (id,mentor_id,learner_id,start_ts,end_ts,topic,objectives)"
-        f" SELECT ?,?,?,?,?,?,? WHERE NOT EXISTS ({OVERLAP} AND x.status IN {ACTIVE}"
+        " (id,mentor_id,learner_id,start_ts,end_ts,topic,objectives,price_cents)"
+        f" SELECT ?,?,?,?,?,?,?,? WHERE NOT EXISTS ({OVERLAP} AND x.status IN {ACTIVE}"
         " AND (x.mentor_id IN (?,?) OR x.learner_id IN (?,?))) RETURNING id",
         bid, mentor.user_id, uid, start, end, await enc(w, env, topic),
-        await enc(w, env, goals), end, start, mentor.user_id, uid, mentor.user_id, uid)
+        await enc(w, env, goals), price, end, start,
+        mentor.user_id, uid, mentor.user_id, uid)
     if not row:
         raise Bad("That time overlaps another booking", 409)
     await notify(w, env, mentor.user_id, "New booking request",
@@ -251,6 +276,7 @@ async def view(w, env, b, uid):
            "start_ts": b.start_ts, "end_ts": b.end_ts, "reviewed": bool(reviewed),
            "topic": await dec(w, env, b.topic), "objectives": await dec(w, env, b.objectives),
            "meeting_link": ""}
+    out["price_cents"] = b.price_cents
     if s and b.status in ("confirmed", "completed"):
         out["meeting_link"] = await dec(w, env, s.meeting_link)
     if uid == b.mentor_id:
@@ -318,7 +344,7 @@ async def act(w, env, uid, b, action, body):
 async def route(w, req, env, path, method):
     body = {}
     if method in ("POST", "PUT", "PATCH") and re.search(
-            r"(apply|availability|bookings|session|review)$", path):
+            r"(apply|availability|bookings|session|review|me)$", path):
         body, bad = await w.parse_json_object(req)
         if bad:
             return bad
@@ -332,10 +358,6 @@ async def route(w, req, env, path, method):
                 raise Bad("Unknown status")
             rows = await many(env, "SELECT * FROM mentor_profiles WHERE status=?", status)
             return w.ok([{**await profile(w, env, r), "status": r.status} for r in rows])
-            # A token can outlive its user (deleted account, or a different database).
-            if not await one(env, "SELECT id FROM users WHERE id=?"
-                             " AND password_hash NOT LIKE 'deleted:%'", uid):
-                raise Bad("Your session is no longer valid. Please sign in again.", 401)
         m = re.fullmatch(r"/api/admin/mentors/([\w-]+)/(approve|reject)", path)
         if m and method == "POST":
             new = "approved" if m[2] == "approve" else "rejected"
@@ -357,30 +379,45 @@ async def route(w, req, env, path, method):
             data["reviews"] = [{"rating": r.rating, "comment": await dec(w, env, r.comment),
                                 "created_at": r.created_at} for r in rows]
             return w.ok(data)
-        q = (parse_qs(urlparse(req.url).query).get("q") or [""])[0].strip().lower()
-        rows = await many(
-            env,
-            "SELECT mp.* FROM mentor_profiles mp "
-            "JOIN users u ON u.id=mp.user_id "
-            "WHERE mp.status='approved' "
-            "AND u.password_hash NOT LIKE 'deleted:%'"
-        )
-        people = [await profile(w, env, r) for r in rows]
-        return w.ok([p for p in people
-                     if q in f"{p['name']} {p['expertise']} {p['skills']}".lower()])
+        params = parse_qs(urlparse(req.url).query)
 
+        def get(name):
+            return (params.get(name) or [""])[0].strip().lower()
+
+        where, args = ["mp.status='approved'", "u.password_hash NOT LIKE 'deleted:%'"], []
+        for name, clause in (("min_years", "mp.years>=?"), ("max_price", "mp.price_cents<=?")):
+            if get(name):
+                if not re.fullmatch(r"[0-9]{1,7}", get(name)):
+                    raise Bad(f"{name} must be a whole number")
+                where.append(clause)
+                args.append(int(get(name)))
+        if get("price") in ("free", "paid"):
+            where.append("mp.price_cents=0" if get("price") == "free" else "mp.price_cents>0")
+        if get("language"):
+            where.append("instr(mp.languages,?)>0")
+            args.append(f",{get('language')},")
+        rows = await many(env, "SELECT mp.* FROM mentor_profiles mp JOIN users u"
+                               f" ON u.id=mp.user_id WHERE {' AND '.join(where)}", *args)
+        people = [await profile(w, env, r) for r in rows]
+        # Encrypted fields can only be matched after decryption.
+        return w.ok([p for p in people
+                     if get("expertise") in p["expertise"].lower()
+                     and get("skill") in p["skills"].lower()
+                     and get("q") in f"{p['name']} {p['expertise']} {p['skills']}".lower()])
     user = w.verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
     if not user:
         raise Bad("Authentication required", 401)
     uid = user["id"]
-        # A token can outlive its user (deleted account, or a different database).
+    # A token can outlive its user (deleted account, or a different database).
     if not await one(env, "SELECT id FROM users WHERE id=?"
                           " AND password_hash NOT LIKE 'deleted:%'", uid):
         raise Bad("Your session is no longer valid. Please sign in again.", 401)
-
     if path == "/api/mentors/apply" and method == "POST":
         await apply(w, env, uid, body)
         return w.ok(msg="Application submitted")
+    if path == "/api/mentors/me" and method == "PUT":
+        await update_profile(w, env, uid, body)
+        return w.ok(msg="Profile saved")
     if path == "/api/mentors/me" and method == "GET":
         r = await one(env, "SELECT * FROM mentor_profiles WHERE user_id=?", uid)
         return w.ok({"status": r.status, **await profile(w, env, r)} if r else {"status": "none"})

@@ -52,6 +52,8 @@ class SqliteD1:
         self.db.executescript(BASE_SCHEMA)
         self.db.executescript(
             (ROOT / "migrations" / "0017_mentorship.sql").read_text(encoding="utf-8"))
+        self.db.executescript(
+            (ROOT / "migrations" / "0019_mentor_pricing.sql").read_text(encoding="utf-8"))
 
     def prepare(self, sql):
         return Stmt(self.db, sql)
@@ -255,3 +257,31 @@ async def test_slots_without_python_tzdata(env, monkeypatch):
     monkeypatch.setattr(sys.modules["js"], "Date", FakeDate, raising=False)
     start = (await make_mentor(env))[0]
     assert (await book(env, "amy", start))[0] == 200
+
+EDIT = {**APPLICATION, "bio": "New", "languages": ["Tamil", "English"], "price_cents": 2500}
+
+
+async def test_profile_edit_rules(env):
+    assert (await call(env, "PUT", "/api/mentors/me", "amy", EDIT))[0] == 404
+    await make_mentor(env)
+    bad = {**EDIT, "price_cents": -1}
+    assert (await call(env, "PUT", "/api/mentors/me", "mentor", bad))[0] == 400
+    assert (await call(env, "PUT", "/api/mentors/me", "mentor", EDIT))[0] == 200
+    assert (await call(env, "GET", "/api/mentors/mentor"))[1]["data"]["bio"] == "New"
+
+
+async def test_combined_filters(env):
+    await make_mentor(env)
+    await call(env, "PUT", "/api/mentors/me", "mentor", EDIT)
+    hit = "?language=tamil&price=paid&max_price=3000&min_years=5&skill=api"
+    assert len((await call(env, "GET", "/api/mentors" + hit))[1]["data"]) == 1
+    assert (await call(env, "GET", "/api/mentors?price=free"))[1]["data"] == []
+
+
+async def test_booking_keeps_its_price(env):
+    start = (await make_mentor(env))[0]
+    await call(env, "PUT", "/api/mentors/me", "mentor", EDIT)
+    await book(env, "amy", start)
+    await call(env, "PUT", "/api/mentors/me", "mentor", {**EDIT, "price_cents": 9000})
+    mine = (await call(env, "GET", BOOKINGS, "amy"))[1]["data"]
+    assert mine[0]["price_cents"] == 2500

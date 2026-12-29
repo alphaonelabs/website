@@ -36,6 +36,8 @@ const h = s => String(s ?? '').replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) +
 const token = localStorage.getItem('edu_token');
 const when = ts => new Date(ts * 1000).toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'});
 const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+const money = c => c ? '$' + (c / 100).toFixed(2) : 'Free';
+const list = s => s.split(',').map(x => x.trim()).filter(Boolean);
 
 async function api(path, method = 'GET', body) {
   const headers = {}, admin = path.startsWith('/api/admin/');
