@@ -55,7 +55,7 @@ async function send(id, action, body) {
   try {
     await api(`/api/mentorship/bookings/${id}/${action}`, action === 'session' ? 'PATCH' : 'POST', body);
     say('Saved.');
-  } catch (e) { await load(); throw e; }
+  } catch (e) { if (!body) await load(); throw e; }
   await load();
 }
 $('list').onclick = e => {
@@ -72,11 +72,12 @@ function editProfile(m) {
   $('availability').insertAdjacentHTML('beforebegin', `<h2>My profile</h2><form id="pf" class="mc">
     ${area('bio', 'Biography', m.bio)}${area('expertise', 'Expertise', m.expertise)}${area('skills', 'Skills', m.skills)}
     ${input('years', 'Years of experience', m.years)}${input('languages', 'Languages (comma separated)', m.languages.join(', '))}
-    ${input('links', 'Links (comma separated)', m.links.join(', '))}${input('price', 'Price per session in USD (0 is free)', m.price_cents / 100)}
+    ${input('links', 'Links (separated by spaces)', m.links.join(' '))}${input('price', 'Price per session in USD (0 is free)', m.price_cents / 100)}
     <button class="mb">Save profile</button></form>`);
   onSubmit($('pf'), async ({price, ...d}) => {
+    if (!price.trim()) throw new Error('Enter a price (0 for free)');
     await api('/api/mentors/me', 'PUT', {...d, years: Number(d.years), languages: list(d.languages),
-      links: list(d.links), price_cents: Math.round(Number(price) * 100)});
+      links: d.links.split(/\s+/).filter(Boolean), price_cents: Math.round(Number(price) * 100)});
     say('Profile saved.');
   });
 }
@@ -91,26 +92,30 @@ async function availability() {
   const a = await api('/api/mentors/me/availability');
   const days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
   $('availability').innerHTML = `<h2>Availability</h2><form id="av" class="mc">
-    <label>Time zone<input class="mi" name="timezone" value="${h(a.rules.length ? me.timezone : zone)}" required></label>
+   <label>Time zone<input class="mi" name="timezone" value="${h(me.timezone)}" required></label>
     <label>Session length<select class="mi" name="slot_minutes">
       ${[30, 60].map(n => `<option value="${n}" ${n === me.slot_minutes ? 'selected' : ''}>${n} minutes</option>`).join('')}
     </select></label>
-    <div class="days">${days.map((d, i) => {
-      const r = a.rules.find(x => x.weekday === i);
-      return `<fieldset><legend>${d}</legend>
-        <input type="time" class="mi" name="s${i}" aria-label="${d} start" value="${r ? clock(r.start_min) : ''}">
-        <input type="time" class="mi" name="e${i}" aria-label="${d} end" value="${r ? clock(r.end_min) : ''}"></fieldset>`;
-    }).join('')}</div>
+    <div class="days">${days.map((d, i) => `<fieldset><legend>${d}</legend>${
+      [...a.rules.filter(x => x.weekday === i).sort((x, y) => x.start_min - y.start_min), null]
+        .map(r => `<input type="time" class="mi" aria-label="${d} start" value="${r ? clock(r.start_min) : ''}">
+          <input type="time" class="mi" aria-label="${d} end" value="${r ? clock(r.end_min % 1440) : ''}">`).join('')
+    }</fieldset>`).join('')}</div>
+    <p class="muted">An end of 00:00 means midnight. To add more than one new interval on a day, save and reload.</p>
     <p class="muted">Leave a day blank if you are unavailable.</p>
     <label>Blocked dates (YYYY-MM-DD, separated by spaces)
       <input class="mi" name="blocked" value="${h(a.blocked_dates.join(' '))}"></label>
     <button class="mb">Save availability</button></form>`;
   onSubmit($('av'), async d => {
     const rules = [];
-    days.forEach((day, i) => {
-      if (!d['s' + i] && !d['e' + i]) return;
-      if (!d['s' + i] || !d['e' + i]) throw new Error(day + ' needs both a start and an end time');
-      rules.push({weekday: i, start_min: minutes(d['s' + i]), end_min: minutes(d['e' + i])});
+    $('av').querySelectorAll('fieldset').forEach((set, i) => {
+      const times = [...set.querySelectorAll('input')].map(x => x.value);
+      for (let j = 0; j < times.length; j += 2) {
+        const [start, end] = [times[j], times[j + 1]];
+        if (!start && !end) continue;
+        if (!start || !end) throw new Error(days[i] + ' needs both a start and an end time');
+        rules.push({weekday: i, start_min: minutes(start), end_min: minutes(end) || 1440});
+      }
     });
     await api('/api/mentors/me/availability', 'PUT', {timezone: d.timezone,
       slot_minutes: Number(d.slot_minutes), rules, blocked_dates: d.blocked.split(/\s+/).filter(Boolean)});

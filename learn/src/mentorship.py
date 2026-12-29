@@ -32,11 +32,13 @@ def integer(body, key, lo, hi):
 
 
 def https(value):
-    p = urlparse(value)
+    try:
+        p = urlparse(value)
+    except ValueError:
+        raise Bad("Enter a valid https:// link")
     if value and (p.scheme != "https" or not p.netloc):
         raise Bad("Links must start with https://")
     return value
-
 
 async def one(env, sql, *args):
     return await env.DB.prepare(sql).bind(*args).first()
@@ -133,7 +135,9 @@ def day_slots(day, rules, blocked, tz, minutes):
             local = dt.datetime.combine(day, dt.time(m // 60, m % 60))
             ts = epoch(local, tz)
             # skip wall-clock times that do not exist because of a DST jump
-            if wall(ts, tz) == local:
+            window_end = dt.datetime.combine(day, dt.time()) + dt.timedelta(minutes=r.end_min)
+            # skip missing wall-clock times and sessions that run past the window
+            if wall(ts, tz) == local and wall(ts + minutes * 60, tz) <= window_end:
                 out.add(ts)
     return out
 
@@ -181,15 +185,20 @@ def languages(body):
 
 
 async def apply(w, env, uid, body):
+    values = await fields(w, env, body)
+    tz = text(body, "timezone", 64, False) or "UTC"
+    try:
+        wall(0, tz)
+    except Exception:
+        raise Bad("Unknown timezone")
     row = await one(env,
-        "INSERT INTO mentor_profiles (user_id,bio,expertise,skills,years,links)"
-        " VALUES (?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET bio=excluded.bio,"
+        "INSERT INTO mentor_profiles (user_id,bio,expertise,skills,years,links,timezone)"
+        " VALUES (?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET bio=excluded.bio,"
         " expertise=excluded.expertise,skills=excluded.skills,years=excluded.years,"
-        " links=excluded.links,status='pending' WHERE mentor_profiles.status='rejected'"
-        " RETURNING user_id", uid, *await fields(w, env, body))
+        " links=excluded.links,timezone=excluded.timezone,status='pending'"
+        " WHERE mentor_profiles.status='rejected' RETURNING user_id", uid, *values, tz)
     if not row:
         raise Bad("You already have an application", 409)
-
 
 async def update_profile(w, env, uid, body):
     await approved(env, uid)
@@ -291,17 +300,18 @@ async def act(w, env, uid, b, action, body):
     if action == "session":
         if b.status not in ("confirmed", "completed"):
             raise Bad("Booking is not confirmed", 409)
-        old = await one(env, "SELECT * FROM mentorship_sessions WHERE booking_id=?", b.id)
-        link = getattr(old, "meeting_link", "") if old else ""
-        notes = getattr(old, "private_notes", "") if old else ""
+        new = {}
         if "meeting_link" in body:
-            link = await enc(w, env, https(text(body, "meeting_link", 500, False)))
+            new["meeting_link"] = await enc(
+                w, env, https(text(body, "meeting_link", 500, False)))
         if "private_notes" in body:
-            notes = await enc(w, env, text(body, "private_notes", 5000, False))
-        await run(env, "INSERT INTO mentorship_sessions VALUES (?,?,?)"
-                       " ON CONFLICT(booking_id) DO UPDATE SET"
-                       " meeting_link=excluded.meeting_link,"
-                       " private_notes=excluded.private_notes", b.id, link, notes)
+            new["private_notes"] = await enc(w, env, text(body, "private_notes", 5000, False))
+        if not new:
+            raise Bad("Nothing to update")
+        updates = ",".join(f"{k}=excluded.{k}" for k in new)  # fixed column names only
+        await run(env, "INSERT INTO mentorship_sessions (booking_id,meeting_link,private_notes)"
+                       f" VALUES (?,?,?) ON CONFLICT(booking_id) DO UPDATE SET {updates}",
+                  b.id, new.get("meeting_link", ""), new.get("private_notes", ""))
         return
     if action == "review":
         if mentor:

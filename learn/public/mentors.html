@@ -39,8 +39,8 @@ async function directory() {
     <details class="mc" style="margin-top:1.5rem"><summary>Become a mentor</summary><div id="apply">Sign in to apply.</div></details>`;
     const load = async (filters = {}) => {
     $('list').textContent = 'Loading…';
-    const {max, ...query} = filters;
-    if (max) query.max_price = Math.round(Number(max) * 100);
+    const {max_price, ...query} = filters;
+    if (max_price) query.max_price = Math.round(Number(max_price) * 100);
     const items = await api('/api/mentors?' + new URLSearchParams(query));
     $('list').innerHTML = items.map(m => `<article class="mc">${card(m)}
       <a class="mb" href="/mentors?id=${h(m.id)}">View profile / Book Session</a></article>`).join('')
@@ -66,6 +66,7 @@ async function directory() {
       <button class="mb">Apply</button></form>`;
   onSubmit($('af'), async d => {
     await api('/api/mentors/apply', 'POST', {...d, years: Number(d.years),
+      timezone: zone,
       links: d.links.split(/\s+/).filter(Boolean)});
     $('apply').textContent = 'Application status: pending';
     say('Application submitted.');
@@ -81,6 +82,8 @@ async function detail(id) {
     <h2>Reviews</h2>${m.reviews.map(r => `<div class="mc"><b>${h(r.rating)} out of 5</b><p>${h(r.comment)}</p></div>`).join('')
       || empty('No reviews yet.')}`;
   const loadSlots = async () => {
+    const old = $('bf') ? Object.fromEntries(new FormData($('bf'))) : {};
+    Object.assign(m, await api('/api/mentors/' + encodeURIComponent(id)));
     const slots = await api(`/api/mentors/${encodeURIComponent(id)}/slots`);
     if (!slots.length) { $('book').textContent = 'No open times in the next 14 days.'; return; }
     $('book').innerHTML = `<form id="bf">
@@ -91,6 +94,10 @@ async function detail(id) {
       <label>Learning objectives<textarea class="mi" name="objectives" maxlength="2000" required></textarea></label>
       <p><b>Price:</b> ${money(m.price_cents)}${m.price_cents ? ' (payment is not collected yet)' : ''}</p>
       <button class="mb">Request session</button></form>`;
+      for (const [name, value] of Object.entries(old)) {
+        const field = $('bf').elements[name];
+         if (name !== 'start_ts' || [...field.options].some(o => o.value === value)) field.value = value;
+      }
     onSubmit($('bf'), async d => {
       try {
         await api('/api/mentorship/bookings', 'POST', {
@@ -101,6 +108,7 @@ async function detail(id) {
         });
       } catch (e) { await loadSlots(); throw e; }
       say('Request sent. Track it on your dashboard.');
+      $('bf').reset();
       await loadSlots();
     });
   };

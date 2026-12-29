@@ -50,11 +50,9 @@ class SqliteD1:
         self.db = sqlite3.connect(":memory:", isolation_level=None)
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(BASE_SCHEMA)
-        self.db.executescript(
-            (ROOT / "migrations" / "0017_mentorship.sql").read_text(encoding="utf-8"))
-        self.db.executescript(
-            (ROOT / "migrations" / "0019_mentor_pricing.sql").read_text(encoding="utf-8"))
-
+        for name in ("0017_mentorship.sql", "0018_mentorship_cleanup.sql",
+                     "0019_mentor_pricing.sql"):
+            self.db.executescript((ROOT / "migrations" / name).read_text(encoding="utf-8"))
     def prepare(self, sql):
         return Stmt(self.db, sql)
 
@@ -208,12 +206,59 @@ async def test_session_and_review(env):
     assert await action(env, bid, "review", "amy", review) == 409
     assert notices(env, "amy") == 2
 
+@pytest.mark.parametrize("gone", ["mentor", "amy"])
+async def test_account_deletion_cleans_up(env, gone):
+    slots = await make_mentor(env)
+    done = (await book(env, "amy", slots[0]))[1]["data"]["id"]
+    await action(env, done, "accept", "mentor")
+    await action(env, done, "session", "mentor", {
+        "meeting_link": "https://meet.example.com/a", "private_notes": "secret"})
+    env.DB.db.execute("UPDATE mentorship_bookings SET start_ts=1, end_ts=3601")
+    await action(env, done, "complete", "mentor")
+    await action(env, done, "review", "amy", {"rating": 5, "comment": "Great"})
+    waiting = (await book(env, "amy", slots[1]))[1]["data"]["id"]
+    env.DB.db.execute("UPDATE users SET password_hash='deleted:x' WHERE id=?", (gone,))
 
-async def test_account_deletion_cleans_up(env):
+    def row(sql, *args):
+        return env.DB.db.execute(sql, args).fetchone()
+
+    assert row("SELECT status FROM mentorship_bookings WHERE id=?", waiting)[0] == "cancelled"
+    if gone == "mentor":
+        assert row("SELECT meeting_link, private_notes FROM mentorship_sessions") == ("", "")
+        assert row("SELECT COUNT(*) FROM mentor_profiles")[0] == 0
+        assert (await call(env, "GET", "/api/mentors"))[1]["data"] == []
+    else:
+        assert row("SELECT comment FROM mentorship_reviews")[0] == ""
+        assert row("SELECT topic, objectives FROM mentorship_bookings WHERE id=?",
+                   done) == ("", "")
+
+
+async def test_malformed_link_is_400(env):
+    body = {**APPLICATION, "links": ["https://["]}
+    assert (await call(env, "POST", "/api/mentors/apply", "mentor", body))[0] == 400
+
+
+def test_dst_session_stays_inside_window():
+    import datetime as dt
+    import mentorship
+    rules = [SimpleNamespace(weekday=6, start_min=90, end_min=180)]
+
+    def count(day):
+        return len(mentorship.day_slots(day, rules, set(), "America/New_York", 60))
+
+    assert count(dt.date(2027, 3, 7)) == 1
+    assert count(dt.date(2027, 3, 14)) == 0
+
+
+async def test_partial_session_update_keeps_other_field(env):
     start = (await make_mentor(env))[0]
-    await book(env, "amy", start)
-    env.DB.db.execute("UPDATE users SET password_hash='deleted:x' WHERE id='mentor'")
-    assert (await call(env, "GET", "/api/mentors"))[1]["data"] == []
+    bid = (await book(env, "amy", start))[1]["data"]["id"]
+    await action(env, bid, "accept", "mentor")
+    await action(env, bid, "session", "mentor", {"meeting_link": "https://meet.example.com/a"})
+    await action(env, bid, "session", "mentor", {"private_notes": "secret"})
+    seen = (await call(env, "GET", f"{BOOKINGS}/{bid}", "mentor"))[1]["data"]
+    assert seen["meeting_link"] == "https://meet.example.com/a"
+    assert seen["private_notes"] == "secret"
 
 
 @pytest.mark.parametrize("path,body", [
