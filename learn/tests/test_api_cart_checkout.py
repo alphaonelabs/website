@@ -9,6 +9,7 @@ Tests for Cart, Checkout, and Donation API handlers:
   * api_create_donation_checkout()
 """
 
+import asyncio
 import json
 import sqlite3
 import time
@@ -726,11 +727,13 @@ class TestApiCompleteCheckout:
                 return self
 
             async def all(self):
+                await asyncio.sleep(0)  # let the other claim run, as D1 calls do
                 rows = conn.execute(self.sql, self.args)
                 names = [column[0] for column in rows.description]
                 return MockRow(results=[MockRow(**dict(zip(names, row))) for row in rows])
 
             async def run(self):
+                await asyncio.sleep(0)
                 return MockRow(meta={"changes": conn.execute(self.sql, self.args).rowcount})
 
         env = make_env(db=MockRow(prepare=Statement))
@@ -750,15 +753,19 @@ class TestApiCompleteCheckout:
                 "amount_total": 4900,
             }
 
-        statuses = []
+        async def claim(uid):
+            headers = {**_guest_headers(), **_user_headers(uid=uid)}
+            r = await worker.api_complete_checkout(self._req({"session_id": "cs_test_1"}, headers=headers), env)
+            return r.status
+
         with patch.object(worker, "_stripe_get_request", new=stripe):
-            for uid in ("usr-1", "usr-2", "usr-1"):
-                headers = {**_guest_headers(), **_user_headers(uid=uid)}
-                r = await worker.api_complete_checkout(self._req({"session_id": "cs_test_1"}, headers=headers), env)
-                statuses.append(r.status)
-        assert statuses == [200, 409, 200]
-        assert conn.execute("SELECT activity_id, user_id FROM enrollments").fetchall() == [("act-paid", "usr-1")]
-        assert conn.execute("SELECT user_id, status FROM activity_checkout_sessions").fetchall() == [("usr-1", "paid")]
+            together = await asyncio.gather(claim("usr-1"), claim("usr-2"))
+            again = [await claim("usr-1"), await claim("usr-2")]
+        assert sorted(together) == [200, 409]
+        assert again == together
+        winner = "usr-1" if together[0] == 200 else "usr-2"
+        assert conn.execute("SELECT activity_id, user_id FROM enrollments").fetchall() == [("act-paid", winner)]
+        assert conn.execute("SELECT user_id, status FROM activity_checkout_sessions").fetchall() == [(winner, "paid")]
         assert conn.execute("SELECT status FROM activity_carts").fetchall() == [("checked_out",)]
 
     async def test_failed_enrollment_is_not_reported_as_unlocked(self):
