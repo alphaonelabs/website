@@ -4,7 +4,9 @@ import time
 from urllib.parse import urlparse, parse_qs
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-ACTIVE = "('pending','confirmed')"
+LIVE = "EXISTS (SELECT 1 FROM users WHERE id=? AND password_hash NOT LIKE 'deleted:%')"
+# Confirmed bookings, and pending ones that haven't started, hold their time.
+HOLDS = "(x.status='confirmed' OR (x.status='pending' AND x.start_ts>?))"
 OVERLAP = ("SELECT 1 FROM mentorship_bookings x WHERE x.start_ts < ? AND x.end_ts > ?")
 
 
@@ -51,6 +53,9 @@ async def many(env, sql, *args):
 async def run(env, sql, *args):
     await env.DB.prepare(sql).bind(*args).run()
 
+async def require_live(env, uid):
+    if not await one(env, f"SELECT 1 AS x WHERE {LIVE}", uid):
+        raise Bad("Your session is no longer valid. Please sign in again.", 401)
 
 async def dec(w, env, value):
     return await w.decrypt_aes(value or "", env.ENCRYPTION_KEY)
@@ -152,8 +157,9 @@ async def slots(env, mentor_id):
     mentor = await approved(env, mentor_id)
     rules, blocked = await schedule(env, mentor_id)
     now = int(time.time())
-    busy = await many(env, "SELECT start_ts,end_ts FROM mentorship_bookings WHERE mentor_id=?"
-                           f" AND status IN {ACTIVE} AND end_ts>?", mentor_id, now)
+    busy = await many(env, "SELECT x.start_ts,x.end_ts FROM mentorship_bookings x"
+                           f" WHERE x.mentor_id=? AND {HOLDS} AND x.end_ts>?",
+                      mentor_id, now, now)
     today = wall(now, mentor.timezone).date()
     length = mentor.slot_minutes * 60
     starts = set()
@@ -193,11 +199,14 @@ async def apply(w, env, uid, body):
         raise Bad("Unknown timezone")
     row = await one(env,
         "INSERT INTO mentor_profiles (user_id,bio,expertise,skills,years,links,timezone)"
-        " VALUES (?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET bio=excluded.bio,"
+        f" SELECT ?,?,?,?,?,?,? WHERE {LIVE}"
+        " ON CONFLICT(user_id) DO UPDATE SET bio=excluded.bio,"
         " expertise=excluded.expertise,skills=excluded.skills,years=excluded.years,"
         " links=excluded.links,timezone=excluded.timezone,status='pending'"
-        " WHERE mentor_profiles.status='rejected' RETURNING user_id", uid, *values, tz)
+        " WHERE mentor_profiles.status='rejected' RETURNING user_id",
+        uid, *values, tz, uid)
     if not row:
+        await require_live(env, uid)
         raise Bad("You already have an application", 409)
 
 async def update_profile(w, env, uid, body):
@@ -257,15 +266,19 @@ async def book(w, env, uid, body):
     if "price_cents" in body and body["price_cents"] != price:
         raise Bad("The price changed. Reload the page and try again.", 409)
     # One statement, so two requests cannot both take the slot.
+        # One statement, so the slot and both accounts are checked at write time.
     row = await one(env,
         "INSERT INTO mentorship_bookings"
         " (id,mentor_id,learner_id,start_ts,end_ts,topic,objectives,price_cents)"
-        f" SELECT ?,?,?,?,?,?,?,? WHERE NOT EXISTS ({OVERLAP} AND x.status IN {ACTIVE}"
-        " AND (x.mentor_id IN (?,?) OR x.learner_id IN (?,?))) RETURNING id",
+        f" SELECT ?,?,?,?,?,?,?,? WHERE NOT EXISTS ({OVERLAP} AND {HOLDS}"
+        " AND (x.mentor_id IN (?,?) OR x.learner_id IN (?,?)))"
+        f" AND {LIVE} AND {LIVE} RETURNING id",
         bid, mentor.user_id, uid, start, end, await enc(w, env, topic),
-        await enc(w, env, goals), price, end, start,
-        mentor.user_id, uid, mentor.user_id, uid)
+        await enc(w, env, goals), price, end, start, int(time.time()),
+        mentor.user_id, uid, mentor.user_id, uid, uid, mentor.user_id)
     if not row:
+        await require_live(env, uid)
+        await approved(env, mentor.user_id)
         raise Bad("That time overlaps another booking", 409)
     await notify(w, env, mentor.user_id, "New booking request",
                  "A learner requested a mentorship session.", bid)
@@ -292,11 +305,11 @@ async def view(w, env, b, uid):
         out["private_notes"] = await dec(w, env, s.private_notes) if s else ""
     return out
 
-
 async def act(w, env, uid, b, action, body):
     mentor, now = uid == b.mentor_id, int(time.time())
     if action in ("accept", "reject", "complete", "session") and not mentor:
         raise Bad("Only the mentor can do this", 403)
+
     if action == "session":
         if b.status not in ("confirmed", "completed"):
             raise Bad("Booking is not confirmed", 409)
@@ -309,20 +322,32 @@ async def act(w, env, uid, b, action, body):
         if not new:
             raise Bad("Nothing to update")
         updates = ",".join(f"{k}=excluded.{k}" for k in new)  # fixed column names only
-        await run(env, "INSERT INTO mentorship_sessions (booking_id,meeting_link,private_notes)"
-                       f" VALUES (?,?,?) ON CONFLICT(booking_id) DO UPDATE SET {updates}",
-                  b.id, new.get("meeting_link", ""), new.get("private_notes", ""))
+        row = await one(env,
+            "INSERT INTO mentorship_sessions (booking_id,meeting_link,private_notes)"
+            " SELECT ?,?,? WHERE EXISTS (SELECT 1 FROM mentorship_bookings WHERE id=?"
+            f" AND status IN ('confirmed','completed')) AND {LIVE}"
+            f" ON CONFLICT(booking_id) DO UPDATE SET {updates} RETURNING booking_id",
+            b.id, new.get("meeting_link", ""), new.get("private_notes", ""), b.id, uid)
+        if not row:
+            await require_live(env, uid)
+            raise Bad("The booking changed, please refresh", 409)
         return
+
     if action == "review":
         if mentor:
             raise Bad("Only the learner can review", 403)
         if b.status != "completed":
             raise Bad("The session is not completed", 409)
-        row = await one(env, "INSERT INTO mentorship_reviews (booking_id,rating,comment)"
-                             " VALUES (?,?,?) ON CONFLICT DO NOTHING RETURNING booking_id",
-                        b.id, integer(body, "rating", 1, 5),
-                        await enc(w, env, text(body, "comment", 2000, False)))
+        rating = integer(body, "rating", 1, 5)
+        comment = await enc(w, env, text(body, "comment", 2000, False))
+        row = await one(env,
+            "INSERT INTO mentorship_reviews (booking_id,rating,comment)"
+            " SELECT ?,?,? WHERE EXISTS (SELECT 1 FROM mentorship_bookings"
+            f" WHERE id=? AND status='completed') AND {LIVE}"
+            " ON CONFLICT DO NOTHING RETURNING booking_id",
+            b.id, rating, comment, b.id, uid)
         if not row:
+            await require_live(env, uid)
             raise Bad("Already reviewed", 409)
         return
 
@@ -349,7 +374,6 @@ async def act(w, env, uid, b, action, body):
         raise Bad("The booking changed, please refresh", 409)
     await notify(w, env, b.learner_id if mentor else b.mentor_id, f"Booking {new}",
                  f"Your mentorship booking is now {new}.", b.id)
-
 
 async def route(w, req, env, path, method):
     body = {}

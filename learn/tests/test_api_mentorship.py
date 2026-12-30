@@ -331,7 +331,108 @@ async def test_booking_keeps_its_price(env):
     mine = (await call(env, "GET", BOOKINGS, "amy"))[1]["data"]
     assert mine[0]["price_cents"] == 2500
 
-def test_schema_sql_matches_mentorship_ddl():
-    schema = " ".join((ROOT / "schema.sql").read_text(encoding="utf-8").split())
-    for statement in worker._MENTORSHIP_DDL:
-        assert " ".join(statement.split()) in schema
+def statements(sql):
+    out, buf = [], ""
+    for line in sql.splitlines():
+        if not line.strip().startswith("--"):
+            buf += line + "\n"
+            if sqlite3.complete_statement(buf):
+                out.append(buf.strip())
+                buf = ""
+    return out
+
+
+def norm(sql):
+    return " ".join(sql.split()).rstrip(";").strip()
+
+
+def mentorship_schema():
+    text = (ROOT / "schema.sql").read_text(encoding="utf-8")
+    return [s for s in statements(text) if "mentor" in s]
+
+
+def shape(db):
+    tables = ("mentor_profiles", "mentor_availability", "mentor_blocked_dates",
+              "mentorship_bookings", "mentorship_sessions", "mentorship_reviews")
+    out = {t: (sorted(map(repr, (r[1:] for r in db.execute(f"PRAGMA table_info({t})")))),
+               sorted(map(repr, (r[2:] for r in db.execute(f"PRAGMA foreign_key_list({t})")))))
+           for t in tables}
+    out["indexes_triggers"] = sorted(
+        (name, norm(sql)) for name, sql in db.execute(
+            "SELECT name, sql FROM sqlite_master"
+            " WHERE type IN ('index','trigger') AND sql IS NOT NULL"))
+    return out
+
+
+def test_schema_sql_matches_ddl():
+    assert {norm(s) for s in mentorship_schema()} == {
+        norm(s) for s in worker._MENTORSHIP_DDL}
+
+
+def test_schema_sql_matches_migrations():
+    fresh = sqlite3.connect(":memory:")
+    fresh.executescript(BASE_SCHEMA)
+    for statement in mentorship_schema():
+        fresh.execute(statement)
+    assert shape(fresh) == shape(SqliteD1().db)
+
+
+def delete_during_encrypt(env, monkeypatch, uid):
+    import mentorship
+    real = mentorship.enc
+
+    async def hooked(w, e, value):
+        env.DB.db.execute("UPDATE users SET password_hash='deleted:x' WHERE id=?", (uid,))
+        return await real(w, e, value)
+
+    monkeypatch.setattr(mentorship, "enc", hooked)
+
+
+def count(env, table):
+    return env.DB.db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+
+
+async def finished_booking(env):
+    start = (await make_mentor(env))[0]
+    bid = (await book(env, "amy", start))[1]["data"]["id"]
+    await action(env, bid, "accept", "mentor")
+    env.DB.db.execute("UPDATE mentorship_bookings SET start_ts=1, end_ts=3601")
+    await action(env, bid, "complete", "mentor")
+    return bid
+
+
+async def test_deletion_during_apply(env, monkeypatch):
+    delete_during_encrypt(env, monkeypatch, "mentor")
+    status, _ = await call(env, "POST", "/api/mentors/apply", "mentor", APPLICATION)
+    assert status == 401 and count(env, "mentor_profiles") == 0
+
+
+async def test_deletion_during_booking(env, monkeypatch):
+    start = (await make_mentor(env))[0]
+    delete_during_encrypt(env, monkeypatch, "amy")
+    assert (await book(env, "amy", start))[0] == 401
+    assert count(env, "mentorship_bookings") == 0
+
+
+async def test_deletion_during_session_update(env, monkeypatch):
+    bid = await finished_booking(env)
+    delete_during_encrypt(env, monkeypatch, "mentor")
+    body = {"private_notes": "secret"}
+    assert await action(env, bid, "session", "mentor", body) == 401
+    assert count(env, "mentorship_sessions") == 0
+
+
+async def test_deletion_during_review(env, monkeypatch):
+    bid = await finished_booking(env)
+    delete_during_encrypt(env, monkeypatch, "amy")
+    assert await action(env, bid, "review", "amy", {"rating": 5, "comment": "x"}) == 401
+    assert count(env, "mentorship_reviews") == 0
+
+
+async def test_expired_request_frees_its_time(env):
+    import time
+    start = (await make_mentor(env))[0]
+    await book(env, "amy", start)
+    env.DB.db.execute("UPDATE mentorship_bookings SET start_ts=?, end_ts=?",
+                      (int(time.time()) - 900, start + 3600))
+    assert (await book(env, "ben", start))[0] == 200
