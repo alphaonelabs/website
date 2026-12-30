@@ -52,6 +52,11 @@ def simple_moving_average(values: list[float], window: int) -> list[Optional[flo
     """
     Return a list of SMA values. The first (window-1) entries are None.
     """
+    if window <= 0:
+        raise ValueError("window must be a positive integer")
+    if window > len(values):
+        return [None] * len(values)
+
     result: list[Optional[float]] = [None] * (window - 1)
     for i in range(window - 1, len(values)):
         result.append(_mean(values[i - window + 1 : i + 1]))

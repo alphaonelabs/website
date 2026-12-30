@@ -75,7 +75,16 @@ class TestSimpleMovingAverage:
     def test_window_larger_than_data(self):
         values = [1.0, 2.0]
         sma = simple_moving_average(values, 5)
-        assert all(v is None for v in sma)
+        assert sma == [None, None]
+
+    @pytest.mark.parametrize("window", [0, -1])
+    def test_non_positive_window_is_rejected(self, window):
+        with pytest.raises(ValueError, match="window must be a positive integer"):
+            simple_moving_average([1.0, 2.0], window)
+
+    def test_window_one_returns_each_input_value(self):
+        values = [1.0, 2.0, 3.0]
+        assert simple_moving_average(values, 1) == values
 
 
 class TestExponentialMovingAverage:
