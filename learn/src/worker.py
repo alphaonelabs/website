@@ -6522,6 +6522,7 @@ async def api_complete_checkout(req, env):
             "SELECT activity_id,unit_price_cents FROM activity_cart_items WHERE cart_id=?"
         ).bind(cart_id).all()
         enrolled = 0
+        enroll_failed = False
         if owner["kind"] == "user":
             # The cart stays editable while the buyer is on Stripe, so only
             # enroll paid activities Stripe actually charged for (plus free ones).
@@ -6562,6 +6563,10 @@ async def api_complete_checkout(req, env):
                         enrolled += 1
                 except Exception as exc:
                     await capture_exception(exc, req, env, "api_complete_checkout.enroll")
+                    enroll_failed = True
+            if enroll_failed:
+                # Leave the checkout open so the buyer can retry; finished enrollments are kept.
+                return err("Payment confirmed, but we could not add every activity. Please reload this page.", 500)
             await env.DB.prepare(
                 "UPDATE activity_carts SET status='checked_out', updated_at=datetime('now') WHERE id=? AND ((owner_kind='user' AND user_id=?) OR (owner_kind='guest' AND guest_id=?))"
             ).bind(cart_id, owner["user_id"], guest_id if claiming else "").run()
