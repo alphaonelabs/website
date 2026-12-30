@@ -27,7 +27,9 @@
     function cartHeaders() {
       const headers = { 'Content-Type': 'application/json' };
       if (token) headers.Authorization = 'Bearer ' + token;
-      else headers['X-Guest-Cart'] = getGuestCartToken();
+      // Sent when signed in too, so a guest purchase can be moved to the account.
+      const guestToken = getGuestCartToken();
+      if (guestToken) headers['X-Guest-Cart'] = guestToken;
       return headers;
     }
     async function completeCheckout() {
@@ -41,6 +43,11 @@
         body: JSON.stringify({ session_id: sessionId })
       });
       const body = await res.json();
+      // Login reads this key to bring the buyer back here. Keep it on server errors so they can retry.
+      try {
+        if (!token && res.ok) localStorage.setItem('pending_guest_checkout', sessionId);
+        else if (token && res.status < 500 && localStorage.getItem('pending_guest_checkout') === sessionId) localStorage.removeItem('pending_guest_checkout');
+      } catch (_) {}
       if (!res.ok) throw new Error(body.error || 'Could not confirm checkout.');
       document.getElementById('status-icon').innerHTML = '<i class="fas fa-check text-3xl text-teal-600 dark:text-teal-400"></i>';
       document.getElementById('status-title').textContent = 'Payment confirmed';

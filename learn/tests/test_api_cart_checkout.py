@@ -668,6 +668,59 @@ class TestApiCompleteCheckout:
             assert data["success"] is True
             assert data["data"]["guest"] is True
 
+    async def _claim(self, *, changes=1, token=VALID_GUEST_TOKEN, buyer_token=VALID_GUEST_TOKEN, headers=None):
+        """Finish a guest's paid checkout as a signed-in user and record what was written."""
+        env = make_env()
+        guest_id = worker._guest_cart_id(MockRequest(headers=_guest_headers(buyer_token)), env)
+        stripe_mock = AsyncMock(side_effect=[
+            {
+                "metadata": {"owner_kind": "guest", "user_id": "", "guest_id": guest_id, "cart_id": "cart-guest"},
+                "payment_status": "paid",
+                "amount_total": 4900,
+            },
+            {"data": [{"price": {"product": {"metadata": {"activity_id": "act-paid"}}}}]},
+        ])
+        claim, enroll, cart = make_stmt(), make_stmt(), make_stmt()
+        claim.bind.return_value.run = AsyncMock(return_value=MockRow(meta={"changes": changes}))
+        enroll.bind.return_value.run = AsyncMock(return_value=MockRow(meta={"changes": 1}))
+        env.DB = MockDB([
+            make_stmt(all_results=[MockRow(activity_id="act-paid", unit_price_cents=4900)]),
+            claim,
+            enroll,
+            cart,
+            make_stmt(),
+        ])
+        if headers is None:
+            headers = {**_guest_headers(token), **_user_headers(uid="usr-1")}
+        with patch.object(worker, "_stripe_get_request", new=stripe_mock):
+            r = await worker.api_complete_checkout(self._req({"session_id": "cs_test_1"}, headers=headers), env)
+        return r, guest_id, claim, enroll, cart
+
+    async def test_signed_in_user_claims_their_guest_purchase(self):
+        r, guest_id, claim, enroll, cart = await self._claim()
+        assert r.status == 200
+        assert _parse(r)["data"] == {"enrolled": 1, "guest": False}
+        assert claim.bind.call_args.args == ("usr-1", "cs_test_1", guest_id, "usr-1")
+        assert enroll.bind.call_args.args[1:3] == ("act-paid", "usr-1")
+        assert cart.bind.call_args.args == ("cart-guest", "usr-1", guest_id)
+
+    async def test_guest_purchase_cannot_be_claimed_by_a_second_account(self):
+        r, _, _, enroll, _ = await self._claim(changes=0)
+        assert r.status == 409
+        enroll.bind.assert_not_called()
+
+    async def test_guest_purchase_needs_the_token_that_paid(self):
+        r, _, claim, enroll, _ = await self._claim(token="gct_another-browser-token-000000")
+        assert r.status == 403
+        claim.bind.assert_not_called()
+        enroll.bind.assert_not_called()
+
+    async def test_guest_purchase_cannot_be_claimed_without_a_guest_token(self):
+        r, _, claim, enroll, _ = await self._claim(headers=_user_headers(uid="usr-1"))
+        assert r.status == 403
+        claim.bind.assert_not_called()
+        enroll.bind.assert_not_called()
+
 
 # ===========================================================================
 # 7. api_create_donation_checkout()
