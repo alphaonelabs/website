@@ -6,9 +6,12 @@ Tests for Cart, Checkout, and Donation API handlers:
   * api_clear_cart()
   * api_create_checkout()
   * api_complete_checkout()
+  * api_stripe_webhook()
   * api_create_donation_checkout()
 """
 
+import hashlib
+import hmac
 import json
 import time
 from unittest.mock import AsyncMock, patch
@@ -670,7 +673,98 @@ class TestApiCompleteCheckout:
 
 
 # ===========================================================================
-# 7. api_create_donation_checkout()
+# 7. api_stripe_webhook()
+# ===========================================================================
+
+class TestApiStripeWebhook:
+    SECRET = "whsec_test"
+
+    def _event(self, event_type="checkout.session.completed", payment_status="paid", owner_kind="user"):
+        return json.dumps({"type": event_type, "data": {"object": {
+            "id": "cs_test_1",
+            "payment_status": payment_status,
+            "amount_total": 4900,
+            "metadata": {"owner_kind": owner_kind, "user_id": "usr-1", "cart_id": "cart-1"},
+        }}})
+
+    def _sign(self, payload, secret=SECRET, timestamp=None):
+        timestamp = int(time.time()) if timestamp is None else timestamp
+        digest = hmac.new(secret.encode(), f"{timestamp}.{payload}".encode(), hashlib.sha256).hexdigest()
+        return f"t={timestamp},v1={digest}"
+
+    async def _send(self, payload, signature, *, secret=SECRET, batch_error=None):
+        enroll_paid, enroll_free, cart, checkout = make_stmt(), make_stmt(), make_stmt(), make_stmt()
+        free_items = make_stmt(all_results=[MockRow(activity_id="act-free")])
+        db = MockDB([free_items, enroll_paid, enroll_free, cart, checkout])
+        db.batch = AsyncMock(side_effect=batch_error)
+        env = make_env(db=db)
+        env.STRIPE_WEBHOOK_SECRET = secret
+        line_items = {"data": [{"price": {"product": {"metadata": {"activity_id": "act-paid"}}}}]}
+        req = MockRequest(
+            method="POST",
+            url="http://localhost/api/stripe/webhook",
+            headers={"Stripe-Signature": signature},
+            body=payload,
+        )
+        with patch.object(worker, "_stripe_get_request", new=AsyncMock(return_value=line_items)):
+            r = await worker.on_fetch(req, env)
+        return r, db, (enroll_paid, enroll_free, cart, checkout)
+
+    @pytest.mark.parametrize("event_type", ["checkout.session.completed", "checkout.session.async_payment_succeeded"])
+    async def test_paid_checkout_enrolls_the_buyer(self, event_type):
+        payload = self._event(event_type)
+        r, db, (enroll_paid, enroll_free, cart, checkout) = await self._send(payload, self._sign(payload))
+        assert r.status == 200
+        db.batch.assert_awaited_once()
+        assert enroll_paid.bind.call_args.args[1:] == ("act-paid", "usr-1", "participant", "active")
+        assert enroll_free.bind.call_args.args[1:] == ("act-free", "usr-1", "participant", "active")
+        assert cart.bind.call_args.args == ("cart-1", "usr-1")
+        assert checkout.bind.call_args.args == (4900, "cs_test_1", "usr-1")
+
+    async def test_accepts_either_signature_while_the_secret_is_rotated(self):
+        payload = self._event()
+        r, db, _ = await self._send(payload, self._sign(payload).replace(",v1=", ",v1=old,v1="))
+        assert r.status == 200
+        db.batch.assert_awaited_once()
+
+    @pytest.mark.parametrize("problem", ["missing", "wrong secret", "changed body", "too old"])
+    async def test_rejects_bad_signatures(self, problem):
+        payload = self._event()
+        signature = {
+            "missing": "",
+            "wrong secret": self._sign(payload, secret="whsec_other"),
+            "changed body": self._sign(payload + " "),
+            "too old": self._sign(payload, timestamp=int(time.time()) - 600),
+        }[problem]
+        r, db, _ = await self._send(payload, signature)
+        assert r.status == 400
+        db.batch.assert_not_awaited()
+
+    async def test_returns_503_until_the_secret_is_configured(self):
+        payload = self._event()
+        r, db, _ = await self._send(payload, self._sign(payload, secret=""), secret="")
+        assert r.status == 503
+        db.batch.assert_not_awaited()
+
+    @pytest.mark.parametrize("change", [
+        {"payment_status": "unpaid"},
+        {"owner_kind": "guest"},
+        {"event_type": "checkout.session.expired"},
+    ])
+    async def test_ignores_events_it_should_not_fulfill(self, change):
+        payload = self._event(**change)
+        r, db, _ = await self._send(payload, self._sign(payload))
+        assert r.status == 200
+        db.batch.assert_not_awaited()
+
+    async def test_database_failure_returns_500_so_stripe_retries(self):
+        payload = self._event()
+        r, _, _ = await self._send(payload, self._sign(payload), batch_error=RuntimeError("D1 is down"))
+        assert r.status == 500
+
+
+# ===========================================================================
+# 8. api_create_donation_checkout()
 # ===========================================================================
 
 class TestApiCreateDonationCheckout:
