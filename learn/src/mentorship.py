@@ -366,7 +366,9 @@ async def act(w, env, uid, b, action, body):
         if not await available(env, profile_row, b.start_ts) or \
                 b.end_ts - b.start_ts != profile_row.slot_minutes * 60:
             raise Bad("That time is no longer available", 409)
-        sql += (f" AND NOT EXISTS ({OVERLAP} AND x.status='confirmed' AND x.id<>?"
+                # Check the start time with the database clock, at the moment of writing.
+        sql += (" AND start_ts>CAST(strftime('%s','now') AS INTEGER)"
+                f" AND NOT EXISTS ({OVERLAP} AND x.status='confirmed' AND x.id<>?"
                 " AND (x.mentor_id IN (?,?) OR x.learner_id IN (?,?)))")
         args += [b.end_ts, b.start_ts, b.id, b.mentor_id, b.learner_id,
                  b.mentor_id, b.learner_id]

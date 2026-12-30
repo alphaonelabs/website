@@ -436,3 +436,18 @@ async def test_expired_request_frees_its_time(env):
     env.DB.db.execute("UPDATE mentorship_bookings SET start_ts=?, end_ts=?",
                       (int(time.time()) - 900, start + 3600))
     assert (await book(env, "ben", start))[0] == 200
+
+async def test_accept_fails_if_start_passes_before_write(env, monkeypatch):
+    import mentorship
+    start = (await make_mentor(env))[0]
+    bid = (await book(env, "amy", start))[1]["data"]["id"]
+
+    async def starts_during_check(*args):
+        env.DB.db.execute("UPDATE mentorship_bookings SET start_ts=1 WHERE id=?", (bid,))
+        return True
+
+    monkeypatch.setattr(mentorship, "available", starts_during_check)
+    assert await action(env, bid, "accept", "mentor") == 409
+    status = env.DB.db.execute(
+        "SELECT status FROM mentorship_bookings WHERE id=?", (bid,)).fetchone()[0]
+    assert status == "pending"
