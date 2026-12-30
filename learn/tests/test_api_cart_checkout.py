@@ -9,10 +9,10 @@ Tests for Cart, Checkout, and Donation API handlers:
   * api_create_donation_checkout()
 """
 
-import asyncio
 import json
 import sqlite3
 import time
+from asyncio import gather, sleep
 from unittest.mock import AsyncMock, patch
 import pytest
 
@@ -727,13 +727,13 @@ class TestApiCompleteCheckout:
                 return self
 
             async def all(self):
-                await asyncio.sleep(0)  # let the other claim run, as D1 calls do
+                await sleep(0)  # let the other claim run, as D1 calls do
                 rows = conn.execute(self.sql, self.args)
                 names = [column[0] for column in rows.description]
                 return MockRow(results=[MockRow(**dict(zip(names, row))) for row in rows])
 
             async def run(self):
-                await asyncio.sleep(0)
+                await sleep(0)
                 return MockRow(meta={"changes": conn.execute(self.sql, self.args).rowcount})
 
         env = make_env(db=MockRow(prepare=Statement))
@@ -759,7 +759,7 @@ class TestApiCompleteCheckout:
             return r.status
 
         with patch.object(worker, "_stripe_get_request", new=stripe):
-            together = await asyncio.gather(claim("usr-1"), claim("usr-2"))
+            together = await gather(claim("usr-1"), claim("usr-2"))
             again = [await claim("usr-1"), await claim("usr-2")]
         assert sorted(together) == [200, 409]
         assert again == together
