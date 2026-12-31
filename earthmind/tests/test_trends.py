@@ -249,3 +249,18 @@ class TestAnalyzeTrends:
         values = [2.5, 3.0, 2.8, 3.2, 2.9]
         result = analyze_trends(values)
         assert result["std"] >= 0.0
+
+def test_sma_window_exceeds_input_length():
+    assert simple_moving_average([1.0, 2.0], 5) == [None, None]
+
+
+def test_sma_empty_input():
+    assert simple_moving_average([], 3) == []
+
+
+def test_sma_window_one():
+    assert simple_moving_average([1.0, 2.0], 1) == [1.0, 2.0]
+
+
+def test_sma_window_equals_input_length():
+    assert simple_moving_average([1.0, 2.0], 2) == [None, 1.5]
