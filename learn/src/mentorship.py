@@ -85,7 +85,7 @@ async def approved(env, mentor_id):
 
 
 async def profile(w, env, r):
-    user = await one(env, "SELECT u.name,p.avatar_url FROM users u LEFT JOIN user_profiles p"
+    user = await one(env, "SELECT u.name,p.avatar_url,(SELECT COUNT(*) FROM mentorship_bookings WHERE mentor_id=u.id AND status='completed') AS done FROM users u LEFT JOIN user_profiles p"
                           " ON p.user_id=u.id WHERE u.id=?", r.user_id)
     return {"id": r.user_id, "name": await dec(w, env, user.name),
             "avatar_url": getattr(user, "avatar_url", "") or "",
@@ -94,7 +94,8 @@ async def profile(w, env, r):
             "links": (await dec(w, env, r.links)).split(),
             "timezone": r.timezone, "slot_minutes": r.slot_minutes,
             "languages": [x.title() for x in r.languages.split(",") if x],
-            "price_cents": r.price_cents}
+            "price_cents": r.price_cents,
+            "verification": r.verification, "completed_sessions": user.done,}
 
 
 async def schedule(env, mentor_id):
@@ -146,28 +147,48 @@ def day_slots(day, rules, blocked, tz, minutes):
                 out.add(ts)
     return out
 
-async def available(env, mentor, start):
+async def offered(env, mentor):
+    """{start_ts: minutes}. Calendar slots override weekly hours at the same start."""
+    from mentorship_slots import rows
     rules, blocked = await schedule(env, mentor.user_id)
-    day = wall(start, mentor.timezone).date()
-    return start > time.time() and start in day_slots(
-        day, rules, blocked, mentor.timezone, mentor.slot_minutes)
+    today = wall(int(time.time()), mentor.timezone).date()
+    out = {}
+    for i in range(14):
+        for s in day_slots(today + dt.timedelta(days=i), rules, blocked,
+                           mentor.timezone, mentor.slot_minutes):
+            out[s] = mentor.slot_minutes
+    for s in await rows(env, mentor.user_id, "mentor"):
+        if s["day"] not in blocked:
+            out[s["start_ts"]] = s["minutes"]
+    return out
 
+
+async def available(env, mentor, start, end):
+    minutes = (await offered(env, mentor)).get(start)
+    return start > time.time() and minutes is not None and start + minutes * 60 == end
 
 async def slots(env, mentor_id):
     mentor = await approved(env, mentor_id)
-    rules, blocked = await schedule(env, mentor_id)
     now = int(time.time())
-    busy = await many(env, "SELECT x.start_ts,x.end_ts FROM mentorship_bookings x"
-                           f" WHERE x.mentor_id=? AND {HOLDS} AND x.end_ts>?",
-                      mentor_id, now, now)
-    today = wall(now, mentor.timezone).date()
-    length = mentor.slot_minutes * 60
-    starts = set()
-    for i in range(14):
-        starts |= day_slots(today + dt.timedelta(days=i), rules, blocked,
-                            mentor.timezone, mentor.slot_minutes)
-    return [{"start_ts": s, "end_ts": s + length} for s in sorted(starts)
-            if s > now and not any(s < b.end_ts and s + length > b.start_ts for b in busy)]
+
+    busy = await many(
+        env,
+        "SELECT x.start_ts,x.end_ts FROM mentorship_bookings x"
+        f" WHERE x.mentor_id=? AND {HOLDS} AND x.end_ts>?",
+        mentor_id,
+        now,
+        now,
+    )
+
+    offers = await offered(env, mentor)
+    return [
+        {"start_ts": s, "end_ts": s + m * 60}
+        for s, m in sorted(offers.items())
+        if s > now and not any(
+            s < b.end_ts and s + m * 60 > b.start_ts
+            for b in busy
+        )
+    ]
 
 async def fields(w, env, body):
     links = body.get("links", [])
@@ -252,22 +273,27 @@ async def set_availability(env, uid, body):
     stmts += [q("INSERT INTO mentor_blocked_dates VALUES (?,?)").bind(uid, d) for d in days]
     await env.DB.batch(stmts)
 
-
 async def book(w, env, uid, body):
     mentor = await approved(env, text(body, "mentor_id", 64))
     if mentor.user_id == uid:
         raise Bad("You cannot book yourself")
+
     start = integer(body, "start_ts", 0, 4102444800)
     topic, goals = text(body, "topic", 200), text(body, "objectives", 2000)
-    if not await available(env, mentor, start):
+
+    minutes = (await offered(env, mentor)).get(start)
+    if not minutes or start <= time.time():
         raise Bad("That time is not available", 409)
-    end, bid = start + mentor.slot_minutes * 60, w.new_id()
+
+    end, bid = start + minutes * 60, w.new_id()
     price = mentor.price_cents
+
     if "price_cents" in body and body["price_cents"] != price:
         raise Bad("The price changed. Reload the page and try again.", 409)
-    # One statement, so two requests cannot both take the slot.
-        # One statement, so the slot and both accounts are checked at write time.
-    row = await one(env,
+
+    # One statement, so the slot and both accounts are checked at write time.
+    row = await one(
+        env,
         "INSERT INTO mentorship_bookings"
         " (id,mentor_id,learner_id,start_ts,end_ts,topic,objectives,price_cents)"
         f" SELECT ?,?,?,?,?,?,?,? WHERE NOT EXISTS ({OVERLAP} AND {HOLDS}"
@@ -275,13 +301,18 @@ async def book(w, env, uid, body):
         f" AND {LIVE} AND {LIVE} RETURNING id",
         bid, mentor.user_id, uid, start, end, await enc(w, env, topic),
         await enc(w, env, goals), price, end, start, int(time.time()),
-        mentor.user_id, uid, mentor.user_id, uid, uid, mentor.user_id)
+        mentor.user_id, uid, mentor.user_id, uid, uid, mentor.user_id
+    )
+
     if not row:
         await require_live(env, uid)
         await approved(env, mentor.user_id)
         raise Bad("That time overlaps another booking", 409)
-    await notify(w, env, mentor.user_id, "New booking request",
-                 "A learner requested a mentorship session.", bid)
+
+    await notify(
+        w, env, mentor.user_id, "New booking request",
+        "A learner requested a mentorship session.", bid
+    )
     return {"id": bid}
 
 
@@ -303,6 +334,7 @@ async def view(w, env, b, uid):
         out["meeting_link"] = await dec(w, env, s.meeting_link)
     if uid == b.mentor_id:
         out["private_notes"] = await dec(w, env, s.private_notes) if s else ""
+    out["other_id"] = b.learner_id if uid == b.mentor_id else b.mentor_id
     return out
 
 async def act(w, env, uid, b, action, body):
@@ -363,8 +395,7 @@ async def act(w, env, uid, b, action, body):
         [new, b.id, b.status]
     if action == "accept":
         profile_row = await approved(env, uid)
-        if not await available(env, profile_row, b.start_ts) or \
-                b.end_ts - b.start_ts != profile_row.slot_minutes * 60:
+        if not await available(env, profile_row, b.start_ts, b.end_ts):
             raise Bad("That time is no longer available", 409)
                 # Check the start time with the database clock, at the moment of writing.
         sql += (" AND start_ts>CAST(strftime('%s','now') AS INTEGER)"
@@ -488,9 +519,13 @@ async def route(w, req, env, path, method):
             return w.ok(msg="Saved")
     raise Bad("Not found", 404)
 
-
 async def handle(w, req, env, path, method):
     try:
+        import mentorship_feedback, mentorship_progress, mentorship_slots  # avoids a circular import
+        for module in (mentorship_progress, mentorship_feedback, mentorship_slots):
+            res = await module.route(w, req, env, path, method)
+            if res is not None:
+                return res
         return await route(w, req, env, path, method)
     except Bad as e:
         return w.err(e.msg, e.status)

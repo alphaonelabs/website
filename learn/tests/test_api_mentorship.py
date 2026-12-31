@@ -51,7 +51,7 @@ class SqliteD1:
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(BASE_SCHEMA)
         for name in ("0017_mentorship.sql", "0018_mentorship_cleanup.sql",
-                     "0019_mentor_pricing.sql"):
+                     "0019_mentor_pricing.sql","0020_mentorship_progress.sql","0021_mentorship_feedback.sql","0022_mentorship_date_slots.sql",):
             self.db.executescript((ROOT / "migrations" / name).read_text(encoding="utf-8"))
     def prepare(self, sql):
         return Stmt(self.db, sql)
@@ -451,3 +451,76 @@ async def test_accept_fails_if_start_passes_before_write(env, monkeypatch):
     status = env.DB.db.execute(
         "SELECT status FROM mentorship_bookings WHERE id=?", (bid,)).fetchone()[0]
     assert status == "pending"
+
+async def test_goals_progress_ownership_and_deletion(env):
+    start = (await make_mentor(env))[0]
+    goals = "/api/mentorship/goals"
+    new = {"learner_id": "amy", "title": "Learn SQL"}
+    assert (await call(env, "POST", goals, "mentor", new))[0] == 403
+    bid = (await book(env, "amy", start))[1]["data"]["id"]
+    await action(env, bid, "accept", "mentor")
+    gid = (await call(env, "POST", goals, "mentor", new))[1]["data"]["id"]
+    step = (await call(env, "POST", f"{goals}/{gid}/milestones", "mentor",
+                       {"title": "Joins"}))[1]["data"]["id"]
+    one_step = f"/api/mentorship/milestones/{step}"
+    assert (await call(env, "PATCH", one_step, "amy", {"title": "x"}))[0] == 403
+    assert (await call(env, "PATCH", one_step, "ben", {"status": "completed"}))[0] == 404
+    assert (await call(env, "PATCH", one_step, "amy", {"status": "completed"}))[0] == 200
+    assert (await call(env, "GET", goals, "amy"))[1]["data"][0]["percent"] == 100
+    env.DB.db.execute("UPDATE users SET password_hash='deleted:x' WHERE id='amy'")
+    assert env.DB.db.execute("SELECT COUNT(*) FROM mentorship_milestones").fetchone()[0] == 0
+
+
+async def test_verification_is_admin_only(env):
+    await make_mentor(env)
+    path = "/api/admin/mentors/mentor/verification"
+    body = {"status": "verified"}
+    assert (await call(env, "POST", path, "mentor", body))[0] == 401
+    assert (await call(env, "POST", path, body=body, admin=True))[0] == 200
+    seen = (await call(env, "GET", "/api/mentors/mentor"))[1]["data"]
+    assert (seen["verification"], seen["completed_sessions"]) == ("verified", 0)
+
+
+async def test_dashboard_summary(env):
+    await finished_booking(env)
+
+    data = (
+        await call(env, "GET", "/api/mentorship/summary/learner", "amy")
+    )[1]["data"]
+
+    assert data["counts"] == {"completed": 1}
+    assert data["people"][0]["completed"] == 1
+
+    other = (
+        await call(env, "GET", "/api/mentorship/summary/mentor", "ben")
+    )[1]["data"]
+
+    assert other["people"] == []
+
+async def test_calendar_slot_with_custom_length(env):
+    import datetime as dt
+
+    await make_mentor(env)
+    day = (dt.date.today() + dt.timedelta(days=30)).isoformat()
+    body = {
+        "role": "mentor",
+        "day": day,
+        "tz": "UTC",
+        "slots": [{"start_min": 600, "minutes": 45}],
+    }
+
+    path = "/api/mentorship/slots"
+    bad = {**body, "slots": [{"start_min": 600, "minutes": 0}]}
+
+    assert (await call(env, "PUT", path, "mentor", bad))[0] == 400
+    assert (await call(env, "PUT", path, "mentor", body))[0] == 200
+
+    start = (await call(env, "GET", path + "?role=mentor", "mentor"))[1]["data"][0]["start_ts"]
+
+    assert (await book(env, "amy", start))[0] == 200
+
+    row = env.DB.db.execute(
+        "SELECT end_ts-start_ts FROM mentorship_bookings"
+    ).fetchone()
+
+    assert row[0] == 2700

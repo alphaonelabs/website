@@ -73,23 +73,56 @@ async function directory() {
   });
 }
 
+async function loadReviews(id, offset = 0) {
+  const box = $('reviews');
+  try {
+    const d = await api(`/api/mentors/${encodeURIComponent(id)}/reviews?offset=${offset}`);
+    const s = d.summary;
+    const stars = n => `<span style="color:var(--gold)" aria-label="${n} out of 5">${'★'.repeat(n)}${'☆'.repeat(5 - n)}</span>`;
+
+    if (!offset) box.innerHTML = !s.count ? empty('No reviews yet.') : `
+      <p><b style="font-size:2.5rem">${s.average.toFixed(1)}</b> from ${s.count} review${s.count === 1 ? '' : 's'}</p>
+      ${[5, 4, 3, 2, 1].map(n => `<div style="display:flex;gap:.5rem;align-items:center">${n}★
+        <progress max="${s.count}" value="${s.distribution[n]}" style="flex:1;accent-color:var(--gold)"></progress>${s.distribution[n]}</div>`).join('')}
+      <div id="items"></div>`;
+
+    if (!s.count) return;
+
+    $('items').insertAdjacentHTML('beforeend', d.reviews.map(r => `<div class="mc"><b>${h(r.reviewer_name)}</b> ${stars(r.rating)}
+      ${r.edited ? '<span class="muted">edited</span>' : ''}<p>${h(r.review)}</p></div>`).join(''));
+
+    $('more')?.remove();
+
+    if (d.has_more) {
+      box.insertAdjacentHTML('beforeend', '<button id="more" class="mb alt">Load more</button>');
+      $('more').onclick = () => loadReviews(id, offset + d.reviews.length);
+    }
+  } catch (e) {
+    box.textContent = e.message;
+  }
+}
+
 async function detail(id) {
   const m = await api('/api/mentors/' + encodeURIComponent(id));
   $('view').innerHTML = `<p><a href="/mentors">Back to all mentors</a></p><article class="mc">${card(m)}
     ${m.links.map(l => `<p><a href="${h(l)}" rel="noopener noreferrer" target="_blank">${h(l)}</a></p>`).join('')}
     </article>
     <h2>Book Session</h2><div id="book" class="mc">Loading times…</div>
-    <h2>Reviews</h2>${m.reviews.map(r => `<div class="mc"><b>${h(r.rating)} out of 5</b><p>${h(r.comment)}</p></div>`).join('')
-      || empty('No reviews yet.')}`;
+    <h2>Ratings and reviews</h2><div id="reviews" class="mc">Loading…</div>`;
   const loadSlots = async () => {
     const old = $('bf') ? Object.fromEntries(new FormData($('bf'))) : {};
     const fresh = await api('/api/mentors/' + encodeURIComponent(id));
     const slots = await api(`/api/mentors/${encodeURIComponent(id)}/slots`);
+    const prefs = token ? await api('/api/mentorship/slots?role=learner') : [];
+    const match = s => prefs.some(p =>
+    s.start_ts < p.start_ts + p.minutes * 60 &&
+    s.end_ts > p.start_ts
+    );
     Object.assign(m, fresh); // only after both requests succeed
     if (!slots.length) { $('book').textContent = 'No open times in the next 14 days.'; return; }
     $('book').innerHTML = `<form id="bf">
       <label>Time (${h(zone)})<select class="mi" name="start_ts">
-        ${slots.map(s => `<option value="${s.start_ts}">${h(when(s.start_ts))} (${(s.end_ts - s.start_ts) / 60} min)</option>`).join('')}
+        ${slots.map(s => `<option value="${s.start_ts}">${h(when(s.start_ts))} (${(s.end_ts - s.start_ts) / 60} min)${match(s) ? ' ★ matches your times' : ''}</option>`).join('')}
       </select></label>
       <label>Topic<input class="mi" name="topic" maxlength="200" required></label>
       <label>Learning objectives<textarea class="mi" name="objectives" maxlength="2000" required></textarea></label>
@@ -100,6 +133,12 @@ async function detail(id) {
          if (name !== 'start_ts' || [...field.options].some(o => o.value === value)) field.value = value;
       }
     onSubmit($('bf'), async d => {
+      const s = slots.find(x => x.start_ts === Number(d.start_ts));
+      if (!s) throw new Error('Selected time is no longer available. Please reload.');
+      if (!confirm(
+        `Request ${when(s.start_ts)} (${zone}), ${(s.end_ts - s.start_ts) / 60} minutes, ${money(m.price_cents)}?`
+      )) return;
+
       try {
         await api('/api/mentorship/bookings', 'POST', {
           ...d,
@@ -114,6 +153,7 @@ async function detail(id) {
     });
   };
   await loadSlots();
+  loadReviews(id);
 }
 
 const id = new URLSearchParams(location.search).get('id');

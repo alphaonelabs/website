@@ -1,0 +1,128 @@
+<style>
+  .jump{display:flex;flex-wrap:wrap;gap:1rem;margin:.75rem 0;font-weight:700}
+  .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(8.5rem,1fr));gap:.75rem}
+  .tile{border:1px solid var(--line);border-top:4px solid var(--gold);border-radius:6px;padding:.75rem}
+  .tile b{display:block;font-size:2rem;line-height:1.1}
+  .mw progress{width:100%;height:.6rem;accent-color:var(--gold)}
+  .step{border-top:1px solid var(--line);padding:.75rem 0;width:100%}
+  .row{display:flex;flex-wrap:wrap;gap:.25rem;align-items:center}
+</style>
+<script>
+const G = '/api/mentorship/goals', M = '/api/mentorship/milestones';
+let focus_ = '';
+const label = s => s.replace(/_/g, ' ');
+const stars = n => `<span style="color:var(--gold)" aria-label="${n} out of 5">${'★'.repeat(n)}${'☆'.repeat(5 - n)}</span>`;
+const act = (text, url, method, body, alt = true) =>
+  `<button type="button" class="mb ${alt ? 'alt' : ''}" data-url="${h(url)}" data-method="${method}" data-body="${h(JSON.stringify(body || null))}">${text}</button>`;
+const field = (name, text, value = '', type = 'text', extra = '') =>
+  `<label>${text}<input class="mi" type="${type}" name="${name}" value="${h(value)}" ${extra}></label>`;
+const pick = (values, now) => `<label>Status<select class="mi" name="status">${values.map(v =>
+  `<option value="${v}" ${v === now ? 'selected' : ''}>${label(v)}</option>`).join('')}</select></label>`;
+const itemFields = (x = {}) => field('title', 'Title', x.title, 'text', 'required maxlength="200"')
+  + field('description', 'Description', x.description, 'text', 'maxlength="2000"')
+  + field('target_date', 'Target date', x.target_date, 'date');
+const form = (url, method, inner, button = 'Save') =>
+  `<form data-url="${h(url)}" data-method="${method}">${inner}<button class="mb">${button}</button></form>`;
+const due = x => !x.target_date ? '' : `<span class="muted">Due ${h(x.target_date)}${
+  x.status !== 'completed' && x.target_date < new Date().toLocaleDateString('sv-SE') ? ' (overdue)' : ''}</span>`;
+
+function moves(items, i, url, extra = {}) {
+  return [-1, 1].filter(d => items[i + d]).map(d => {
+    const ids = items.map(x => x.id);
+    [ids[i], ids[i + d]] = [ids[i + d], ids[i]];
+    return act(d < 0 ? 'Move up' : 'Move down', url, 'PUT', {...extra, ids});
+  }).join('');
+}
+
+async function summary() {
+  const s = await api('/api/mentorship/summary/' + role), c = s.counts, mentor = role === 'mentor';
+  const tiles = [['Pending requests', c.pending], ['Upcoming sessions', c.confirmed],
+    ['Completed sessions', c.completed], ['Cancelled', c.cancelled],
+    [mentor ? 'Average rating' : 'Rating from mentors', s.rating || '—'], ['Feedback received', s.reviews]];
+  $('stats').innerHTML = `<div class="tiles">${tiles.map(([t, v]) =>
+    `<div class="tile"><b>${h(v || 0)}</b>${t}</div>`).join('')}</div>`;
+  $('people').innerHTML = `<h2>${mentor ? 'My learners' : 'My mentors'}</h2>` + (s.people.length
+    ? `<div class="grid-cards">${s.people.map(p => `<article class="mc">${who(p, p.verified ? badge('confirmed').replace('>confirmed<', '>Verified<') : '')}
+      ${mentor ? '' : `<p>${h(p.expertise)}</p><p>★ ${h(p.rating || '—')} · ${h(p.completed)} sessions mentored</p>
+      <a href="/mentors?id=${h(p.id)}">View profile</a>`}
+      <p class="muted">${h(p.shared)} completed with you</p>
+      <button type="button" class="mb" data-person="${h(p.id)}">View details</button>
+      </article>`).join('')}</div>`    
+    : empty('No one yet.'));
+  return s.people;
+}
+
+async function goals() {
+  const mentor = role === 'mentor';
+  const [all, people] = await Promise.all([api(G), mentor ? summary() : []]);
+  const mine = all.filter(g => g.role === role && (!focus_ || (mentor ? g.learner_id : g.mentor_id) === focus_));
+  const step = (g, m, i) => `<div class="step">${badge(label(m.status))} <b>${h(m.title)}</b> ${due(m)}
+    <p>${h(m.description)}</p>${m.note ? `<p class="muted">Progress note: ${h(m.note)}</p>` : ''}
+    ${m.confirm_requested ? '<p><b>Confirmation requested</b></p>' : ''}
+    <details><summary>Update</summary>${form(`${M}/${m.id}`, 'PATCH', (mentor ? itemFields(m)
+      : field('note', 'Progress note', m.note, 'text', 'maxlength="2000"'))
+      + pick(['not_started', 'in_progress', 'completed'], m.status))}
+      <div class="row">${mentor
+        ? moves(g.milestones, i, `${G}/${g.id}/order`) + act('Delete', `${M}/${m.id}`, 'DELETE')
+          + (m.confirm_requested ? act('Confirm completed', `${M}/${m.id}`, 'PATCH', {status: 'completed'}, false) : '')
+        : m.status !== 'completed' ? act('Request confirmation', `${M}/${m.id}`, 'PATCH', {confirm_requested: true}) : ''}</div></details></div>`;
+  const card = g => {
+    const same = mine.filter(x => x.learner_id === g.learner_id);
+    return `<article class="mc">${badge(label(g.status))}<h2>${h(g.title)}</h2>
+      <p class="muted">${mentor ? 'For ' + h(g.learner_name) : 'From ' + h(g.mentor_name)}</p>
+      <p>${h(g.description)}</p>${due(g)}
+      <progress max="100" value="${g.percent}" aria-label="Goal progress"></progress>
+      <p><b>${g.percent}%</b> · ${g.completed} of ${g.total} milestones</p>
+      ${g.milestones.map((m, i) => step(g, m, i)).join('')}
+      ${mentor ? `<details><summary>Add milestone</summary>${form(`${G}/${g.id}/milestones`, 'POST', itemFields(), 'Add')}</details>
+      <details><summary>Edit goal</summary>${form(`${G}/${g.id}`, 'PATCH', itemFields(g)
+        + pick(['not_started', 'in_progress', 'completed', 'paused'], g.status))}
+        <div class="row">${moves(same, same.indexOf(g), `${G}/order`, {learner_id: g.learner_id})}
+        ${act('Delete goal', `${G}/${g.id}`, 'DELETE')}</div></details>` : ''}</article>`;
+  };
+  const create = mentor && people.length ? `<details class="mc"><summary>New goal</summary>${form(G, 'POST',
+    `<label>Learner<select class="mi" name="learner_id">${people.map(p =>
+      `<option value="${h(p.id)}">${h(p.name)}</option>`).join('')}</select></label>` + itemFields(), 'Create goal')}</details>` : '';
+  const group = (title, items) => `<h2>${title} (${items.length})</h2>${items.length
+    ? `<div class="grid-cards">${items.map(card).join('')}</div>` : empty('No goals here.')}`;
+  $('goals').innerHTML = create + group('Active goals', mine.filter(g => g.status !== 'completed'))
+    + group('Completed goals', mine.filter(g => g.status === 'completed'));
+}
+
+async function feedback() {
+  const rows = (await api('/api/mentorship/feedback')).filter(r => r.role === role);
+  const mentor = role === 'mentor';
+  $('feedback').innerHTML = '<h2>Session feedback</h2>' + (rows.map(r => {
+    const own = mentor ? r.feedback : r.review, got = mentor ? r.review : r.feedback;
+    const url = `/api/mentorship/bookings/${r.booking_id}/${mentor ? 'feedback' : 'review'}`;
+    return `<article class="mc"><b>${h(r.other_name)}</b> · ${h(when(r.start_ts))}
+      <p>${got ? `${mentor ? 'Their review' : 'Private feedback for you'}: ${stars(got.rating)}<br>${h(got.comment)}`
+        : '<span class="muted">Nothing received yet.</span>'}</p>
+      <details><summary>${own ? 'Edit' : 'Write'} ${mentor ? 'private learner feedback' : 'your public review'}</summary>
+      ${form(url, own ? 'PUT' : 'POST', `<label>Rating<select class="mi" name="rating" required>
+        <option value="">Choose</option>${[5, 4, 3, 2, 1].map(n =>
+        `<option value="${n}" ${own?.rating === n ? 'selected' : ''}>${n} stars</option>`).join('')}</select></label>
+        <label>Comment<textarea class="mi" name="comment" maxlength="2000" required>${h(own?.comment)}</textarea></label>`)}
+      ${own ? act('Delete', url, 'DELETE') : ''}</details></article>`;
+  }).join('') || empty('Feedback opens after a session is completed.'));
+}
+
+async function change(url, method, body) {
+  await api(url, method, body);
+  say('Saved.');
+  await Promise.all(url.includes('/bookings/') ? [feedback(), summary()] : [goals()]);
+}
+for (const id of ['goals', 'feedback']) {
+  $(id).addEventListener('submit', e => {
+    e.preventDefault();
+    const body = Object.fromEntries(new FormData(e.target));
+    if (body.rating) body.rating = Number(body.rating);
+    guard(e.submitter, () => change(e.target.dataset.url, e.target.dataset.method, body));
+  });
+  $(id).addEventListener('click', e => {
+    const b = e.target.closest('button[data-url]');
+    if (!b || (b.dataset.method === 'DELETE' && !confirm('Delete this? It cannot be undone.'))) return;
+    guard(b, () => change(b.dataset.url, b.dataset.method, JSON.parse(b.dataset.body) || undefined));
+  });
+}
+</script>
