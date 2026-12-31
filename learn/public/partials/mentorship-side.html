@@ -51,11 +51,17 @@ function draw() {
       <div id="rows">${(drafts[day] || saved.filter(s => s.day === day)).map(slotRow).join('')}</div>
       <button type="button" class="mb alt" data-add>Add time slot</button><button class="mb">Save day</button></form>` : empty('Select a date to add times.')}`;
 
-  if (day) onSubmit($('day'), async () => {
-    const slots = readRows().map(s => ({...s, minutes: Number(s.minutes)}));
-    await api('/api/mentorship/slots', 'PUT', {role, day, tz: dayZone, slots});
-    delete drafts[day];
-    await calendar();
+    if (day) onSubmit($('day'), async () => {
+    const saving = day;            // the selection can change while we wait
+    const rows = readRows();
+    const sent = JSON.stringify(rows);
+    const slots = rows.map(s => ({...s, minutes: Number(s.minutes)}));
+    await api('/api/mentorship/slots', 'PUT', {role, day: saving, tz: dayZone, slots});
+    const latest = await api('/api/mentorship/slots?role=' + role);
+    keep();                        // capture the form on screen now
+    if (JSON.stringify(drafts[saving]) === sent) delete drafts[saving];
+    saved = latest;
+    draw();
     say('Availability saved.');
   });
 }

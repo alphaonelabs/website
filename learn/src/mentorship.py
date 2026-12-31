@@ -58,7 +58,10 @@ def cross_site(req):
     if site:
         return site.lower() not in ("same-origin", "none")
     origin = req.headers.get("Origin")
-    return bool(origin) and urlparse(origin).netloc != urlparse(req.url).netloc
+    if not origin:
+        return False
+    a, b = urlparse(origin), urlparse(req.url)
+    return (a.scheme, a.netloc) != (b.scheme, b.netloc)
 
 async def one(env, sql, *args):
     return await env.DB.prepare(sql).bind(*args).first()

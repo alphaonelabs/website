@@ -565,3 +565,35 @@ async def test_nonexistent_local_time_is_rejected(env, monkeypatch):
     body = {"role": "mentor", "day": "2027-03-14", "tz": "America/New_York",
             "slots": [{"start_min": 150, "minutes": 30}]}
     assert (await call(env, "PUT", "/api/mentorship/slots", "mentor", body))[0] == 400
+
+def test_origin_fallback_compares_scheme():
+    import mentorship
+
+    def req(origin):
+        return SimpleNamespace(url="https://example.com/x", headers={"Origin": origin})
+
+    assert mentorship.cross_site(req("http://example.com"))
+    assert mentorship.cross_site(req("https://other.com"))
+    assert not mentorship.cross_site(req("https://example.com"))
+
+
+async def test_review_edit_and_delete_permissions(env):
+    start = (await make_mentor(env))[0]
+    bid = (await book(env, "amy", start))[1]["data"]["id"]
+    base = f"{BOOKINGS}/{bid}"
+    good = {"rating": 4, "comment": "Good"}
+    assert (await call(env, "PUT", f"{base}/review", "amy", good))[0] == 409
+    await action(env, bid, "accept", "mentor")
+    env.DB.db.execute("UPDATE mentorship_bookings SET start_ts=1, end_ts=3601")
+    await action(env, bid, "complete", "mentor")
+    assert (await call(env, "POST", f"{base}/review", "amy", good))[0] == 200
+    assert (await call(env, "POST", f"{base}/feedback", "mentor", good))[0] == 200
+    for method in ("PUT", "DELETE"):
+        assert (await call(env, method, f"{base}/review", "ben", good))[0] == 404
+        assert (await call(env, method, f"{base}/review", "mentor", good))[0] == 403
+    assert (await call(env, "PUT", f"{base}/review", "amy", good))[0] == 200
+    assert (await call(env, "DELETE", f"{base}/review", "amy"))[0] == 200
+    assert (await call(env, "DELETE", f"{base}/review", "amy"))[0] == 404
+    env.DB.db.execute("UPDATE users SET password_hash='deleted:x' WHERE id='amy'")
+    assert env.DB.db.execute(
+        "SELECT COUNT(*) FROM mentorship_learner_feedback").fetchone()[0] == 0
