@@ -6,6 +6,7 @@ from js import Response, Headers, URL, fetch, crypto
 import json
 from datetime import datetime, timedelta
 import uuid
+import hmac
 
 
 GITHUB_AUTHORIZE_URL = 'https://github.com/login/oauth/authorize'
@@ -38,6 +39,10 @@ async def handle_auth(env):
     
     headers = Headers.new()
     headers.set('Location', redirect_url)
+    headers.set(
+        'Set-Cookie',
+        f'oauth_state={state}; HttpOnly; Secure; SameSite=Lax; Max-Age=600; Path=/'
+    )
     return Response.new(None, status=302, headers=headers)
 
 
@@ -48,6 +53,19 @@ async def handle_auth_callback(request, env):
     
     if not code:
         return Response.new('Authorization failed: No code provided', status=400)
+
+    state = url.searchParams.get('state')
+    cookie_header = request.headers.get('Cookie') or ''
+    cookies = {}
+    for cookie in cookie_header.split(';'):
+        if '=' in cookie:
+            key, value = cookie.strip().split('=', 1)
+            cookies[key] = value
+    expected_state = cookies.get('oauth_state')
+
+    if not state or not expected_state or not hmac.compare_digest(state, expected_state):
+        return Response.new('Authorization failed: Invalid state parameter', status=403)
+
     if not getattr(env, 'GITHUB_CLIENT_ID', None) or not getattr(env, 'GITHUB_CLIENT_SECRET', None):
         return _not_configured()
     
