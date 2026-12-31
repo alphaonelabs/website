@@ -77,6 +77,14 @@ class TestSimpleMovingAverage:
         sma = simple_moving_average(values, 5)
         assert all(v is None for v in sma)
 
+    def test_zero_window_raises(self):
+        with pytest.raises(ValueError):
+            simple_moving_average([1.0, 2.0, 3.0], 0)
+
+    def test_negative_window_raises(self):
+        with pytest.raises(ValueError):
+            simple_moving_average([1.0, 2.0, 3.0], -3)
+
 
 class TestExponentialMovingAverage:
     def test_length_preserved(self):
