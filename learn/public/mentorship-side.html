@@ -23,6 +23,7 @@ function slotRow(s = {start_min: 540, minutes: ''}) {
     <button type="button" class="mb alt" data-remove>Remove</button></div>`;
 }
 function draw() {
+  const dayZone = saved.find(s => s.day === day)?.tz || zone;
   const y = month.getFullYear(), m = month.getMonth(), today = iso(new Date());
   const last = iso(new Date(Date.now() + 90 * 864e5));
   const cells = [...Array((new Date(y, m, 1).getDay() + 6) % 7)].map(() => '<span></span>');

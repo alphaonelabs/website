@@ -48,6 +48,10 @@ async def save(env, uid, body):
             raise Bad("Slots must not overlap or run past midnight")
         end = start + minutes
         clean.append((start, minutes))
+    for start, _ in clean:
+        local = dt.datetime.combine(day, dt.time(start // 60, start % 60))
+        if wall(epoch(local, tz), tz) != local:
+            raise Bad("That time does not exist on this date because the clocks change")
     q = env.DB.prepare
     await env.DB.batch(
         [q("DELETE FROM mentorship_date_slots WHERE user_id=? AND role=? AND day=?")

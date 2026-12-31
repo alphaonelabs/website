@@ -1,7 +1,7 @@
 import datetime as dt
 import re
 
-from mentorship import LIVE, Bad, one, many, run, enc, dec, text, require_live
+from mentorship import LIVE, Bad, one, many, run, enc, dec, text, require_live,cross_site
 
 GOAL = ("not_started", "in_progress", "completed", "paused")
 STEP = ("not_started", "in_progress", "completed")
@@ -31,7 +31,13 @@ async def update(env, table, row_id, values):
     if not values:
         raise Bad("Nothing to update")
     sets = ",".join(f"{k}=?" for k in values)  # keys come from our own allow-list
-    await run(env, f"UPDATE {table} SET {sets} WHERE id=?", *values.values(), row_id)
+    if not await one(
+        env,
+        f"UPDATE {table} SET {sets} WHERE id=? RETURNING id",
+        *values.values(),
+        row_id
+    ):
+        raise Bad("That item no longer exists", 404)
 
 
 async def reorder(env, table, column, owner, ids):
@@ -85,6 +91,8 @@ async def route(w, req, env, path, method):
         return None
     if admin and not w._is_basic_auth_valid(req, env):
         return w._unauthorized_basic()
+    if admin and method != "GET" and cross_site(req):
+        raise Bad("Cross-site request blocked", 403)
     body = {}
     if method in ("POST", "PUT", "PATCH"):
         body, bad = await w.parse_json_object(req)
@@ -115,13 +123,14 @@ async def route(w, req, env, path, method):
             v = await clean(w, env, body, GOAL, True)
             row = await one(env,
                 "INSERT INTO mentorship_goals (id,mentor_id,learner_id,title,description,"
-                "target_date,position) SELECT ?,?,?,?,?,?,"
+                "target_date,status,position) SELECT ?,?,?,?,?,?,?,"
                 "(SELECT COUNT(*) FROM mentorship_goals WHERE mentor_id=? AND learner_id=?)"
                 " WHERE EXISTS (SELECT 1 FROM mentorship_bookings WHERE mentor_id=?"
                 " AND learner_id=? AND status IN ('confirmed','completed'))"
                 f" AND {LIVE} AND {LIVE} RETURNING id",
                 w.new_id(), uid, learner, v["title"], v.get("description", ""),
-                v.get("target_date", ""), uid, learner, uid, learner, uid, learner)
+                v.get("target_date", ""), v.get("status", "not_started"),
+                uid, learner, uid, learner, uid, learner)
             if not row:
                 raise Bad("You can only set goals for your own learners", 403)
             return w.ok({"id": row.id})
@@ -155,11 +164,11 @@ async def route(w, req, env, path, method):
         v = await clean(w, env, body, STEP, True)
         row = await one(env,
             "INSERT INTO mentorship_milestones (id,goal_id,title,description,target_date,"
-            "position) SELECT ?,id,?,?,?,"
+            "status,note,position) SELECT ?,id,?,?,?,?,?,"
             "(SELECT COUNT(*) FROM mentorship_milestones WHERE goal_id=?)"
             " FROM mentorship_goals WHERE id=? AND mentor_id=? RETURNING id",
             w.new_id(), v["title"], v.get("description", ""), v.get("target_date", ""),
-            item, item, uid)
+            v.get("status", "not_started"), v.get("note", ""), item, item, uid)
         if not row:
             raise Bad("Goal not found", 404)
         return w.ok({"id": row.id})

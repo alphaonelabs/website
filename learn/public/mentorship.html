@@ -142,8 +142,8 @@ async function send(id, action, body) {
     if (!body) await load();
     throw e;
   }
-
   await load();
+  await Promise.all([summary(), feedback(), focus_ ? open_(focus_) : goals()]);
 }
 
 $('list').onclick = e => {
@@ -340,11 +340,17 @@ $('people').onclick = e => {
   const b = e.target.closest('[data-person]');
   if (b) guard(b, () => open_(b.dataset.person));
 };
+let selection = 0;
 async function open_(id) {
-  focus_ = id;
+  const current = ++selection;
   const mentor = role === 'mentor';
+
   const [notes, times] = await Promise.all([api('/api/mentorship/feedback'),
     mentor ? api('/api/mentorship/preferences/' + id) : []]);
+
+  if (current !== selection) return;
+  focus_ = id;
+
   $('detail').innerHTML = (mentor ? `<div class="mc"><b>Preferred times</b>${times.map(t =>
       `<p>${h(when(t.start_ts))} · ${t.minutes} min</p>`).join('') || '<p class="muted">None added.</p>'}</div>` : '')
     + notes.filter(n => n.role === role && n.other_id === id).map(n => {
@@ -353,12 +359,13 @@ async function open_(id) {
         <p>Received: ${got ? stars(got.rating) + ' ' + h(got.comment) : 'none'}</p>
         <p>Given: ${own ? stars(own.rating) + ' ' + h(own.comment) : 'none'}</p></div>`;
     }).join('');
+
   await goals();
 }
+
 if (!token) location.href = '/login';
 else guard(null, async () => {
   await Promise.all([profile(), calendar(), load(), summary(), goals(), feedback()]);
 });
-
 </script>
 {% endblock %}

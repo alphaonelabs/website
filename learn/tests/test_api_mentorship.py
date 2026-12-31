@@ -524,3 +524,44 @@ async def test_calendar_slot_with_custom_length(env):
     ).fetchone()
 
     assert row[0] == 2700
+
+async def test_feedback_permissions(env):
+    start = (await make_mentor(env))[0]
+    bid = (await book(env, "amy", start))[1]["data"]["id"]
+    path = f"{BOOKINGS}/{bid}/feedback"
+    good = {"rating": 4, "comment": "Good"}
+    assert (await call(env, "POST", path, "mentor", good))[0] == 409
+    await action(env, bid, "accept", "mentor")
+    env.DB.db.execute("UPDATE mentorship_bookings SET start_ts=1, end_ts=3601")
+    await action(env, bid, "complete", "mentor")
+    assert (await call(env, "POST", path, "mentor", good))[0] == 200
+    for method in ("POST", "PUT", "DELETE"):
+        assert (await call(env, method, path, "ben", good))[0] == 404
+    for method in ("PUT", "DELETE"):
+        assert (await call(env, method, path, "amy", good))[0] == 403
+    seen = (await call(env, "GET", "/api/mentorship/feedback", "amy"))[1]["data"]
+    assert seen[0]["feedback"]["comment"] == "Good"
+    public = (await call(env, "GET", "/api/mentors/mentor/reviews"))[1]["data"]
+    assert public["reviews"] == []
+    env.DB.db.execute("UPDATE users SET password_hash='deleted:x' WHERE id='mentor'")
+    row = env.DB.db.execute("SELECT comment FROM mentorship_learner_feedback").fetchone()
+    assert row[0] == ""
+
+
+async def test_cross_site_admin_post_is_blocked(env):
+    await call(env, "POST", "/api/mentors/apply", "mentor", APPLICATION)
+    req = MockRequest(
+        method="POST", url="http://localhost/api/admin/mentors/mentor/approve",
+        headers={"Authorization": "Basic " + base64.b64encode(b"admin:pw").decode(),
+                 "Sec-Fetch-Site": "cross-site"})
+    assert (await worker._dispatch(req, env)).status == 403
+
+
+async def test_nonexistent_local_time_is_rejected(env, monkeypatch):
+    import mentorship_slots
+    await make_mentor(env)
+    monkeypatch.setattr(mentorship_slots, "time",
+                        SimpleNamespace(time=lambda: 1798761600))  # 1 Jan 2027
+    body = {"role": "mentor", "day": "2027-03-14", "tz": "America/New_York",
+            "slots": [{"start_min": 150, "minutes": 30}]}
+    assert (await call(env, "PUT", "/api/mentorship/slots", "mentor", body))[0] == 400
