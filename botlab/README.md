@@ -17,14 +17,24 @@ A browser-based virtual robotics simulation environment for building, configurin
 
 ## 🛠️ Getting Started
 
-No build tools or server required — just open the files directly in your browser.
+The simulator pages can be opened directly. The landing page loads generated files, so rebuild those files after changing their source.
 
 1. **Clone the repository:**
    ```bash
-   git clone https://github.com/alphaonelabs/alphaonelabs-virtual-robotics-playground.git
+   git clone https://github.com/alphaonelabs/website.git
+   cd website/botlab
    ```
-2. Open `index.html` in any modern web browser to view the landing page.
-3. Click **Enter System** to launch the interactive playground (`home.html`).
+2. `landing.jsx` is the landing-page source. `landing.js` is generated from it. `tailwind.css` is generated from `index.html`, `landing.jsx`, `tailwind.input.css`, and `tailwind.config.js`.
+3. From `website/botlab`, rebuild the generated assets before previewing the landing page:
+   ```bash
+   npm ci
+   npm run build
+   npm run check
+   ```
+4. Open `index.html`, or serve this folder and visit the landing page, so the browser loads the newly generated `landing.js` and `tailwind.css`.
+5. Click **Enter System** to launch the interactive playground (`home.html`).
+
+Do not preview `index.html` after editing `index.html`, `landing.jsx`, `tailwind.input.css`, or `tailwind.config.js` until you have run `npm run build`. Commit the regenerated `landing.js` and `tailwind.css` with those changes. `npm run check` fails if those generated files are stale or missing. The page does not compile those sources in the browser.
 
 ---
 
@@ -78,8 +88,8 @@ The **Parts** section shows all currently attached components, and **Blocks** di
 ## 🎨 Tech Stack
 
 - **Pure HTML5/CSS3/JavaScript** — No frameworks required for the simulator
-- **React 18** — Landing page animations (CDN)
-- **Tailwind CSS** — Utility-first styling (CDN)
+- **React 18** — Landing page animations (pinned CDN)
+- **Tailwind CSS** — Prebuilt `tailwind.css` generated from the landing-page sources
 - **GSAP 3.12** — Smooth scroll animations (CDN)
 - **Canvas API** — Real-time 2D graphics rendering
 
@@ -99,16 +109,15 @@ The **Parts** section shows all currently attached components, and **Blocks** di
 ## 🗂️ Project Structure
 
 ```
-alphaonelabs-virtual-robotics-playground/
-├── index.html              # Landing page with animations
+botlab/
+├── index.html              # Landing page
 ├── home.html               # Main robotics simulator
+├── landing.jsx             # Landing-page source
+├── landing.js              # Generated landing-page script
+├── tailwind.css            # Generated landing-page styles
 ├── README.md               # This file
 ├── CONTRIBUTING.md         # Contribution guidelines
-├── LICENSE                 # MIT License
-└── .github/
-    └── workflows/
-        ├── deploy.yml      # GitHub Pages deployment
-        └── pr-check.yml    # PR validation
+└── LICENSE                 # MIT License
 ```
 
 ---
@@ -123,7 +132,7 @@ Contributions, bug reports, and feature requests are welcome!
 4. Push to your fork: `git push origin feature/your-feature-name`
 5. Open a **Pull Request** against `main`
 
-Please read [CONTRIBUTING.md](CONTRIBUTING.md) for detailed guidelines and open an [issue](https://github.com/alphaonelabs/alphaonelabs-virtual-robotics-playground/issues) first to discuss major changes before starting work.
+Please read [CONTRIBUTING.md](CONTRIBUTING.md) for detailed guidelines and open an [issue](https://github.com/alphaonelabs/website/issues) first to discuss major changes before starting work.
 
 ---
 
