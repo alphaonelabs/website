@@ -143,6 +143,30 @@
       .dark #left-panel { border-bottom-color: #121212; }
     }
 
+    #values { flex-shrink: 0; }
+    #values-toggle { min-height: 44px; }
+    #values-toggle[aria-expanded=true] .fa-chevron-down { transform: rotate(180deg); }
+    #values input {
+      display: block; width: 100%; min-width: 0; margin-top: 4px; padding: 8px 5px;
+      font-size: 1rem; font-weight: normal; border: 1px solid; border-radius: 8px;
+      background: transparent; appearance: textfield;
+    }
+    #values input::-webkit-inner-spin-button { appearance: none; }
+    #values button:disabled { opacity: .55; cursor: default; }
+    #values :focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
+    #values-scroll { overflow: auto; max-height: min(36vh, 22rem); font-variant-numeric: tabular-nums; }
+    #values thead { position: sticky; top: 0; }
+    #values :is(th, td) { padding: 9px 10px; border-bottom-width: 1px; }
+    #values thead th { max-width: 12rem; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; border-top: 3px solid transparent; }
+    #values tbody tr { cursor: pointer; scroll-margin-top: 3rem; }
+    #values tbody tr.active { background: #fbf8ee; }
+    .dark #values tbody tr.active { background: #3a3117; }
+    #values-markers { position: absolute; inset: 0; pointer-events: none; }
+    @media (max-width: 1023px) {
+      #values { order: 1; }
+      #values-scroll { max-height: 28vh; }
+    }
+
     /* Examples 3×3 grid — clean, no colour */
     .ex-btn {
       display: flex; flex-direction: column; align-items: center; justify-content: center;
@@ -266,6 +290,38 @@
           <!-- populated by JS -->
         </div>
 
+        <section id="values" class="text-sm text-gray-800 dark:text-gray-100">
+          <button type="button" id="values-toggle" class="panel-section-header w-full pb-3"
+                  aria-expanded="false" aria-controls="values-panel">
+            <span><i class="fas fa-table mr-2" aria-hidden="true"></i>Table of Values</span>
+            <i class="fas fa-chevron-down" aria-hidden="true"></i>
+          </button>
+          <div id="values-panel" class="px-4 pb-3" hidden>
+            <div class="grid grid-cols-3 gap-2 text-xs font-semibold">
+              <label for="values-start">Start
+                <input id="values-start" type="number" step="any" value="-5" aria-describedby="values-message">
+              </label>
+              <label for="values-end">End
+                <input id="values-end" type="number" step="any" value="5" aria-describedby="values-message">
+              </label>
+              <label for="values-step">Step
+                <input id="values-step" type="number" step="any" value="1" aria-describedby="values-message">
+              </label>
+            </div>
+            <div class="grid grid-cols-2 gap-2 my-2">
+              <button type="button" class="ex-btn" id="values-reset">Reset range</button>
+              <button type="button" class="ex-btn" id="values-export" disabled>Export CSV</button>
+            </div>
+            <p id="values-message" class="text-xs" role="status"></p>
+            <div id="values-scroll" hidden>
+              <table class="w-full text-right" aria-label="Table of values">
+                <thead class="bg-gray-100 dark:bg-gray-700"><tr></tr></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
         <div class="panel-section-header">
           <span class="text-gray-600 dark:text-gray-300">Examples</span>
         </div>
@@ -357,12 +413,13 @@
           <span id="error-text"></span>
         </div>
 
-        <div class="rounded-2xl bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 shadow-md overflow-hidden flex-1" style="min-height:460px; height: calc(100vh - 70px - 120px);">
+        <div class="relative rounded-2xl bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 shadow-md overflow-hidden flex-1" style="min-height:460px; height: calc(100vh - 70px - 120px);">
           <canvas id="graph-canvas"
             role="img"
             aria-label="Interactive graph of mathematical functions. Use mouse wheel to zoom, drag to pan."
             tabindex="0"
           ></canvas>
+          <canvas id="values-markers" aria-hidden="true"></canvas>
         </div>
 
         <div class="flex items-center justify-between text-xs text-gray-400 dark:text-gray-500 px-1">
@@ -401,6 +458,7 @@
 {% block scripts %}
 <!-- math.js -->
 <script src="https://cdnjs.cloudflare.com/ajax/libs/mathjs/13.0.0/math.min.js"></script>
+<script src="/js/calculator-table.js"></script>
 <script>
 'use strict';
 
@@ -415,7 +473,6 @@ const PALETTE = [
 let equations    = [];   // { id, raw, exprs[], color, enabled, fns[], errors[] }
 let nextId       = 0;
 let nextColorIdx = 0;
-let debounceTimer= null;
 
 // View
 let V = { xMin:-10, xMax:10, yMin:-7, yMax:7 };
@@ -460,6 +517,7 @@ function resizeCanvas() {
   canvas.style.height = c.clientHeight + 'px';
   ctx.setTransform(1,0,0,1,0,0);
   ctx.scale(dpr, dpr);
+  valuesTable.resize();
   fitAspect(c.clientWidth, c.clientHeight);
   draw();
 }
@@ -491,6 +549,177 @@ function toMath(px, py) {
   };
 }
 
+function setupValuesTable() {
+  const toggle = document.getElementById('values-toggle');
+  const panel = document.getElementById('values-panel');
+  const inputs = [...panel.querySelectorAll('input')];
+  const message = document.getElementById('values-message');
+  const download = document.getElementById('values-export');
+  const scroll = document.getElementById('values-scroll');
+  const head = scroll.querySelector('thead tr');
+  const body = scroll.querySelector('tbody');
+  const markers = document.getElementById('values-markers');
+  const pen = markers.getContext('2d');
+  let columns = [], rows = [], active = null, timer;
+
+  // A transparent layer keeps transient points out of PNGs and avoids
+  // re-evaluating every curve as the pointer crosses rows.
+  function highlight(row) {
+    if (active !== row) {
+      active?.classList.remove('active');
+      active = row;
+      active?.classList.add('active');
+    }
+    pen.clearRect(0, 0, markers.width, markers.height);
+    if (!active) return;
+    const [x, ...ys] = rows[active.sectionRowIndex];
+    if (x < V.xMin || x > V.xMax) return;
+    ys.forEach((y, index) => {
+      if (y === null || y < V.yMin || y > V.yMax) return;
+      const { px, py } = toPixel(x, y);
+      pen.beginPath();
+      pen.arc(px, py, 6, 0, 2 * Math.PI);
+      pen.fillStyle = columns[index].color;
+      pen.fill();
+      pen.lineWidth = 2;
+      pen.strokeStyle = isDark() ? '#fff' : '#000';
+      pen.stroke();
+    });
+  }
+
+  function render() {
+    head.replaceChildren();
+    for (const { label, color } of [{ label: 'x' }, ...columns]) {
+      const th = document.createElement('th');
+      th.scope = 'col';
+      th.textContent = label;
+      if (color) {
+        th.style.borderTopColor = color;
+        th.title = label;
+      }
+      head.append(th);
+    }
+    const fragment = document.createDocumentFragment();
+    rows.forEach((values, index) => {
+      const tr = document.createElement('tr');
+      tr.tabIndex = index ? -1 : 0;
+      const x = document.createElement('th');
+      x.scope = 'row';
+      x.textContent = String(values[0]);
+      tr.append(x);
+      for (const y of values.slice(1)) tr.insertCell().textContent = formatTableNumber(y);
+      fragment.append(tr);
+    });
+    body.replaceChildren(fragment);
+    scroll.hidden = false;
+    scroll.scrollTop = 0;
+    download.disabled = false;
+  }
+
+  function update(delay = 0) {
+    clearTimeout(timer);
+    if (active) highlight(null);
+    download.disabled = true;
+    scroll.hidden = true;
+    if (panel.hidden) return;
+    const { xs, error, field } = tableRange(inputs.map(input => input.value));
+    inputs.forEach((input, index) => input.setAttribute('aria-invalid', String(field === index)));
+    message.textContent = error || '';
+    if (error || equations.some(eq => eq.timer)) return;
+
+    const next = tableColumns(equations);
+    if (!next.length) {
+      columns = [];
+      rows = [];
+      head.replaceChildren();
+      body.replaceChildren();
+      message.textContent = equations.some(eq => eq.enabled && eq.errors.length)
+        ? 'Check the equation errors above.' : 'Add an equation to see its table of values.';
+      return;
+    }
+    // Recolouring a curve or reopening an unchanged table needs no evaluation.
+    const sameFunctions = next.length === columns.length &&
+      next.every((col, i) => col.fn === columns[i].fn && col.label === columns[i].label);
+    if (sameFunctions && rows.length === xs.length && rows.every((row, i) => row[0] === xs[i])) {
+      columns = next;
+      columns.forEach((column, i) => { head.cells[i + 1].style.borderTopColor = column.color; });
+      scroll.hidden = false;
+      download.disabled = false;
+      return;
+    }
+    function refresh() {
+      columns = next;
+      rows = tableRows(xs, columns);
+      render();
+    }
+    if (delay) timer = setTimeout(refresh, delay);
+    else refresh();
+  }
+
+  toggle.addEventListener('click', () => {
+    panel.hidden = !panel.hidden;
+    toggle.setAttribute('aria-expanded', String(!panel.hidden));
+    update();
+  });
+  panel.addEventListener('input', () => update(120));
+  document.getElementById('values-reset').addEventListener('click', () => {
+    inputs.forEach(input => { input.value = input.defaultValue; });
+    update();
+  });
+  download.addEventListener('click', () => {
+    if (download.disabled) return;
+    const blob = new Blob([tableCSV(columns, rows)], { type: 'text/csv;charset=utf-8' });
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = 'graph-table-values.csv';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  });
+
+  body.addEventListener('pointerover', event => {
+    if (event.pointerType === 'mouse') highlight(event.target.closest('tr'));
+  });
+  body.addEventListener('pointerleave', () => {
+    highlight(body.contains(document.activeElement) ? document.activeElement : null);
+  });
+  body.addEventListener('click', event => event.target.closest('tr')?.focus());
+  body.addEventListener('focusin', event => {
+    body.querySelector('[tabindex="0"]').tabIndex = -1;
+    event.target.tabIndex = 0;
+    highlight(event.target);
+  });
+  body.addEventListener('focusout', () => highlight(null));
+  body.addEventListener('keydown', event => {
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+      event.preventDefault();
+      scroll.scrollLeft += event.key === 'ArrowLeft' ? -100 : 100;
+      return;
+    }
+    const row = event.target;
+    const targets = {
+      ArrowUp: row.previousElementSibling, ArrowDown: row.nextElementSibling,
+      Home: body.firstElementChild, End: body.lastElementChild,
+    };
+    if (!Object.hasOwn(targets, event.key)) return;
+    event.preventDefault();
+    targets[event.key]?.focus();
+  });
+
+  return {
+    update,
+    resize() {
+      markers.width = canvas.width;
+      markers.height = canvas.height;
+      markers.style.width = canvas.style.width;
+      markers.style.height = canvas.style.height;
+      pen.scale(dpr, dpr);
+    },
+    redraw() { if (active) highlight(active); },
+  };
+}
+
+const valuesTable = setupValuesTable();
+
 // drawing
 
 function isDark() { return document.documentElement.classList.contains('dark'); }
@@ -506,6 +735,7 @@ function draw() {
   if (showGrid) drawGrid(w, h, dark);
   drawAxes(w, h, dark);
   drawCurves(w, h);
+  valuesTable.redraw();
   updateInfoBar();
 }
 
@@ -778,12 +1008,19 @@ function addEquation(raw, color) {
 
 function compileEq(eq) {
   // An equation might represent multiple curves (e.g., circle = two exprs)
+  clearTimeout(eq.timer);
+  eq.timer = null;
+  eq.exprs = [];
   eq.fns    = [];
   eq.errors = [];
   for (const expr of (Array.isArray(eq.raw) ? eq.raw : [eq.raw])) {
     try {
       const fn = compileFn(expr);
-      if (fn) { fn(0); eq.fns.push(fn); } // test-call to catch syntax errors
+      if (fn) {
+        fn(0); // Test before recording the branch and its label.
+        eq.fns.push(fn);
+        eq.exprs.push(expr);
+      }
     } catch (err) {
       eq.errors.push(friendlyErr(err.message, expr));
     }
@@ -847,15 +1084,18 @@ function onRawInput(id, val) {
   // Capture whether this was a multi-part equation before overwriting
   const wasArray = Array.isArray(eq.raw);
   eq.raw = wasArray ? splitTopLevel(val).map(s => s.trim()).filter(Boolean) : val;
-  clearTimeout(debounceTimer);
-  debounceTimer = setTimeout(() => {
+  clearTimeout(eq.timer);
+  eq.timer = setTimeout(() => {
+    if (!equations.includes(eq)) return;
     compileEq(eq);
     // Update just this row's error styling in place — renderFunctionList()
     // rebuilds all inputs via innerHTML and would steal focus mid-edit.
     updateEqRowState(eq);
+    valuesTable.update();
     draw();
     showErrors();
   }, 280);
+  valuesTable.update();
 }
 
 function askClearAll() {
@@ -901,6 +1141,7 @@ function showErrors() {
 // render function list
 
 function renderFunctionList() {
+  valuesTable.update();
   const el = document.getElementById('functions-list');
   if (!el) return;
 
@@ -1034,6 +1275,7 @@ function toggleFullscreen() {
   } else {
     fsOverlay.classList.add('hidden');
     document.body.style.overflow = '';
+    draw();
   }
 }
 
