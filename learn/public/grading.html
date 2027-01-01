@@ -1,0 +1,536 @@
+{% extends "base.html" %}
+{% block title %}Grading dashboard - Alpha One Labs{% endblock %}
+{% block meta_description %}Track assessments, review submissions and grade learner work.{% endblock %}
+{% block body_class %}min-h-screen flex flex-col bg-white text-gray-900 dark:bg-black dark:text-gray-100{% endblock %}
+{% block content %}
+<main class="flex-1 w-full">
+  <div class="max-w-6xl mx-auto px-4 md:px-6 py-8">
+    <nav id="crumbs" class="flex flex-wrap items-center gap-1 text-sm text-gray-500 dark:text-gray-400 mb-4" aria-label="Breadcrumb"></nav>
+    <div id="flash" class="hidden mb-4 p-3 rounded-lg text-sm" role="status" aria-live="polite"></div>
+    <div id="view"></div>
+  </div>
+</main>
+
+<script>
+(function () {
+  const token = localStorage.getItem('edu_token');
+  const view = document.getElementById('view');
+  const crumbsEl = document.getElementById('crumbs');
+  const flashEl = document.getElementById('flash');
+  const INPUT = 'rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-900 px-3 py-2 text-sm';
+  const BTN = 'inline-flex items-center justify-center rounded-lg px-3 py-1.5 text-sm font-medium';
+  const BTN_PRIMARY = BTN + ' bg-teal-600 hover:bg-teal-700 text-white disabled:opacity-60';
+  const BTN_GHOST = BTN + ' border border-gray-300 dark:border-gray-700 hover:bg-gray-100 dark:hover:bg-gray-800 disabled:opacity-50';
+  const PANEL = 'rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800';
+  const STATES = {
+    not_started: ['Not submitted', 'bg-gray-100 text-gray-700 dark:bg-gray-700 dark:text-gray-200'],
+    pending:     ['Awaiting grading', 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300'],
+    passed:      ['Passed', 'bg-green-100 text-green-800 dark:bg-green-900/40 dark:text-green-300'],
+    failed:      ['Failed', 'bg-red-100 text-red-800 dark:bg-red-900/40 dark:text-red-300'],
+    returned:    ['Returned for revision', 'bg-purple-100 text-purple-800 dark:bg-purple-900/40 dark:text-purple-300']
+  };
+  let ui = { q: '', page: 1, state: '', kind: '', status: '' };
+  let reload = function () {};
+
+  // Every navigation bumps routeGen. Async work remembers the value it started with and
+  // does nothing if the route has changed by the time it finishes.
+  let routeGen = 0;
+  const stale = function (g) { return g !== routeGen; };
+  let overviewSeq = 0, rosterSeq = 0;
+
+  const $ = function (id) { return document.getElementById(id); };
+  const esc = function (v) {
+    return String(v === undefined || v === null ? '' : v)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  };
+  function when(s) {
+    if (!s) return '';
+    const d = new Date(String(s).replace(' ', 'T') + (/[zZ]|[+-]\d\d:?\d\d$/.test(String(s)) ? '' : 'Z'));
+    return isNaN(d.getTime()) ? String(s) : d.toLocaleString();
+  }
+  function debounce(fn, ms) {
+    let t;
+    return function (e) {
+      const g = routeGen;
+      clearTimeout(t);
+      t = setTimeout(function () { if (!stale(g)) fn(e); }, ms);
+    };
+  }
+  function slug(s) {
+    return String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'export';
+  }
+  const EXPORT_BTN = '<i class="fas fa-file-csv mr-2" aria-hidden="true"></i>Export CSV';
+
+  async function api(path, opts) {
+    opts = opts || {};
+    const headers = { Authorization: 'Bearer ' + token };
+    if (opts.body) headers['Content-Type'] = 'application/json';
+    const res = await fetch(path, Object.assign({}, opts, { headers: headers }));
+    let body = {};
+    try { body = await res.json(); } catch (e) { /* no json */ }
+    if (!res.ok) throw new Error(body.error || 'Request failed (' + res.status + ')');
+    return body;
+  }
+
+  async function download(url, name) {
+    const res = await fetch(url, { headers: { Authorization: 'Bearer ' + token } });
+    if (!res.ok) {
+      let m = 'Download failed';
+      try { m = (await res.json()).error || m; } catch (e) { /* not json */ }
+      throw new Error(m);
+    }
+    const href = URL.createObjectURL(await res.blob());
+    const a = document.createElement('a');
+    a.href = href; a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function () { URL.revokeObjectURL(href); }, 1000);
+  }
+
+  // ---------- small UI pieces ----------
+  function flash(msg, good) {
+    flashEl.textContent = msg;
+    flashEl.className = 'mb-4 p-3 rounded-lg text-sm ' + (good
+      ? 'bg-green-50 text-green-800 border border-green-200 dark:bg-green-900/30 dark:text-green-300 dark:border-green-800'
+      : 'bg-red-50 text-red-700 border border-red-200 dark:bg-red-900/30 dark:text-red-300 dark:border-red-800');
+  }
+  function clearFlash() { flashEl.className = 'hidden'; }
+
+  function setCrumbs(items) {
+    crumbsEl.innerHTML = items.map(function (c, i) {
+      const last = i === items.length - 1;
+      const label = esc(c[0]);
+      const node = (!last && c[1] !== undefined)
+        ? '<a href="/grading' + esc(c[1]) + '" data-nav="' + esc(c[1]) + '" class="hover:underline text-teal-700 dark:text-teal-300">' + label + '</a>'
+        : '<span class="' + (last ? 'font-semibold text-gray-700 dark:text-gray-200' : '') + '">' + label + '</span>';
+      return (i ? '<i class="fas fa-chevron-right text-[10px] mx-1" aria-hidden="true"></i>' : '') + node;
+    }).join('');
+  }
+
+  function chip(text, cls) {
+    return '<span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold ' + cls + '">' + esc(text) + '</span>';
+  }
+  const TEAL = 'bg-teal-50 text-teal-700 dark:bg-teal-900/30 dark:text-teal-300';
+  const GREY = 'bg-gray-100 text-gray-700 dark:bg-gray-700 dark:text-gray-200';
+  function stateChip(state) { const s = STATES[state] || STATES.not_started; return chip(s[0], s[1]); }
+
+  function statCard(label, value, icon, tone) {
+    return '<div class="' + PANEL + ' p-4"><div class="flex items-center justify-between text-xs uppercase tracking-wide text-gray-500 dark:text-gray-400">' +
+      '<span>' + esc(label) + '</span><i class="fas ' + icon + ' ' + (tone || 'text-teal-500') + '" aria-hidden="true"></i></div>' +
+      '<p class="mt-2 text-2xl font-extrabold">' + esc(value) + '</p></div>';
+  }
+  function statGrid(cards, cols) {
+    return '<div class="grid grid-cols-2 ' + (cols || 'lg:grid-cols-4') + ' gap-3 mb-6">' + cards.join('') + '</div>';
+  }
+  function bar(label, num, den, color) {
+    const p = den > 0 ? Math.min(100, Math.round(num * 100 / den)) : 0;
+    return '<div><div class="flex justify-between text-xs mb-1"><span>' + esc(label) + '</span>' +
+      '<span class="text-gray-500 dark:text-gray-400">' + num + '/' + den + ' &middot; ' + p + '%</span></div>' +
+      '<div class="h-2 rounded-full bg-gray-200 dark:bg-gray-700 overflow-hidden" role="progressbar" aria-label="' + esc(label) + '" aria-valuenow="' + p + '" aria-valuemin="0" aria-valuemax="100">' +
+      '<div class="h-2 rounded-full ' + (color || 'bg-teal-500') + '" style="width:' + p + '%"></div></div></div>';
+  }
+  function skeleton(n) {
+    let out = '';
+    for (let i = 0; i < (n || 3); i++) out += '<div class="animate-pulse h-24 rounded-xl bg-gray-100 dark:bg-gray-800 mb-3"></div>';
+    return out;
+  }
+  function empty(msg) {
+    return '<div class="p-8 text-center border border-dashed border-gray-300 dark:border-gray-700 rounded-xl text-gray-500 dark:text-gray-400">' + esc(msg) + '</div>';
+  }
+  function errorState(msg) {
+    return '<div class="p-4 rounded-xl border border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-900/30 text-red-700 dark:text-red-300 text-sm" role="alert">' +
+      esc(msg) + ' <button type="button" data-retry class="underline ml-2">Try again</button></div>';
+  }
+  function pager(p) {
+    if (!p || p.total_pages <= 1) return '';
+    return '<div class="flex items-center justify-between mt-4 text-sm"><span class="text-gray-500 dark:text-gray-400">Page ' + p.page + ' of ' + p.total_pages + ' &middot; ' + p.total + ' total</span>' +
+      '<div class="flex gap-2"><button type="button" data-page="' + (p.page - 1) + '" class="' + BTN_GHOST + '"' + (p.page <= 1 ? ' disabled' : '') + '>Previous</button>' +
+      '<button type="button" data-page="' + (p.page + 1) + '" class="' + BTN_GHOST + '"' + (p.page >= p.total_pages ? ' disabled' : '') + '>Next</button></div></div>';
+  }
+  function dueLabel(s) { return s ? when(s) : 'No deadline'; }
+
+  // ---------- view 1: overview ----------
+  async function viewOverview() {
+    setCrumbs([['Grading dashboard']]);
+    view.innerHTML =
+      '<h1 class="text-3xl font-extrabold mb-1">Grading dashboard</h1>' +
+      '<p class="text-sm text-gray-500 dark:text-gray-400 mb-6">Submissions and grading progress across your activities.</p>' +
+      '<div id="ov-cards">' + skeleton(1) + '</div>' +
+      '<div class="flex flex-wrap gap-3 mb-4"><label class="sr-only" for="ov-q">Search activities</label>' +
+      '<input id="ov-q" type="search" maxlength="80" placeholder="Search activities" class="' + INPUT + ' w-full sm:w-64"></div>' +
+      '<div id="ov-list">' + skeleton(3) + '</div>';
+    $('ov-q').addEventListener('input', debounce(function (e) { ui.q = e.target.value.trim(); ui.page = 1; loadOverview(); }, 300));
+    reload = loadOverview;
+    await loadOverview();
+  }
+
+  async function loadOverview() {
+    const g = routeGen, s = ++overviewSeq;
+    const list = $('ov-list');
+    try {
+      const qs = new URLSearchParams({ page: ui.page, page_size: 10 });
+      if (ui.q) qs.set('q', ui.q);
+      const d = await api('/api/instructor/overview?' + qs.toString());
+      if (stale(g)|| s !== overviewSeq) return;
+      const t = d.totals || {};
+      $('ov-cards').innerHTML = statGrid([
+        statCard('Activities', t.activities || 0, 'fa-layer-group'),
+        statCard('Assessments', t.assessments || 0, 'fa-clipboard-check'),
+        statCard('Awaiting grading', t.awaiting || 0, 'fa-hourglass-half', 'text-amber-500'),
+        statCard('Graded', t.graded || 0, 'fa-circle-check', 'text-green-500'),
+        statCard('Returned', t.returned || 0, 'fa-rotate-left', 'text-purple-500'),
+        statCard('Late submissions', t.late || 0, 'fa-clock', 'text-red-500'),
+        statCard('Enrolled learners', t.enrollments || 0, 'fa-users')
+      ]);
+      if (!d.activities.length) {
+        list.innerHTML = empty(ui.q ? 'No activities match your search.' : 'You have no activities yet.');
+        return;
+      }
+      list.innerHTML = '<div class="space-y-3">' + d.activities.map(function (a) {
+        const href = '?activity=' + encodeURIComponent(a.id);
+        return '<article class="' + PANEL + ' p-4">' +
+          '<div class="flex flex-wrap items-start justify-between gap-2">' +
+          '<div class="min-w-0"><h2 class="text-lg font-bold"><a href="/grading' + href + '" data-nav="' + href + '" class="hover:underline">' + esc(a.title) + '</a></h2>' +
+          '<p class="text-xs text-gray-500 dark:text-gray-400">' + a.assessments_published + ' published of ' + a.assessments_total + ' assessments &middot; ' + a.mandatory_total + ' mandatory &middot; ' + a.enrolled + ' enrolled</p></div>' +
+          (a.awaiting_grading ? chip(a.awaiting_grading + ' awaiting grading', STATES.pending[1]) : chip('All caught up', STATES.passed[1])) + '</div>' +
+          '<div class="grid sm:grid-cols-2 gap-4 mt-4">' +
+          bar('Submission progress', a.submitted_pairs, a.expected_submissions) +
+          bar('Grading progress', a.graded, a.graded + a.awaiting_grading, 'bg-green-500') + '</div></article>';
+      }).join('') + '</div>' + pager(d.pagination);
+    } catch (err) {
+       if (!stale(g) && s === overviewSeq) {
+        list.innerHTML = errorState(err.message);
+      }
+    }
+  }
+
+  // ---------- view 2: activity ----------
+  let actCache = null;
+  async function viewActivity(actId) {
+    const g = routeGen;
+    view.innerHTML = skeleton(4);
+    reload = function () { viewActivity(actId); };
+    try {
+      const out = await Promise.all([
+        api('/api/activities/' + encodeURIComponent(actId)),
+        api('/api/activities/' + encodeURIComponent(actId) + '/assessment-stats')
+      ]);
+      if (stale(g)) return;
+      const act = out[0].activity;
+      actCache = { id: act.id, title: act.title, items: out[1].assessments || [] };
+      setCrumbs([['Grading dashboard', ''], [act.title]]);
+      const sum = function (k) { return actCache.items.reduce(function (n, a) { return n + (a.stats ? a.stats[k] : 0); }, 0); };
+      view.innerHTML =
+        '<div class="flex flex-wrap items-start justify-between gap-3 mb-6"><div><h1 class="text-3xl font-extrabold">' + esc(act.title) + '</h1>' +
+        '<p class="text-sm text-gray-500 dark:text-gray-400">Assessment overview</p></div>' +
+        '<div class="flex flex-wrap gap-2">' +
+        '<button type="button" data-act="export" data-kind="activity" data-id="' + esc(act.id) + '" data-name="' + esc(slug(act.title) + '-gradebook.csv') + '" class="' + BTN_GHOST + '">' + EXPORT_BTN + '</button>' +
+        '<a href="/assessments?activity=' + encodeURIComponent(act.id) + '" class="' + BTN_GHOST + '"><i class="fas fa-pen mr-2" aria-hidden="true"></i>Edit assessments</a></div></div>' +
+        statGrid([
+          statCard('Assessments', actCache.items.length, 'fa-clipboard-check'),
+          statCard('Awaiting grading', sum('awaiting_grading'), 'fa-hourglass-half', 'text-amber-500'),
+          statCard('Graded', sum('graded'), 'fa-circle-check', 'text-green-500'),
+          statCard('Late submissions', sum('late'), 'fa-clock', 'text-red-500')
+        ]) +
+        '<div class="flex flex-wrap gap-3 mb-4">' +
+        '<label class="sr-only" for="ac-q">Search assessments</label><input id="ac-q" type="search" maxlength="80" placeholder="Search assessments" class="' + INPUT + ' w-full sm:w-64">' +
+        '<label class="sr-only" for="ac-kind">Type</label><select id="ac-kind" class="' + INPUT + '"><option value="">All types</option><option value="assignment">Assignments</option><option value="quiz">Quizzes</option></select>' +
+        '<label class="sr-only" for="ac-status">Status</label><select id="ac-status" class="' + INPUT + '"><option value="">Any status</option><option value="published">Published</option><option value="draft">Draft</option></select></div>' +
+        '<div id="ac-list"></div>';
+      $('ac-q').addEventListener('input', debounce(function (e) { ui.q = e.target.value.trim().toLowerCase(); drawAssessments(); }, 200));
+      $('ac-kind').addEventListener('change', function (e) { ui.kind = e.target.value; drawAssessments(); });
+      $('ac-status').addEventListener('change', function (e) { ui.status = e.target.value; drawAssessments(); });
+      drawAssessments();
+    } catch (err) {
+      if (stale(g)) return;
+      setCrumbs([['Grading dashboard', ''], ['Error']]);
+      view.innerHTML = errorState(err.message);
+    }
+  }
+
+  function drawAssessments() {
+    const items = actCache.items.filter(function (a) {
+      return (!ui.q || a.title.toLowerCase().indexOf(ui.q) !== -1) && (!ui.kind || a.kind === ui.kind) && (!ui.status || a.status === ui.status);
+    });
+    $('ac-list').innerHTML = !actCache.items.length ? empty('No assessments yet. Add one from "Edit assessments".')
+      : !items.length ? empty('No assessments match your filters.')
+      : '<div class="space-y-3">' + items.map(function (a) {
+        const s = a.stats;
+        const href = '?activity=' + encodeURIComponent(actCache.id) + '&assessment=' + encodeURIComponent(a.id);
+        return '<article class="' + PANEL + ' p-4"><div class="flex flex-wrap items-start justify-between gap-2"><div class="min-w-0">' +
+          '<div class="flex flex-wrap gap-1.5 mb-1">' + chip(a.kind === 'quiz' ? 'Quiz' : 'Assignment', TEAL) + chip(a.is_mandatory ? 'Mandatory' : 'Optional', GREY) + chip(a.status === 'published' ? 'Published' : 'Draft', a.status === 'published' ? TEAL : GREY) + '</div>' +
+          '<h3 class="text-lg font-bold"><a href="/grading' + href + '" data-nav="' + href + '" class="hover:underline">' + esc(a.title) + '</a></h3>' +
+          '<p class="text-xs text-gray-500 dark:text-gray-400">Due: ' + esc(dueLabel(a.due_at)) + ' &middot; Pass mark ' + a.pass_mark + '%</p></div>' +
+          (s && s.awaiting_grading ? chip(s.awaiting_grading + ' awaiting grading', STATES.pending[1]) : '') + '</div>' +
+          (s ? '<div class="grid sm:grid-cols-2 gap-4 mt-4">' + bar('Students submitted', s.submitted_students, s.enrolled) +
+            bar('Grading progress', s.graded, s.graded + s.awaiting_grading, 'bg-green-500') + '</div>' +
+            '<p class="mt-3 text-xs text-gray-500 dark:text-gray-400">' + s.passed + ' passed &middot; ' + s.failed + ' failed &middot; ' + s.late + ' late &middot; ' + s.not_submitted + ' not submitted</p>' : '') +
+          '</article>';
+      }).join('') + '</div>';
+  }
+
+  // ---------- view 3: assignment analytics + roster ----------
+  async function viewAssessment(actId, aid) {
+    const g = routeGen;
+    view.innerHTML = skeleton(4);
+    reload = function () { viewAssessment(actId, aid); };
+    try {
+      const d = await api('/api/assessments/' + encodeURIComponent(aid) + '/analytics');
+      if (stale(g)) return;
+      const a = d.assessment, s = d.stats, act = d.activity;
+      const base = '?activity=' + encodeURIComponent(actId);
+      setCrumbs([['Grading dashboard', ''], [act.title, base], [a.title]]);
+      const facts = [
+        ['Activity', '<a class="text-teal-700 dark:text-teal-300 hover:underline" href="/grading' + base + '" data-nav="' + base + '">' + esc(act.title) + '</a>'],
+        ['Requirement', a.is_mandatory ? 'Mandatory' : 'Optional'],
+        ['Due', esc(dueLabel(a.due_at))],
+        ['Maximum marks', a.max_score === null ? 'Auto-graded' : a.max_score],
+        ['Pass mark', a.pass_mark + '%'],
+        ['Maximum attempts', a.max_attempts === 0 ? 'Unlimited' : a.max_attempts],
+        ['Type', a.kind === 'quiz' ? 'Quiz' : 'Assignment'],
+        ['Status', a.status === 'published' ? 'Published' : 'Draft']
+      ];
+      view.innerHTML =
+        '<div class="mb-6"><div class="flex flex-wrap gap-1.5 mb-1">' + chip(a.is_mandatory ? 'Mandatory' : 'Optional', GREY) + chip(a.kind === 'quiz' ? 'Quiz' : 'Assignment', TEAL) + '</div>' +
+        '<h1 class="text-3xl font-extrabold">' + esc(a.title) + '</h1></div>' +
+        '<dl class="' + PANEL + ' p-4 grid grid-cols-2 md:grid-cols-4 gap-4 mb-6 text-sm">' + facts.map(function (f) {
+          return '<div><dt class="text-xs uppercase tracking-wide text-gray-500 dark:text-gray-400">' + f[0] + '</dt><dd class="font-semibold mt-0.5">' + f[1] + '</dd></div>';
+        }).join('') + '</dl>' +
+        statGrid([
+          statCard('Enrolled students', s.enrolled, 'fa-users'),
+          statCard('Submitted', s.submitted_students, 'fa-paper-plane'),
+          statCard('Not submitted', s.not_submitted, 'fa-user-clock', 'text-gray-400'),
+          statCard('Awaiting grading', s.awaiting_grading, 'fa-hourglass-half', 'text-amber-500'),
+          statCard('Graded submissions', s.graded, 'fa-circle-check', 'text-green-500'),
+          statCard('Late submissions', s.late, 'fa-clock', 'text-red-500'),
+          statCard('Students passed', s.passed, 'fa-trophy', 'text-green-500'),
+          statCard('Students failed', s.failed, 'fa-circle-xmark', 'text-red-500')
+        ]) +
+        '<div class="' + PANEL + ' p-4 grid md:grid-cols-3 gap-4 mb-8">' +
+        bar('Submission rate', s.submitted_students, s.enrolled) +
+        bar('Grading progress', s.graded, s.graded + s.awaiting_grading, 'bg-green-500') +
+        bar('Pass rate (of decided)', s.passed, s.passed + s.failed, 'bg-teal-500') + '</div>' +
+        '<div class="flex flex-wrap items-center justify-between gap-3 mb-3"><h2 class="text-xl font-bold">Students</h2>' +
+        '<button type="button" data-act="export" data-kind="assessment" data-id="' + esc(a.id) + '" data-name="' + esc(slug(a.title) + '-grades.csv') + '" class="' + BTN_GHOST + '" title="Exports the students matching the current search and status filter">' + EXPORT_BTN + '</button></div>' +
+        '<div class="flex flex-wrap gap-3 mb-4"><label class="sr-only" for="ro-q">Search students</label>' +
+        '<input id="ro-q" type="search" placeholder="Search students" class="' + INPUT + ' w-full sm:w-64">' +
+        '<label class="sr-only" for="ro-state">Filter by status</label><select id="ro-state" class="' + INPUT + '">' +
+        '<option value="">All statuses</option><option value="pending">Awaiting grading</option><option value="returned">Returned for revision</option><option value="failed">Failed</option><option value="passed">Passed</option><option value="not_started">Not submitted</option></select></div>' +
+        '<div id="ro-list">' + skeleton(3) + '</div>';
+      $('ro-q').addEventListener('input', debounce(function (e) { ui.q = e.target.value.trim(); ui.page = 1; loadRoster(actId, aid, a.kind); }, 300));
+      $('ro-state').addEventListener('change', function (e) { ui.state = e.target.value; ui.page = 1; loadRoster(actId, aid, a.kind); });
+      reload = function () { loadRoster(actId, aid, a.kind); };
+      await loadRoster(actId, aid, a.kind);
+    } catch (err) {
+      if (stale(g)) return;
+      setCrumbs([['Grading dashboard', ''], ['Error']]);
+      view.innerHTML = errorState(err.message);
+    }
+  }
+  
+async function loadRoster(actId, aid, kind) {
+  const g = routeGen, s = ++rosterSeq;
+  const list = $('ro-list');
+  if (!list || stale(g)) return;
+
+  try {
+    const qs = new URLSearchParams({ page: ui.page, page_size: 10 });
+    if (ui.q) qs.set('q', ui.q);
+    if (ui.state) qs.set('state', ui.state);
+
+    const d = await api('/api/assessments/' + encodeURIComponent(aid) + '/roster?' + qs.toString());
+    if (stale(g) || s !== rosterSeq) return;
+
+    if (!d.students.length) {
+      list.innerHTML = empty(ui.q || ui.state
+        ? 'No students match your filters.'
+        : 'No students are enrolled yet.');
+      return;
+    }
+
+    list.innerHTML = '<div class="overflow-x-auto ' + PANEL + '"><table class="min-w-full text-sm"><thead class="text-left text-xs uppercase tracking-wide text-gray-500 dark:text-gray-400">' +
+      '<tr><th class="px-4 py-3">Student</th><th class="px-4 py-3">Status</th><th class="px-4 py-3 hidden sm:table-cell">Attempts</th><th class="px-4 py-3 hidden md:table-cell">Score</th><th class="px-4 py-3 hidden md:table-cell">Submitted</th><th class="px-4 py-3"></th></tr></thead><tbody>' +
+      d.students.map(function (s) {
+        const href = '?activity=' + encodeURIComponent(actId) + '&assessment=' + encodeURIComponent(aid) + '&student=' + encodeURIComponent(s.user_id);
+        const score = s.percent === null || s.percent === undefined
+          ? '&mdash;'
+          : (s.score + '/' + s.max_score + ' (' + s.percent + '%)');
+        const action = s.latest_submission_id
+          ? '<a href="/grading' + href + '" data-nav="' + href + '" class="' + (s.state === 'pending' ? BTN_PRIMARY : BTN_GHOST) + '">' + (s.state === 'pending' ? 'Grade' : 'Review') + '</a>'
+          : '';
+
+        return '<tr class="border-t border-gray-100 dark:border-gray-700"><td class="px-4 py-3 font-medium">' + esc(s.learner_name) + '</td>' +
+          '<td class="px-4 py-3">' + stateChip(s.state) + (s.is_resubmission && s.state === 'pending' ? ' ' + chip('Resubmission', GREY) : '') + '</td>' +
+          '<td class="px-4 py-3 hidden sm:table-cell">' + s.attempts_used + (s.attempts_left === null ? '' : ' / ' + (s.attempts_used + s.attempts_left)) + '</td>' +
+          '<td class="px-4 py-3 hidden md:table-cell">' + score + '</td>' +
+          '<td class="px-4 py-3 hidden md:table-cell">' + (s.submitted_at ? esc(when(s.submitted_at)) : '&mdash;') + (s.is_late ? ' ' + chip('Late', 'bg-red-100 text-red-800 dark:bg-red-900/40 dark:text-red-300') : '') + '</td>' +
+          '<td class="px-4 py-3 text-right">' + action + '</td></tr>';
+      }).join('') + '</tbody></table></div>' + pager(d.pagination);
+
+  } catch (err) {
+    if (!stale(g) && s === rosterSeq) {
+      list.innerHTML = errorState(err.message);
+    }
+  }
+}
+  // ---------- view 4: student submission + grading ----------
+  async function viewStudent(actId, aid, uid) {
+    const g = routeGen;
+    view.innerHTML = skeleton(3);
+    reload = function () { viewStudent(actId, aid, uid); };
+    try {
+      const out = await Promise.all([
+        api('/api/assessments/' + encodeURIComponent(aid)),
+        api('/api/assessments/' + encodeURIComponent(aid) + '/submissions?user_id=' + encodeURIComponent(uid))
+      ]);
+      if (stale(g)) return;
+      const a = out[0].assessment, subs = out[1].submissions || [];
+      const name = subs.length ? subs[0].learner_name : 'Learner';
+      const base = '?activity=' + encodeURIComponent(actId);
+      const abase = base + '&assessment=' + encodeURIComponent(aid);
+      setCrumbs([['Grading dashboard', ''], ['Activity', base], [a.title, abase], [name]]);
+      view.innerHTML =
+        '<h1 class="text-3xl font-extrabold">' + esc(name) + '</h1><p class="text-sm text-gray-500 dark:text-gray-400 mb-6">' + esc(a.title) + ' &middot; Pass mark ' + a.pass_mark + '%' +
+        (a.max_score ? ' &middot; Max ' + a.max_score + ' marks' : '') + '</p>' +
+        (subs.length ? '<div class="space-y-4">' + subs.map(function (s) { return submissionCard(a, s); }).join('') + '</div>' : empty('This learner has not submitted anything.'));
+    } catch (err) {
+      if (stale(g)) return;
+      setCrumbs([['Grading dashboard', ''], ['Error']]);
+      view.innerHTML = errorState(err.message);
+    }
+  }
+
+  function submissionCard(a, s) {
+    let result;
+    if (s.status === 'submitted') result = stateChip('pending');
+    else if (s.status === 'returned') result = stateChip('returned');
+    else result = stateChip(s.passed ? 'passed' : 'failed') + ' <span class="text-sm">' + s.score + '/' + s.max_score + ' (' + s.percent + '%)</span>';
+    const gradable = a.kind === 'assignment' && s.status !== 'returned';
+    const form = gradable
+      ? '<div class="mt-4 pt-4 border-t border-gray-100 dark:border-gray-700"><div class="grid sm:grid-cols-4 gap-3">' +
+        '<div><label class="block text-xs font-medium mb-1" for="score-' + esc(s.id) + '">Marks (max ' + s.max_score + ')</label>' +
+        '<input id="score-' + esc(s.id) + '" type="number" min="0" max="' + s.max_score + '" value="' + (s.score === null || s.score === undefined ? '' : s.score) + '" class="' + INPUT + ' w-full"></div>' +
+        '<div class="sm:col-span-3"><label class="block text-xs font-medium mb-1" for="fb-' + esc(s.id) + '">Feedback for the learner</label>' +
+        '<textarea id="fb-' + esc(s.id) + '" rows="3" maxlength="5000" class="' + INPUT + ' w-full">' + esc(s.feedback) + '</textarea></div></div>' +
+        '<div class="flex flex-wrap gap-2 mt-3"><button type="button" data-act="grade" data-sid="' + esc(s.id) + '" class="' + BTN_PRIMARY + '">' + (s.status === 'graded' ? 'Update grade' : 'Save grade') + '</button>' +
+        '<button type="button" data-act="return" data-sid="' + esc(s.id) + '" class="' + BTN_GHOST + '">Return for revision</button></div></div>'
+      : (s.feedback ? '<p class="mt-3 text-sm whitespace-pre-wrap"><strong>Feedback:</strong> ' + esc(s.feedback) + '</p>' : '') +
+        (s.status === 'returned' ? '<p class="mt-2 text-xs text-gray-500 dark:text-gray-400">Waiting for the learner to submit a revised version.</p>' : '');
+    return '<article class="' + PANEL + ' p-4"><div class="flex flex-wrap items-center justify-between gap-2">' +
+      '<div class="flex flex-wrap items-center gap-2"><span class="font-bold">Attempt ' + s.attempt_no + '</span>' + result +
+      (s.is_resubmission ? chip('Resubmission', GREY) : '') + (s.is_late ? chip('Late', 'bg-red-100 text-red-800 dark:bg-red-900/40 dark:text-red-300') : '') + '</div>' +
+      '<span class="text-xs text-gray-500 dark:text-gray-400">' + esc(when(s.submitted_at)) + '</span></div>' +
+      (s.has_file ? '<button type="button" data-act="dl" data-aid="' + esc(s.assessment_id) + '" data-sid="' + esc(s.id) + '" data-name="' + esc(s.file_name) + '" class="mt-2 text-sm text-teal-700 dark:text-teal-300 hover:underline"><i class="fas fa-download mr-1" aria-hidden="true"></i>' + esc(s.file_name) + '</button>' : '') +
+      (s.notes ? '<p class="mt-2 text-sm whitespace-pre-wrap text-gray-600 dark:text-gray-300">' + esc(s.notes) + '</p>' : '') + form + '</article>';
+  }
+
+  // ---------- events ----------
+  document.addEventListener('click', async function (e) {
+    const nav = e.target.closest('a[data-nav]');
+    if (nav) {
+      e.preventDefault();
+      history.pushState(null, '', '/grading' + nav.getAttribute('data-nav'));
+      route();
+      window.scrollTo(0, 0);
+      return;
+    }
+    if (e.target.closest('[data-retry]')) { reload(); return; }
+    const pg = e.target.closest('[data-page]');
+    if (pg && !pg.disabled) { ui.page = parseInt(pg.getAttribute('data-page'), 10); reload(); return; }
+    const btn = e.target.closest('[data-act]');
+    if (!btn) return;
+    clearFlash();
+    const act = btn.getAttribute('data-act'), sid = btn.getAttribute('data-sid');
+    try {
+      if (act === 'dl') {
+        await download('/api/assessments/' + encodeURIComponent(btn.getAttribute('data-aid')) + '/submissions/' + encodeURIComponent(sid) + '/file', btn.getAttribute('data-name'));
+        return;
+      }
+
+      if (act === 'export') {
+        const kind = btn.getAttribute('data-kind'), eid = encodeURIComponent(btn.getAttribute('data-id'));
+        const qs = new URLSearchParams();
+        if (ui.q) qs.set('q', ui.q);
+        if (kind === 'assessment' && ui.state) qs.set('state', ui.state);
+        if (kind === 'activity') {
+          if (ui.kind) qs.set('kind', ui.kind);
+          if (ui.status) qs.set('status', ui.status);
+        }
+        const base = kind === 'activity' ? '/api/activities/' + eid + '/export.csv' : '/api/assessments/' + eid + '/export.csv';
+        btn.disabled = true;
+        try { await download(base + (qs.toString() ? '?' + qs.toString() : ''), btn.getAttribute('data-name')); }
+        finally { btn.disabled = false; }
+        return;
+      }
+
+      const feedback = $('fb-' + sid).value;
+      const payload = { action: act, feedback: feedback };
+      if (act === 'grade') {
+        const input = $('score-' + sid);
+        const raw = input.value.trim();
+        if (raw === '') throw new Error('Enter the marks first.');
+        const n = Number(raw), max = Number(input.max);
+        if (!Number.isInteger(n) || n < 0 || (max && n > max)) {
+          throw new Error('Marks must be a whole number between 0 and ' + max + '.');
+        }
+        payload.score = n;
+      } else if (!feedback.trim()) {
+        throw new Error('Explain what needs to be corrected before returning the submission.');
+      }
+      btn.disabled = true;
+      const res = await api('/api/submissions/' + encodeURIComponent(sid) + '/grade', { method: 'PATCH', body: JSON.stringify(payload) });
+      await reload();
+      const NOTE = {
+        sent: ' The learner was notified.',
+        not_sent: ' The learner was NOT notified (they have notifications turned off, or delivery failed).',
+        not_needed: ' The learner was not notified again.'
+      };
+      const outcome = res.data && res.data.notification;
+      const verb = act === 'return' ? 'Returned for revision.' : (outcome === 'not_needed' ? 'Grade updated.' : 'Grade saved.');
+      flash(verb + (NOTE[outcome] || ''), true);
+    } catch (err) {
+      btn.disabled = false;
+      if (/changed by someone else/.test(err.message)) { await reload(); }  // show the current state first
+      flash(err.message, false);
+    }
+  });
+
+  window.addEventListener('popstate', route);
+
+  // ---------- router ----------
+  async function route() {
+    const gen = ++routeGen;
+    ui = { q: '', page: 1, state: '', kind: '', status: '' };
+    clearFlash();
+
+    const p = new URLSearchParams(location.search);
+    let actId = p.get('activity');
+    const aid = p.get('assessment'), uid = p.get('student');
+
+    try {
+      if (!actId && aid) {   // links from notifications only carry the assessment id
+        actId = (await api('/api/assessments/' + encodeURIComponent(aid))).assessment.activity_id;
+        if (stale(gen)) return;
+        history.replaceState(null, '', '/grading?activity=' + encodeURIComponent(actId) + '&assessment=' + encodeURIComponent(aid));
+      }
+    } catch (err) {
+      if (!stale(gen)) view.innerHTML = errorState(err.message);
+      return;
+    }
+
+    if (stale(gen)) return;
+
+    if (actId && aid && uid) return viewStudent(actId, aid, uid);
+    if (actId && aid) return viewAssessment(actId, aid);
+    if (actId) return viewActivity(actId);
+    return viewOverview();
+  }
+
+  if (!token) {
+    sessionStorage.setItem('post_login_redirect', '/grading' + location.search);
+    location.href = '/login';
+    return;
+  }
+  route();
+})();
+</script>
+{% endblock %}

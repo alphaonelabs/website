@@ -446,17 +446,33 @@ class TestApiCertificates:
         r = await worker.api_generate_certificate(req, env, "enr-1")
         assert r.status == 404
 
+    
     async def test_generate_certificate_success(self):
         token = _make_host_token(uid="user-1")
-        enr = MockRow(id="enr-1", user_id="user-1", host_id="host-1", status="completed", activity_id="act-1")
+        enr = MockRow(
+            id="enr-1",
+            user_id="user-1",
+            host_id="host-1",
+            status="completed",
+            activity_id="act-1",
+        )
+
         env = make_env(db=MockDB([
-            make_stmt(first=enr),        # fetch enrollment
-            make_stmt(first=None),       # check existing cert
-            make_stmt(),                 # insert cert
-            make_stmt(),                 # notification
+            make_stmt(first=enr),                  # fetch enrollment
+            make_stmt(first=None),                 # existing certificate
+            make_stmt(first=enr),                  # eligibility enrollment
+            make_stmt(first=MockRow(id="c")),       # eligibility completion
+            make_stmt(all_results=[]),              # eligibility assessments
+            make_stmt(),                            # insert certificate
+            make_stmt(),                            # notification, if DB-backed
         ]))
-        req = self._req(method="POST", path="/api/certificates/generate/enr-1", token=token)
+        req = self._req(
+            method="POST",
+            path="/api/certificates/generate/enr-1",
+            token=token,
+        )
         r = await worker.api_generate_certificate(req, env, "enr-1")
+
         assert r.status == 200
         data = _parse(r)
         assert "uuid" in data["data"]
@@ -464,16 +480,31 @@ class TestApiCertificates:
 
     async def test_generate_certificate_by_activity_id_fallback(self):
         token = _make_host_token(uid="user-1")
-        enr = MockRow(id="enr-1", user_id="user-1", host_id="host-1", status="completed", activity_id="act-1")
+        enr = MockRow(
+            id="enr-1",
+            user_id="user-1",
+            host_id="host-1",
+            status="completed",
+            activity_id="act-1",
+        )
         env = make_env(db=MockDB([
-            make_stmt(first=None),       # fetch enrollment by enrollment.id (none)
-            make_stmt(first=enr),        # fetch enrollment by activity.id / slug
-            make_stmt(first=None),       # check existing cert
-            make_stmt(),                 # insert cert
-            make_stmt(),                 # notification
+            make_stmt(first=None),                  # enrollment ID lookup
+            make_stmt(first=enr),                   # activity ID fallback
+            make_stmt(first=None),                  # existing certificate
+            make_stmt(first=enr),                   # eligibility enrollment
+            make_stmt(first=MockRow(id="c")),       # eligibility completion
+            make_stmt(all_results=[]),              # eligibility assessments
+            make_stmt(),                            # insert certificate
+            make_stmt(),                            # notification, if DB-backed
         ]))
-        req = self._req(method="POST", path="/api/certificates/generate/act-1", token=token)
+
+        req = self._req(
+            method="POST",
+            path="/api/certificates/generate/act-1",
+            token=token,
+        )
         r = await worker.api_generate_certificate(req, env, "act-1")
+
         assert r.status == 200
         data = _parse(r)
         assert "uuid" in data["data"]

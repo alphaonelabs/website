@@ -85,6 +85,9 @@
         <button id="edit-save" type="submit" class="bg-teal-600 hover:bg-teal-700 text-white font-medium py-2 px-5 rounded disabled:opacity-60">
           <i class="fas fa-save mr-2"></i>Save changes
         </button>
+        <a id="edit-assessments" href="#" class="px-5 py-2 rounded border border-teal-200 dark:border-teal-800 text-teal-700 dark:text-teal-300 hover:bg-teal-50 dark:hover:bg-teal-900/20 text-sm font-medium">
+          <i class="fas fa-clipboard-check mr-2"></i>Manage assessments
+        </a>
         <a href="/dashboard" class="px-5 py-2 rounded border border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-700 text-sm font-medium">Cancel</a>
       </div>
     </form>
@@ -121,6 +124,7 @@ function fill(a) {
   document.getElementById('f-objectives').value = a.learning_objectives || '';
   document.getElementById('f-prereq').value = a.prerequisites || '';
   document.getElementById('f-tags').value = (a.tags || []).join(', ');
+  document.getElementById('edit-assessments').href = '/assessments?activity=' + encodeURIComponent(activityId);
   form.classList.remove('hidden');
 }
 
