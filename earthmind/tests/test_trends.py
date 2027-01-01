@@ -203,6 +203,12 @@ class TestRateOfChange:
 # ---------------------------------------------------------------------------
 
 class TestAnalyzeTrends:
+    @pytest.mark.parametrize(("values", "expected"), [([20, 10, 0, 5], None), ([20, 10, 5], -50.0)])
+    def test_rate_of_change_uses_the_latest_pair(self, values, expected):
+        result = analyze_trends(values)
+        assert result["roc"] == expected
+        assert ("Latest rate of change" in result["summary"]) == (expected is not None)
+
     def test_returns_all_keys(self):
         values = list(range(1, 31))
         result = analyze_trends(values)
