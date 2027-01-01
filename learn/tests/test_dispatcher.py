@@ -6,6 +6,7 @@ unknown API paths (404), and static-file serving.
 """
 
 import json
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
@@ -212,6 +213,22 @@ class TestStaticFileServing:
         req = MockRequest(method="GET", url="http://localhost/affiliations")
         r = await worker._dispatch(req, env)
         assert r.status == 200
+
+    @pytest.mark.parametrize("path", ["/terms", "/feature-votes", "/certificate.html"])
+    async def test_content_pages_load_back_to_top_assets_once(self, path, monkeypatch):
+        public = Path(__file__).resolve().parents[1] / "public"
+
+        async def load_public_asset(_env, key):
+            asset = public / key
+            return asset.read_text(encoding="utf-8") if asset.is_file() else None
+
+        monkeypatch.setattr(worker, "_load_static_text", load_public_asset)
+        req = MockRequest(method="GET", url=f"http://localhost{path}")
+        response = await worker._dispatch(req, make_env())
+
+        assert response.status == 200
+        assert response.body.count('src="/js/back-to-top.js" defer') == 1
+        assert response.body.count('href="/css/back-to-top.css"') == 1
 
     async def test_missing_file_renders_404_template_without_raw_tags(self):
         from unittest.mock import MagicMock
