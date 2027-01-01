@@ -433,3 +433,9 @@ for (const referral of [null, {value: ' INVITE '}]) {
 }
 """
     subprocess.run(["node", "-e", "const HANDLER=" + json.dumps(handler) + ";" + script], check=True)
+
+
+async def test_auth_config_reports_whether_google_is_available():
+    req = MockRequest(url="http://localhost/api/auth/config")
+    assert json.loads((await worker._dispatch(req, _env())).body) == {"google": True}
+    assert json.loads((await worker._dispatch(req, make_env())).body) == {"google": False}
