@@ -1,0 +1,7 @@
+/embed
+  Content-Security-Policy: frame-ancestors https://learn.alphaonelabs.com
+  X-Robots-Tag: noindex
+
+/embed.html
+  Content-Security-Policy: frame-ancestors https://learn.alphaonelabs.com
+  X-Robots-Tag: noindex

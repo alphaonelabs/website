@@ -160,6 +160,8 @@ function selectExperiment(exp) {
   cancelAnimation();
   startSimulation(exp.id);
 
+  if (!mentorPanel) return;
+
   // Prompt the mentor with context
   const greeting = `I just started the "${exp.title}" experiment. Can you give me a quick overview of what I should look for?`;
   autoMentorGreet(greeting, exp.id);
@@ -184,8 +186,6 @@ function renderControls(params) {
     const valueSpan = document.createElement('span');
     valueSpan.className = 'control-value';
     valueSpan.id = `val-${p.id}`;
-    valueSpan.textContent = state.params[p.id];
-
     labelRow.append(label, valueSpan);
 
     const slider = document.createElement('input');
@@ -195,6 +195,8 @@ function renderControls(params) {
     slider.max = p.max;
     slider.step = p.step;
     slider.value = state.params[p.id];
+    state.params[p.id] = slider.valueAsNumber;
+    valueSpan.textContent = slider.value;
 
     slider.addEventListener('input', () => {
       state.params[p.id] = parseFloat(slider.value);
@@ -204,6 +206,18 @@ function renderControls(params) {
     group.append(labelRow, slider);
     controlsPanel.appendChild(group);
   });
+}
+
+function applyExperimentParameters(params) {
+  if (!state.experiment) return;
+  for (const parameter of state.experiment.parameters || []) {
+    const slider = document.getElementById('param-' + parameter.id);
+    const output = document.getElementById('val-' + parameter.id);
+    const value = Object.hasOwn(params, parameter.id) ? params[parameter.id] : parameter.default;
+    slider.value = Number.isFinite(value) ? value : parameter.default;
+    state.params[parameter.id] = slider.valueAsNumber;
+    output.textContent = slider.value;
+  }
 }
 
 function renderObjectives(objectives) {
@@ -218,7 +232,7 @@ function showWelcome() {
 }
 
 function showExperiment() {
-  welcomeScreen.hidden = true;
+  if (welcomeScreen) welcomeScreen.hidden = true;
   experimentPanel.hidden = false;
 }
 
@@ -1318,16 +1332,16 @@ domainBtns.forEach((btn) => {
   btn.addEventListener('click', () => loadDomain(btn.dataset.domain));
 });
 
-sendBtn.addEventListener('click', () => sendMessage(chatInput.value));
+sendBtn?.addEventListener('click', () => sendMessage(chatInput.value));
 
-chatInput.addEventListener('keydown', (e) => {
+chatInput?.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
     sendMessage(chatInput.value);
   }
 });
 
-toggleMentorBtn.addEventListener('click', () => {
+toggleMentorBtn?.addEventListener('click', () => {
   state.mentorVisible = !state.mentorVisible;
   mentorPanel.classList.toggle('hidden', !state.mentorVisible);
   // For mobile
@@ -1335,7 +1349,7 @@ toggleMentorBtn.addEventListener('click', () => {
   toggleMentorBtn.setAttribute('aria-expanded', String(state.mentorVisible));
 });
 
-closeMentorBtn.addEventListener('click', () => {
+closeMentorBtn?.addEventListener('click', () => {
   state.mentorVisible = false;
   mentorPanel.classList.add('hidden');
   mentorPanel.classList.remove('visible');
@@ -1343,20 +1357,12 @@ closeMentorBtn.addEventListener('click', () => {
   toggleMentorBtn.focus();
 });
 
-resetBtn.addEventListener('click', () => {
-  if (!state.experiment) return;
-  (state.experiment.parameters || []).forEach((p) => {
-    state.params[p.id] = p.default;
-    const slider = document.getElementById(`param-${p.id}`);
-    const valSpan = document.getElementById(`val-${p.id}`);
-    if (slider) slider.value = p.default;
-    if (valSpan) valSpan.textContent = p.default;
-  });
-});
+resetBtn.addEventListener('click', () => applyExperimentParameters({}));
 
 // ── Init ──────────────────────────────────────────────────────────────────
 
-toggleMentorBtn.setAttribute('aria-expanded', String(state.mentorVisible));
-if (!state.mentorVisible) mentorPanel.classList.add('hidden');
-
-loadDomain('physics');
+if (mentorPanel) {
+  toggleMentorBtn.setAttribute('aria-expanded', String(state.mentorVisible));
+  if (!state.mentorVisible) mentorPanel.classList.add('hidden');
+  loadDomain('physics');
+}

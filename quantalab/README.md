@@ -140,3 +140,28 @@ pytest tests/ -v
 ## 📄 License
 
 [MIT](LICENSE)
+
+
+## Learn experiment embed
+
+Use `/embed?domain=physics&experiment=pendulum` for the single-experiment view.
+The full lab remains at `/`. The embed loads the same experiment data and
+simulation but omits mentor chat. Only `https://learn.alphaonelabs.com` may frame
+this route or use the message protocol.
+
+Version 1 messages use these fields:
+
+| Direction | Type | Fields in addition to `type` and `version: 1` |
+| --- | --- | --- |
+| Learn to embed | `quantalab:connect` | Optional `params` object of saved numeric settings. Send this after the iframe loads. |
+| Embed to Learn | `quantalab:ready` | `domain`, `experiment`. Any saved settings have been applied to the sliders. |
+| Embed to Learn | `quantalab:error` | `domain`, `experiment`. The experiment could not be loaded. |
+| Learn to embed | `quantalab:capture` | Integer `requestId` to correlate with the reply. |
+| Embed to Learn | `quantalab:state` | `domain`, `experiment`, `requestId` and `params` containing current slider values. |
+
+The parent owns persistence. Settings include parameter values only. Animation
+state and mentor conversations are outside this protocol. A child frame does
+not send a reply before the approved parent connects.
+
+Run the protocol tests with `node --test quantalab/tests/test_embed.mjs` from
+the repository root.
