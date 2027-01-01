@@ -2363,6 +2363,26 @@ async def _activity_list_payload(req, env):
         },
     }
 
+def _parse_price_cents(value):
+    """Return (cents, error). Rejects fractional cents, bad types and out-of-range amounts."""
+    if isinstance(value, bool):
+        return None, "price_cents must be a whole number of cents"
+    if isinstance(value, float):
+        if not value.is_integer():
+            return None, "price_cents must be a whole number of cents"
+        value = int(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not re.fullmatch(r"\d+", text):
+            return None, "price_cents must be a whole number of cents"
+        value = int(text)
+    if not isinstance(value, int):
+        return None, "price_cents must be a whole number of cents"
+    if value < 0 or value > 1_000_000:
+        return None, "price_cents must be between 0 and 1000000"
+    if 0 < value < 50:
+        return None, "Paid activities must cost at least $0.50"
+    return value, None
 
 async def api_create_activity(req, env):
     user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
@@ -2388,25 +2408,51 @@ async def api_create_activity(req, env):
     if schedule_type not in ("one_time", "multi_session", "recurring", "ongoing"):
         schedule_type = "ongoing"
 
+    # ---- pricing (checkout is USD-only) ----
+    price_currency = (body.get("price_currency") or "USD").strip().upper()
+    if price_currency != "USD":
+        return err("Only USD pricing is supported right now")
+
+    is_free = body.get("is_free")
+    if is_free in (None, ""):
+        is_free = not (body.get("price") or body.get("price_cents"))
+    is_free = _legacy_bool(is_free) == 1
+
+    price_cents = 0
+    if not is_free:
+        if body.get("price_cents") not in (None, ""):
+            price_cents, price_err = _parse_price_cents(body.get("price_cents"))
+            if price_err:
+                return err(price_err)
+        else:
+            raw_price = _legacy_text(body.get("price")).strip()
+            if not re.fullmatch(r"\d+(\.\d{1,2})?|\.\d{1,2}", raw_price):
+                return err("Price must be a valid amount with at most two decimals")
+            price_cents = int(round(float(raw_price) * 100))
+        if price_cents < 50:
+            return err("Paid activities must cost at least $0.50 (or mark the activity as free)")
+        if price_cents > 1_000_000:
+            return err("Price is too large")
     enc    = env.ENCRYPTION_KEY
     act_id = new_id()
     try:
         slug   = await _unique_activity_slug(env, title, act_id)
         await env.DB.prepare(
             "INSERT INTO activities "
-            "(id,title,description,type,format,schedule_type,host_id,slug)"
-            " VALUES (?,?,?,?,?,?,?,?)"
+            "(id,title,description,type,format,schedule_type,host_id,slug,price_cents,price_currency)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?)"
         ).bind(
             act_id, title,
             await encrypt_aes(description, enc) if description else "",
-            atype, fmt, schedule_type, user["id"], slug
+            atype, fmt, schedule_type, user["id"], slug,
+            price_cents, price_currency,
         ).run()
     except Exception as e:
         await capture_exception(e, req, env, "api_create_activity.insert_activity")
         return err("Failed to create activity — please try again", 500)
 
     for tag_name in (body.get("tags") or []):
-        tag_name = tag_name.strip()
+        tag_name = str(tag_name).strip()
         if not tag_name:
             continue
         t_row = await env.DB.prepare(
@@ -2429,13 +2475,13 @@ async def api_create_activity(req, env):
             ).bind(act_id, tag_id).run()
         except Exception as e:
             await capture_exception(e, req, env, f"api_create_activity.insert_activity_tags: tag_name={tag_name}, tag_id={tag_id}, act_id={act_id}")
-            pass
 
     await emit_event(env, "ACTIVITY_CREATED", {
         "user_id": user["id"], "activity_id": act_id, "title": title,
     })
 
-    return ok({"id": act_id, "slug": slug, "title": title}, "Activity created")
+    return ok({"id": act_id, "slug": slug, "title": title,
+               "price_cents": price_cents, "price_currency": price_currency}, "Activity created")
 
 
 async def api_classes_near_me(req, env):
@@ -2712,6 +2758,14 @@ async def api_update_activity(activity_ref: str, req, env):
         sets.append("level=?")
         binds.append(level)
 
+    price_cents = None
+    if "price_cents" in body:
+        price_cents, price_err = _parse_price_cents(body.get("price_cents"))
+        if price_err:
+            return err(price_err)
+        sets.append("price_cents=?")
+        binds.append(price_cents)
+
     tag_ids = None
     if "tags" in body:
         raw_tags = body.get("tags")
@@ -2750,6 +2804,15 @@ async def api_update_activity(activity_ref: str, req, env):
             env.DB.prepare(
                 "UPDATE activities SET " + ", ".join(sets) + " WHERE id=? AND host_id=?"
             ).bind(*binds, act.id, user["id"])
+        )
+    if price_cents is not None:
+        # Open carts only: checked-out carts are payment history and must not change.
+        stmts.append(
+            env.DB.prepare(
+                "UPDATE activity_cart_items SET unit_price_cents=?, updated_at=datetime('now')"
+                " WHERE activity_id=? AND cart_id IN"
+                " (SELECT id FROM activity_carts WHERE status='open')"
+            ).bind(price_cents, act.id)
         )
     if tag_ids is not None:
         stmts.append(env.DB.prepare("DELETE FROM activity_tags WHERE activity_id=?").bind(act.id))
@@ -3424,7 +3487,7 @@ async def api_dashboard(req, env):
     enc = env.ENCRYPTION_KEY
 
     res = await env.DB.prepare(
-        "SELECT a.id,a.title,a.description,a.slug,a.type,a.format,a.schedule_type,a.created_at,"
+        "SELECT a.id,a.title,a.description,a.slug,a.type,a.format,a.schedule_type,a.created_at,a.price_cents,"
         "(SELECT COUNT(*) FROM enrollments WHERE activity_id=a.id AND status='active')"
         " AS participant_count,"
         "(SELECT COUNT(*) FROM sessions WHERE activity_id=a.id) AS session_count"
@@ -3450,6 +3513,7 @@ async def api_dashboard(req, env):
             "session_count":     r.session_count,
             "tags":              [t.name for t in (t_res.results or [])],
             "created_at":        r.created_at,
+            "price_cents":       int(getattr(r, "price_cents", 0) or 0),
         })
 
     res2 = await env.DB.prepare(
@@ -3795,10 +3859,10 @@ async def api_feedback(req, env):
 
     async def insert_feedback():
         await env.DB.prepare(
-            "INSERT INTO feedback_messages (id,user_id,name,email,message) VALUES (?,?,?,?,?)"
+            "INSERT INTO feedback_messages (id,user_id,name,email,message) VALUES (?,NULLIF(?,''),?,?,?)"  # D1 cannot bind None
         ).bind(
             new_id(),
-            user["id"] if user else None,
+            user["id"] if user else "",
             await encrypt_aes(name, env.ENCRYPTION_KEY),
             await encrypt_aes(email, env.ENCRYPTION_KEY),
             await encrypt_aes(message, env.ENCRYPTION_KEY),
@@ -5916,11 +5980,11 @@ async def api_create_donation_checkout(req, env):
         await env.DB.prepare(
             "INSERT INTO donation_checkout_sessions"
             " (id,user_id,stripe_session_id,status,amount_total,currency,message)"
-            " VALUES (?,?,?,?,?,?,?)"
+            " VALUES (?,NULLIF(?,''),?,?,?,?,?)"  # D1 cannot bind None
             " ON CONFLICT(stripe_session_id) DO UPDATE SET status=excluded.status,amount_total=excluded.amount_total"
         ).bind(
             new_id(),
-            user["id"] if user else None,
+            user["id"] if user else "",
             session_id,
             "pending",
             amount_cents,
@@ -5934,6 +5998,37 @@ async def api_create_donation_checkout(req, env):
     except Exception as exc:
         await capture_exception(exc, req, env, "api_create_donation_checkout")
         return err("Could not create donation checkout", 500)
+
+
+async def api_complete_donation(req, env):
+    """Mark a donation as paid once Stripe confirms it. Works signed out and is safe to repeat."""
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+    session_id = _legacy_text(body.get("session_id")).strip()
+    if not re.fullmatch(r"cs_[A-Za-z0-9_]+", session_id):
+        return err("Valid Stripe checkout session_id is required", 400)
+    try:
+        row = await env.DB.prepare(
+            "SELECT status FROM donation_checkout_sessions WHERE stripe_session_id=?"
+        ).bind(session_id).first()
+        if not row:
+            return err("Donation not found", 404)
+        if row.status != "paid":
+            session = await _stripe_get_request(env, "/checkout/sessions/" + quote(session_id, safe=""))
+            metadata = session.get("metadata") or {}
+            if metadata.get("kind") != "donation":
+                return err("Checkout session is not a donation", 400)
+            if session.get("payment_status") != "paid":
+                return err("Payment is not complete yet", 400)
+            await env.DB.prepare(
+                "UPDATE donation_checkout_sessions SET status='paid', completed_at=datetime('now'), amount_total=?"
+                " WHERE stripe_session_id=? AND status<>'paid'"
+            ).bind(int(session.get("amount_total") or 0), session_id).run()
+        return ok(None, "Thank you for your donation!")
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_complete_donation")
+        return err("Could not confirm donation", 500)
 
 
 async def serve_r2_media(path: str, env):
@@ -6285,19 +6380,15 @@ async def api_add_cart_item(req, env):
         if count_row and int(getattr(count_row, "cnt", 0) or 0) >= 20:
             return err("Guest carts are limited to 20 activities", 400)
     item_id = new_id()
+
     await env.DB.prepare(
-        "INSERT OR IGNORE INTO activity_cart_items"
-        " (id,cart_id,activity_id,session_id,quantity,unit_price_cents,title_snapshot)"
-        " VALUES (?,?,?,?,?,?,?)"
-    ).bind(
-        item_id,
-        cart_id,
-        activity_id,
-        session_id,
-        1,
-        int(getattr(act, "price_cents", 0) or 0),
-        act.title or "",
-    ).run()
+    "INSERT INTO activity_cart_items"
+    " (id,cart_id,activity_id,session_id,quantity,unit_price_cents,title_snapshot)"
+    " SELECT ?,?,a.id,?,1,COALESCE(a.price_cents,0),a.title FROM activities a WHERE a.id=?"
+    " ON CONFLICT(cart_id,activity_id,session_id) DO UPDATE SET"
+    " unit_price_cents=excluded.unit_price_cents, updated_at=datetime('now')"
+    ).bind(new_id(), cart_id, session_id, activity_id).run()
+
     await env.DB.prepare(
         "UPDATE activity_carts SET updated_at=datetime('now') WHERE id=?"
     ).bind(cart_id).run()
@@ -6531,6 +6622,66 @@ async def api_create_checkout(req, env):
         return err(str(exc), 500)
 
 
+async def _enroll_purchase(req, env, user: Dict[str, Any], cart_id: str, session_id: str):
+    """Enroll a signed-in buyer in what Stripe charged for, plus free cart items that are still open.
+
+    Shared by the success page and the webhook. Safe to repeat and to run from both.
+    Returns (number of new enrollments, whether any enrollment failed).
+    """
+    # Stripe's line items are the source of truth: the cart stays editable
+    # while the buyer is on Stripe.
+    line_items = await _stripe_get_request(
+        env,
+        "/checkout/sessions/" + quote(session_id, safe="")
+        + "/line_items?limit=100&expand[]=data.price.product",
+    )
+    paid_ids = set()
+    for li in line_items.get("data") or []:
+        product = (li.get("price") or {}).get("product") or {}
+        activity_id = (product.get("metadata") or {}).get("activity_id") if isinstance(product, dict) else None
+        if activity_id:
+            paid_ids.add(activity_id)
+
+    columns = "a.id,a.title,a.status,a.host_id,a.invite_only,a.max_students"
+    res = await env.DB.prepare(
+        f"SELECT ci.activity_id,ci.unit_price_cents,{columns}"
+        " FROM activity_cart_items ci"
+        " JOIN activities a ON a.id=ci.activity_id"
+        " WHERE ci.cart_id=?"
+    ).bind(cart_id).all()
+    rows = {row.activity_id: row for row in res.results or []}
+    free_ids = {
+        row.activity_id for row in rows.values()
+        if int(getattr(row, "unit_price_cents", 0) or 0) <= 0
+    }
+    buyer = {"kind": "user", "user_id": user["id"]}
+    enrolled = 0
+    failed = False
+    for activity_id in sorted(paid_ids | free_ids):
+        try:
+            act = rows.get(activity_id)
+            # Charged items are always enrolled, even if the activity is now full.
+            if activity_id not in paid_ids and await _cart_rules_error(env, buyer, act):
+                continue
+            insert_res = await env.DB.prepare(
+                "INSERT OR IGNORE INTO enrollments (id,activity_id,user_id,role,status) VALUES (?,?,?,?,?)"
+            ).bind(new_id(), activity_id, user["id"], "participant", "active").run()
+            meta = getattr(insert_res, "meta", None)
+            changes = meta.get("changes") if isinstance(meta, dict) else getattr(meta, "changes", None)
+            if changes != 0:
+                enrolled += 1
+                if act is None:  # Paid for, then removed from the cart.
+                    act = await env.DB.prepare(
+                        f"SELECT {columns} FROM activities a WHERE a.id=?"
+                    ).bind(activity_id).first()
+                if act:
+                    await _notify_enrolled(env, user, act)
+        except Exception as exc:
+            await capture_exception(exc, req, env, "enroll_purchase")
+            failed = True
+    return enrolled, failed
+
+
 async def api_complete_checkout(req, env):
     body, bad_resp = await parse_json_object(req)
     if bad_resp:
@@ -6544,6 +6695,8 @@ async def api_complete_checkout(req, env):
     try:
         session = await _stripe_get_request(env, "/checkout/sessions/" + quote(session_id, safe=""))
         metadata = session.get("metadata") or {}
+        if metadata.get("kind") == "donation":
+            return err("Checkout session is a donation, not an activity checkout", 400)
         owner_kind = metadata.get("owner_kind") or "user"
         if owner_kind != owner["kind"]:
             return err("Checkout session does not belong to this cart", 403)
@@ -6554,47 +6707,8 @@ async def api_complete_checkout(req, env):
         if session.get("payment_status") != "paid":
             return err("Payment is not complete yet", 400)
         cart_id = metadata.get("cart_id") or ""
-        res = await env.DB.prepare(
-            "SELECT ci.activity_id,ci.unit_price_cents,"
-            "a.id,a.title,a.status,a.host_id,a.invite_only,a.max_students"
-            " FROM activity_cart_items ci"
-            " JOIN activities a ON a.id=ci.activity_id"
-            " WHERE ci.cart_id=?"
-        ).bind(cart_id).all()
-        enrolled = 0
         if owner["kind"] == "user":
-            # The cart stays editable while the buyer is on Stripe, so only
-            # enroll paid activities Stripe actually charged for (plus free ones).
-            line_items = await _stripe_get_request(
-                env,
-                "/checkout/sessions/" + quote(session_id, safe="")
-                + "/line_items?limit=100&expand[]=data.price.product",
-            )
-            paid_activity_ids = set()
-            for li in line_items.get("data") or []:
-                product = (li.get("price") or {}).get("product") or {}
-                activity_id = (product.get("metadata") or {}).get("activity_id") if isinstance(product, dict) else None
-                if activity_id:
-                    paid_activity_ids.add(activity_id)
-            for row in res.results or []:
-                is_free = int(getattr(row, "unit_price_cents", 0) or 0) <= 0
-                is_charged = row.activity_id in paid_activity_ids
-                if not is_free and not is_charged:
-                    continue
-                try:
-                    # Charged items are always enrolled, even if the activity is now full.
-                    if not is_charged and await _cart_rules_error(env, owner, row):
-                        continue
-                    insert_res = await env.DB.prepare(
-                        "INSERT OR IGNORE INTO enrollments (id,activity_id,user_id,role,status) VALUES (?,?,?,?,?)"
-                    ).bind(new_id(), row.activity_id, owner["user_id"], "participant", "active").run()
-                    meta = getattr(insert_res, "meta", None)
-                    changes = meta.get("changes") if isinstance(meta, dict) else getattr(meta, "changes", None)
-                    if changes != 0:
-                        enrolled += 1
-                        await _notify_enrolled(env, owner["user"], row)
-                except Exception as exc:
-                    await capture_exception(exc, req, env, "api_complete_checkout.enroll")
+            enrolled, _failed = await _enroll_purchase(req, env, owner["user"], cart_id, session_id)
             await env.DB.prepare(
                 "UPDATE activity_carts SET status='checked_out', updated_at=datetime('now') WHERE id=? AND user_id=? AND owner_kind='user'"
             ).bind(cart_id, owner["user_id"]).run()
@@ -6618,6 +6732,65 @@ async def api_complete_checkout(req, env):
     except Exception as exc:
         await capture_exception(exc, req, env, "api_complete_checkout")
         return err(str(exc), 500)
+
+
+def _stripe_signature_valid(payload: str, header: str, secret: str, tolerance: int = 300) -> bool:
+    """Check a Stripe-Signature header: https://docs.stripe.com/webhooks#verify-manually"""
+    timestamp = ""
+    signatures = []
+    for part in header.split(","):
+        key, _, value = part.strip().partition("=")
+        if key == "t":
+            timestamp = value
+        elif key == "v1":
+            signatures.append(value)
+    if not re.fullmatch(r"[0-9]{1,12}", timestamp) or abs(time.time() - int(timestamp)) > tolerance:
+        return False
+    expected = _hmac.new(secret.encode(), f"{timestamp}.{payload}".encode(), hashlib.sha256).hexdigest()
+    # Stripe sends one v1 signature per active secret while a secret is being rotated.
+    return any(_hmac.compare_digest(expected.encode(), s.encode()) for s in signatures)
+
+
+async def api_stripe_webhook(req, env):
+    """POST /api/stripe/webhook: enroll signed-in buyers who never return to the success page.
+
+    Safe to run more than once, and alongside api_complete_checkout.
+    """
+    secret = getattr(env, "STRIPE_WEBHOOK_SECRET", "") or ""
+    if not secret:
+        return err("Stripe webhook is not configured", 503)
+    payload = await req.text()
+    if not _stripe_signature_valid(payload, req.headers.get("Stripe-Signature") or "", secret):
+        return err("Invalid signature", 400)
+
+    try:
+        event = json.loads(payload)
+        session = event["data"]["object"]
+        metadata = session.get("metadata") or {}
+        # Delayed payment methods complete as "unpaid" and send async_payment_succeeded later.
+        if (
+            event.get("type") not in ("checkout.session.completed", "checkout.session.async_payment_succeeded")
+            or session.get("payment_status") != "paid"
+            or metadata.get("owner_kind") != "user"
+        ):
+            return ok(None, "Ignored")
+
+        session_id, user_id, cart_id = session["id"], metadata["user_id"], metadata["cart_id"]
+        _, failed = await _enroll_purchase(req, env, {"id": user_id}, cart_id, session_id)
+        if failed:
+            return err("Could not fulfill checkout", 500)  # Stripe retries failed deliveries
+        statements = [env.DB.prepare(
+            "UPDATE activity_carts SET status='checked_out', updated_at=datetime('now')"
+            " WHERE id=? AND user_id=? AND owner_kind='user'"
+        ).bind(cart_id, user_id), env.DB.prepare(
+            "UPDATE activity_checkout_sessions SET status='paid', completed_at=datetime('now'), amount_total=?"
+            " WHERE stripe_session_id=? AND user_id=? AND owner_kind='user' AND status<>'paid'"
+        ).bind(int(session.get("amount_total") or 0), session_id, user_id)]
+        await env.DB.batch(statements)
+        return ok(None, "Checkout fulfilled")
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_stripe_webhook")
+        return err("Could not fulfill checkout", 500)  # Stripe retries failed deliveries
 
 
 async def api_list_learning_intents(req, env):
@@ -10244,6 +10417,8 @@ async def _dispatch(request, env):
             return await api_create_checkout(request, env)
         if path == "/api/checkout/complete" and method == "POST":
             return await api_complete_checkout(request, env)
+        if path == "/api/stripe/webhook" and method == "POST":
+            return await api_stripe_webhook(request, env)
         if path == "/api/intents" and method == "GET":
             return await api_list_learning_intents(request, env)
         if path == "/api/intents" and method == "POST":
@@ -10254,6 +10429,8 @@ async def _dispatch(request, env):
 
         if path == "/api/donations/checkout" and method == "POST":
             return await api_create_donation_checkout(request, env)
+        if path == "/api/donations/complete" and method == "POST":
+            return await api_complete_donation(request, env)
 
         if path == "/api/admin/table-counts" and method == "GET":
             return await api_admin_table_counts(request, env)
