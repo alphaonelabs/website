@@ -5924,6 +5924,37 @@ async def api_create_donation_checkout(req, env):
         return err("Could not create donation checkout", 500)
 
 
+async def api_complete_donation(req, env):
+    """Mark a donation as paid once Stripe confirms it. Works signed out and is safe to repeat."""
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+    session_id = _legacy_text(body.get("session_id")).strip()
+    if not re.fullmatch(r"cs_[A-Za-z0-9_]+", session_id):
+        return err("Valid Stripe checkout session_id is required", 400)
+    try:
+        row = await env.DB.prepare(
+            "SELECT status FROM donation_checkout_sessions WHERE stripe_session_id=?"
+        ).bind(session_id).first()
+        if not row:
+            return err("Donation not found", 404)
+        if row.status != "paid":
+            session = await _stripe_get_request(env, "/checkout/sessions/" + quote(session_id, safe=""))
+            metadata = session.get("metadata") or {}
+            if metadata.get("kind") != "donation":
+                return err("Checkout session is not a donation", 400)
+            if session.get("payment_status") != "paid":
+                return err("Payment is not complete yet", 400)
+            await env.DB.prepare(
+                "UPDATE donation_checkout_sessions SET status='paid', completed_at=datetime('now'), amount_total=?"
+                " WHERE stripe_session_id=? AND status<>'paid'"
+            ).bind(int(session.get("amount_total") or 0), session_id).run()
+        return ok(None, "Thank you for your donation!")
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_complete_donation")
+        return err("Could not confirm donation", 500)
+
+
 async def serve_r2_media(path: str, env):
     bucket = getattr(env, "MY_BUCKET", None)
     if not bucket:
@@ -6501,6 +6532,8 @@ async def api_complete_checkout(req, env):
     try:
         session = await _stripe_get_request(env, "/checkout/sessions/" + quote(session_id, safe=""))
         metadata = session.get("metadata") or {}
+        if metadata.get("kind") == "donation":
+            return err("Checkout session is a donation, not an activity checkout", 400)
         owner_kind = metadata.get("owner_kind") or "user"
         if owner_kind != owner["kind"]:
             return err("Checkout session does not belong to this cart", 403)
@@ -10202,6 +10235,8 @@ async def _dispatch(request, env):
 
         if path == "/api/donations/checkout" and method == "POST":
             return await api_create_donation_checkout(request, env)
+        if path == "/api/donations/complete" and method == "POST":
+            return await api_complete_donation(request, env)
 
         if path == "/api/admin/table-counts" and method == "GET":
             return await api_admin_table_counts(request, env)

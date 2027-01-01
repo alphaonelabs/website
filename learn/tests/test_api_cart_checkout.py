@@ -7,6 +7,7 @@ Tests for Cart, Checkout, and Donation API handlers:
   * api_create_checkout()
   * api_complete_checkout()
   * api_create_donation_checkout()
+  * api_complete_donation()
 """
 
 import json
@@ -741,3 +742,156 @@ class TestApiCreateDonationCheckout:
             assert r.status == 500
             data = _parse(r)
             assert "Could not create donation checkout" in data["error"]
+
+
+# ===========================================================================
+# 8. api_complete_donation()
+# ===========================================================================
+
+class RecordingDB(MockDB):
+    """MockDB that also records the SQL of every prepared statement."""
+
+    def __init__(self, stmts=None):
+        super().__init__(stmts)
+        self.queries = []
+
+    def prepare(self, sql):
+        self.queries.append(sql)
+        return super().prepare(sql)
+
+
+class TestApiCompleteDonation:
+    SESSION_ID = "cs_test_donation_1"
+
+    def _req(self, payload=None, headers=None):
+        return json_request(
+            "/api/donations/complete", payload or {"session_id": self.SESSION_ID}, headers=headers or {}
+        )
+
+    def _stripe_session(self, **overrides):
+        session = {
+            "metadata": {"kind": "donation"},
+            "payment_status": "paid",
+            "amount_total": 2500,
+            "customer_details": {"name": "Dana Donor", "email": "donor@example.com"},
+        }
+        session.update(overrides)
+        return session
+
+    def _pending_db(self):
+        """Return (db, update_stmt) for a donation that is still pending."""
+        update_stmt = make_stmt()
+        db = RecordingDB([
+            make_stmt(first=MockRow(status="pending")),  # 1. SELECT status FROM donation_checkout_sessions
+            update_stmt,                                 # 2. UPDATE donation_checkout_sessions SET status='paid'
+        ])
+        return db, update_stmt
+
+    def _assert_marked_paid(self, db, update_stmt):
+        assert len(db.queries) == 2
+        update_sql = db.queries[1]
+        assert update_sql.startswith("UPDATE donation_checkout_sessions SET status='paid'")
+        assert "completed_at=datetime('now')" in update_sql
+        assert "status<>'paid'" in update_sql
+        update_stmt.bind.assert_called_once_with(2500, self.SESSION_ID)
+        update_stmt.bind.return_value.run.assert_awaited_once()
+
+    async def test_signed_out_success_marks_donation_paid(self):
+        stripe_mock = AsyncMock(return_value=self._stripe_session())
+        db, update_stmt = self._pending_db()
+        with patch.object(worker, "_stripe_get_request", new=stripe_mock):
+            r = await worker.api_complete_donation(self._req(), make_env(db=db))
+        assert r.status == 200
+        # Exact match: no donor name, email, message or amount is returned.
+        assert _parse(r) == {"success": True, "message": "Thank you for your donation!"}
+        self._assert_marked_paid(db, update_stmt)
+
+    async def test_signed_in_success_marks_donation_paid(self):
+        stripe_mock = AsyncMock(return_value=self._stripe_session(
+            metadata={"kind": "donation", "user_id": "usr-1"}
+        ))
+        db, update_stmt = self._pending_db()
+        with patch.object(worker, "_stripe_get_request", new=stripe_mock):
+            r = await worker.api_complete_donation(self._req(headers=_user_headers(uid="usr-1")), make_env(db=db))
+        assert r.status == 200
+        assert _parse(r)["success"] is True
+        self._assert_marked_paid(db, update_stmt)
+
+    async def test_already_paid_returns_200_without_stripe_or_update(self):
+        stripe_mock = AsyncMock()
+        db = RecordingDB([make_stmt(first=MockRow(status="paid"))])
+        with patch.object(worker, "_stripe_get_request", new=stripe_mock):
+            r = await worker.api_complete_donation(self._req(), make_env(db=db))
+        assert r.status == 200
+        assert _parse(r)["message"] == "Thank you for your donation!"
+        stripe_mock.assert_not_awaited()
+        assert len(db.queries) == 1
+
+    async def test_unknown_session_returns_404_without_stripe(self):
+        stripe_mock = AsyncMock()
+        db = RecordingDB([make_stmt(first=None)])
+        with patch.object(worker, "_stripe_get_request", new=stripe_mock):
+            r = await worker.api_complete_donation(self._req(), make_env(db=db))
+        assert r.status == 404
+        assert _parse(r)["error"] == "Donation not found"
+        stripe_mock.assert_not_awaited()
+        assert len(db.queries) == 1
+
+    async def test_invalid_session_id_format_returns_400(self):
+        db = RecordingDB()
+        r = await worker.api_complete_donation(self._req({"session_id": "invalid_id_format"}), make_env(db=db))
+        assert r.status == 400
+        assert "Valid Stripe checkout session_id is required" in _parse(r)["error"]
+        assert db.queries == []
+
+    async def test_unpaid_session_returns_400_without_update(self):
+        stripe_mock = AsyncMock(return_value=self._stripe_session(payment_status="unpaid"))
+        db, _ = self._pending_db()
+        with patch.object(worker, "_stripe_get_request", new=stripe_mock):
+            r = await worker.api_complete_donation(self._req(), make_env(db=db))
+        assert r.status == 400
+        assert "Payment is not complete yet" in _parse(r)["error"]
+        assert len(db.queries) == 1
+
+    async def test_non_donation_session_returns_400_without_update(self):
+        stripe_mock = AsyncMock(return_value=self._stripe_session(metadata={"owner_kind": "user"}))
+        db, _ = self._pending_db()
+        with patch.object(worker, "_stripe_get_request", new=stripe_mock):
+            r = await worker.api_complete_donation(self._req(), make_env(db=db))
+        assert r.status == 400
+        assert "Checkout session is not a donation" in _parse(r)["error"]
+        assert len(db.queries) == 1
+
+    async def test_stripe_failure_returns_generic_500(self):
+        stripe_mock = AsyncMock(side_effect=RuntimeError("Stripe secret detail"))
+        capture_mock = AsyncMock()
+        db, _ = self._pending_db()
+        with patch.object(worker, "_stripe_get_request", new=stripe_mock), \
+                patch.object(worker, "capture_exception", new=capture_mock):
+            r = await worker.api_complete_donation(self._req(), make_env(db=db))
+        assert r.status == 500
+        assert _parse(r) == {"error": "Could not confirm donation"}
+        capture_mock.assert_awaited_once()
+        assert len(db.queries) == 1
+
+    async def test_dispatch_routes_post_to_handler(self):
+        db = RecordingDB([make_stmt(first=MockRow(status="paid"))])
+        r = await worker._dispatch(self._req(), make_env(db=db))
+        assert r.status == 200
+        assert _parse(r)["message"] == "Thank you for your donation!"
+
+    async def test_api_complete_checkout_rejects_donation_session(self):
+        stripe_mock = AsyncMock(return_value=self._stripe_session(
+            metadata={"kind": "donation", "user_id": "usr-1"}
+        ))
+        db = RecordingDB()
+        with patch.object(worker, "_stripe_get_request", new=stripe_mock):
+            r = await worker.api_complete_checkout(
+                json_request(
+                    "/api/checkout/complete", {"session_id": self.SESSION_ID}, headers=_user_headers(uid="usr-1")
+                ),
+                make_env(db=db),
+            )
+        assert r.status == 400
+        assert "Checkout session is a donation" in _parse(r)["error"]
+        assert db.queries == []
