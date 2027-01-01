@@ -5,6 +5,7 @@ Handles all HTTP routing for the environmental monitoring platform.
 """
 
 import json
+import math
 from urllib.parse import urlparse, parse_qs
 
 from workers import WorkerEntrypoint, Response
@@ -165,7 +166,9 @@ async def _query_readings(request, env, parsed) -> Response:
     parameter = _first(params, "parameter")
     source = _first(params, "source")
     location = _first(params, "location")
-    limit = min(int(_first(params, "limit") or 100), 1000)
+    limit, limit_error = _parse_limit(params, default=100)
+    if limit_error:
+        return limit_error
     since = _first(params, "since")
 
     conditions = []
@@ -201,8 +204,12 @@ async def _query_readings(request, env, parsed) -> Response:
 async def _get_anomalies(request, env, parsed) -> Response:
     params = parse_qs(parsed.query)
     parameter = _first(params, "parameter")
-    limit = min(int(_first(params, "limit") or 200), 1000)
-    zscore_threshold = float(_first(params, "zscore_threshold") or 2.5)
+    limit, limit_error = _parse_limit(params, default=200)
+    if limit_error:
+        return limit_error
+    zscore_threshold, threshold_error = _parse_float(params, "zscore_threshold", default=2.5)
+    if threshold_error:
+        return threshold_error
 
     if not parameter:
         return _error("'parameter' query param is required")
@@ -233,7 +240,9 @@ async def _get_anomalies(request, env, parsed) -> Response:
 async def _get_trends(request, env, parsed) -> Response:
     params = parse_qs(parsed.query)
     parameter = _first(params, "parameter")
-    limit = min(int(_first(params, "limit") or 200), 1000)
+    limit, limit_error = _parse_limit(params, default=200)
+    if limit_error:
+        return limit_error
 
     if not parameter:
         return _error("'parameter' query param is required")
@@ -544,6 +553,34 @@ def _serve_dashboard() -> Response:
 def _first(params: dict, key: str):
     vals = params.get(key, [])
     return vals[0] if vals else None
+
+
+def _parse_limit(params: dict, default: int):
+    """Return a limit capped at 1000, or a 400 response when the value is invalid."""
+    raw = _first(params, "limit")
+    if raw is None or raw == "":
+        return default, None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return None, _error("'limit' must be an integer")
+    if value < 0:
+        return None, _error("'limit' must be a non-negative integer")
+    return min(value, 1000), None
+
+
+def _parse_float(params: dict, key: str, default: float):
+    """Return a float query value, or a 400 response when the value is not numeric."""
+    raw = _first(params, key)
+    if raw is None or raw == "":
+        return default, None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None, _error(f"'{key}' must be a number")
+    if not math.isfinite(value):
+        return None, _error(f"'{key}' must be a number")
+    return value, None
 
 
 def _rows_to_list(result) -> list[dict]:
