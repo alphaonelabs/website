@@ -16,8 +16,9 @@ JWT = "test-jwt-secret"
 
 
 @pytest.fixture(autouse=True)
-def clear_auth_rate_limit_state():
+def clear_auth_rate_limit_state(monkeypatch):
     worker._AUTH_RATE_LIMIT_STATE.clear()
+    monkeypatch.setattr(worker, "send_verification_email", AsyncMock(return_value=True))
     yield
     worker._AUTH_RATE_LIMIT_STATE.clear()
 

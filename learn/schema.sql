@@ -15,6 +15,8 @@ CREATE TABLE IF NOT EXISTS users (
     password_hash     TEXT NOT NULL,          -- PBKDF2-SHA256, per-user salt
     role              TEXT NOT NULL,          -- encrypt('host' | 'member')
     email_verified    INTEGER NOT NULL DEFAULT 0,
+    google_sub_hash   TEXT UNIQUE,             -- HMAC of Google OIDC subject
+    google_sub        TEXT,                    -- encrypt(Google OIDC subject)
     created_at        TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
