@@ -1,4 +1,4 @@
--- Migration 0017: Challenges, challenge submissions and points
+-- Migration 0022: Challenges, challenge submissions and points
 -- Ported from the Django site (web.Challenge, web.ChallengeSubmission, web.Points).
 
 CREATE TABLE IF NOT EXISTS challenges (
