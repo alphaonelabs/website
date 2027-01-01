@@ -436,6 +436,24 @@ for (const referral of [null, {value: ' INVITE '}]) {
 
 
 async def test_auth_config_reports_whether_google_is_available():
-    req = MockRequest(url="http://localhost/api/auth/config")
+    req = MockRequest(url="http://localhost:8787/api/auth/config")
     assert json.loads((await worker._dispatch(req, _env())).body) == {"google": True}
     assert json.loads((await worker._dispatch(req, make_env())).body) == {"google": False}
+
+
+@pytest.mark.parametrize("host,offered", [
+    ("site.example", True), ("learn.site.example", True), ("www.site.example", True),
+    ("evilsite.example", False), ("site.example.evil.test", False)])
+async def test_each_site_address_signs_in_on_itself(host, offered):
+    env = _env()
+    env.GOOGLE_REDIRECT_URI = "https://site.example/api/auth/google/callback"
+    config = await worker._dispatch(MockRequest(url=f"https://{host}/api/auth/config"), env)
+    assert json.loads(config.body) == {"google": offered}
+    start = await worker.api_google_oauth_start(MockRequest(
+        url=f"https://{host}/api/auth/google?transaction=" + "a" * 64,
+        headers={"CF-Connecting-IP": "127.0.0.1"}), env)
+    if offered:
+        assert parse_qs(urlparse(start.headers["Location"]).query)["redirect_uri"] == [
+            f"https://{host}/api/auth/google/callback"]
+    else:
+        assert start.status == 400
