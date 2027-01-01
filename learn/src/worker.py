@@ -5362,7 +5362,7 @@ _SSR_BRAND_HEAD = (
     '.a1s__drawer a{padding:12px 0;border-bottom:1px solid #d8d8d8;font:900 24px/1 var(--a1-font-display,"Barlow Condensed",sans-serif);text-transform:uppercase}'
     'html.dark .a1s__drawer a{border-bottom-color:#383838}'
     '.a1s__end>a1-sites{width:72px}'
-    '@media(max-width:1179px){.a1s__nav,.a1s__div,.a1s__end>a1-sites{display:none}.a1s__menu{display:block}}'
+    '@media(max-width:1279px){.a1s__nav,.a1s__div,.a1s__end>a1-sites{display:none}.a1s__menu{display:block}}'
     '@media(max-width:767px){.a1s__hide-sm{display:none}.a1s__word{font-size:22px}}'
     'a1-footer{display:block;min-height:280px;background:#000}html:not(.dark) a1-footer{background:#fff}</style>'
     '<script>(function(){var g={50:"#fbf8ee",100:"#f6efd9",200:"#ecdeb0",300:"#e2c66a",400:"#c7ab4f",500:"#9a8236",600:"#7c692e",700:"#685721",800:"#524520",900:"#3a3117",950:"#221d0d"};'

@@ -63,7 +63,7 @@
     .a1n__drawer-row > * { flex: 1; }
     .a1n__drawer-user { display: grid; gap: 4px; padding-top: 12px; border-top: 1px solid var(--n-soft); }
     .a1n__drawer-user a, .a1n__drawer-user button { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 0 4px; background: none; border: 0; color: var(--n-fg); font: 600 15px var(--a1-font-body, Inter, sans-serif); text-align: left; cursor: pointer; }
-    @media (width < 1280px) {
+    @media (max-width: 1279px) {
       .a1n__nav, .a1n__divider, .a1n__end > a1-sites { display: none; }
       .a1n__burger { display: inline-grid; }
       body:has(.a1n #mobile-menu:not(.hidden)) { overflow: hidden; }
