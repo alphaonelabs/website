@@ -229,6 +229,20 @@ function cancelAnimation() {
   }
 }
 
+// Returns a function that gives the seconds elapsed since its previous call, so
+// a simulation runs at the same speed at any frame rate. The step is capped:
+// a tab that was in the background resumes smoothly instead of jumping ahead.
+const MAX_FRAME_STEP = 0.1;
+function createFrameTimer() {
+  let last = null;
+  return () => {
+    const now = performance.now();
+    const dt = last === null ? 0 : Math.min((now - last) / 1000, MAX_FRAME_STEP);
+    last = now;
+    return dt;
+  };
+}
+
 function setOverlayStats(stats) {
   simOverlay.innerHTML = stats
     .map((s) => `<div class="sim-stat">${s}</div>`)
@@ -282,8 +296,10 @@ function simPendulum() {
   const W = canvas.width, H = canvas.height;
   const pivotX = W / 2, pivotY = 60;
   let angle, angularVel = 0, t = 0;
+  const frameStep = createFrameTimer();
 
   function loop() {
+    t += frameStep();
     const L = state.params.length || 1.0;
     const g = state.params.gravity || 9.81;
     const initAngle = ((state.params.angle || 15) * Math.PI) / 180;
@@ -338,7 +354,6 @@ function simPendulum() {
       { label: 'Length (m)', value: L.toFixed(2) },
     ]);
 
-    t += 0.016;
     state.animFrame = requestAnimationFrame(loop);
   }
   loop();
@@ -352,6 +367,7 @@ function simProjectile() {
   const scale = 6; // pixels per meter
   let launched = false, px = 0, py = 0, vx = 0, vy = 0, t = 0;
   let trail = [];
+  const frameStep = createFrameTimer();
 
   function computeMetrics() {
     const v0 = state.params.speed || 20;
@@ -377,7 +393,7 @@ function simProjectile() {
 
   function loop() {
     const g = state.params.gravity || 9.81;
-    const dt = 0.016;
+    const dt = frameStep();
 
     ctx.fillStyle = C.bg;
     ctx.fillRect(0, 0, W, H);
@@ -427,7 +443,9 @@ function simProjectile() {
       t += dt;
       trail.push({ x: px, y: py });
 
-      if (py >= groundY) {
+      // Only a falling ball can land: the first frame has a zero step, so the
+      // ball is still on the ground then.
+      if (vy > 0 && py >= groundY) {
         py = groundY;
         launched = false;
         trail.push({ x: px, y: py });
