@@ -83,6 +83,7 @@
       transition: color 0.2s, border-color 0.2s, background 0.2s;
     }
     nav.tabs button:hover { color: var(--clr-text); background: var(--clr-raised); }
+    nav.tabs button:focus-visible { outline: 2px solid var(--clr-text); outline-offset: -3px; }
     nav.tabs button.active {
       color: var(--clr-text);
       border-bottom-color: var(--clr-fill);
@@ -296,9 +297,9 @@
 
 <nav class="tabs" role="tablist" aria-label="Features">
   <button role="tab" aria-selected="true"  aria-controls="tab-caption"      id="btn-caption"      class="active">Captioning</button>
-  <button role="tab" aria-selected="false" aria-controls="tab-s2sign"       id="btn-s2sign"                     >Speech → Sign</button>
-  <button role="tab" aria-selected="false" aria-controls="tab-sign2s"       id="btn-sign2s"                     >Sign → Speech</button>
-  <button role="tab" aria-selected="false" aria-controls="tab-scene"        id="btn-scene"                      >Scene Description</button>
+  <button role="tab" aria-selected="false" aria-controls="tab-s2sign"       id="btn-s2sign" tabindex="-1">Speech → Sign</button>
+  <button role="tab" aria-selected="false" aria-controls="tab-sign2s"       id="btn-sign2s" tabindex="-1">Sign → Speech</button>
+  <button role="tab" aria-selected="false" aria-controls="tab-scene"        id="btn-scene" tabindex="-1">Scene Description</button>
 </nav>
 
 <main>
@@ -466,17 +467,33 @@ function showResultHTML(boxId, html) {
 /* ─────────────────────────────────────────────
    Tab navigation
    ───────────────────────────────────────────── */
-document.querySelectorAll("nav.tabs button").forEach(btn => {
-  btn.addEventListener("click", () => {
-    document.querySelectorAll("nav.tabs button").forEach(b => {
-      b.classList.remove("active");
-      b.setAttribute("aria-selected", "false");
-    });
-    document.querySelectorAll(".tab-panel").forEach(p => p.classList.remove("active"));
+const featureTabs = [...document.querySelectorAll('nav.tabs [role="tab"]')];
 
-    btn.classList.add("active");
-    btn.setAttribute("aria-selected", "true");
-    document.getElementById(btn.getAttribute("aria-controls")).classList.add("active");
+function activateFeatureTab(selectedTab) {
+  featureTabs.forEach(tab => {
+    const selected = tab === selectedTab;
+    tab.classList.toggle("active", selected);
+    tab.setAttribute("aria-selected", String(selected));
+    tab.tabIndex = selected ? 0 : -1;
+    document.getElementById(tab.getAttribute("aria-controls")).classList.toggle("active", selected);
+  });
+}
+
+featureTabs.forEach((tab, index) => {
+  tab.addEventListener("click", () => activateFeatureTab(tab));
+  tab.addEventListener("keydown", event => {
+    const last = featureTabs.length - 1;
+    let next;
+    switch (event.key) {
+      case "ArrowLeft": next = index === 0 ? last : index - 1; break;
+      case "ArrowRight": next = index === last ? 0 : index + 1; break;
+      case "Home": next = 0; break;
+      case "End": next = last; break;
+      default: return;
+    }
+    event.preventDefault();
+    activateFeatureTab(featureTabs[next]);
+    featureTabs[next].focus();
   });
 });
 
