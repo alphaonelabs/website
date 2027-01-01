@@ -269,6 +269,10 @@ CREATE TABLE IF NOT EXISTS mentorship_bookings (
     CHECK (status IN ('pending','confirmed','rejected','cancelled','completed')),
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   price_cents INTEGER NOT NULL DEFAULT 0,
+  payment_status TEXT NOT NULL DEFAULT 'none'
+    CHECK (payment_status IN ('none','unpaid','paid','refunded')),
+  stripe_session_id TEXT NOT NULL DEFAULT '',
+  payment_intent TEXT NOT NULL DEFAULT '',
   CHECK (end_ts > start_ts AND mentor_id <> learner_id)
 );
 CREATE INDEX IF NOT EXISTS idx_booking_mentor ON mentorship_bookings(mentor_id, start_ts);

@@ -1285,6 +1285,10 @@ _MENTORSHIP_DDL = [
         CHECK (status IN ('pending','confirmed','rejected','cancelled','completed')),
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       price_cents INTEGER NOT NULL DEFAULT 0,
+      payment_status TEXT NOT NULL DEFAULT 'none'
+        CHECK (payment_status IN ('none','unpaid','paid','refunded')),
+      stripe_session_id TEXT NOT NULL DEFAULT '',
+      payment_intent TEXT NOT NULL DEFAULT '',
       CHECK (end_ts > start_ts AND mentor_id <> learner_id)
     )""",
     "CREATE INDEX IF NOT EXISTS idx_booking_mentor ON mentorship_bookings(mentor_id, start_ts)",
@@ -1333,6 +1337,10 @@ async def init_db(env):
 
     legacy_alters = [
         "ALTER TABLE users ADD COLUMN legacy_user_id TEXT",
+        "ALTER TABLE mentorship_bookings ADD COLUMN payment_status TEXT NOT NULL DEFAULT 'none'"
+        " CHECK (payment_status IN ('none','unpaid','paid','refunded'))",
+        "ALTER TABLE mentorship_bookings ADD COLUMN stripe_session_id TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE mentorship_bookings ADD COLUMN payment_intent TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1",
         "ALTER TABLE users ADD COLUMN is_staff INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE users ADD COLUMN last_login TEXT",
@@ -4058,11 +4066,7 @@ async def api_delete_account(req, env):
                 await capture_exception(cleanup_exc, req, env, "api_delete_account.cleanup")
                 continue
         try:
-            await env.DB.prepare(
-                "UPDATE mentorship_bookings SET status='cancelled' "
-                "WHERE (mentor_id=? OR learner_id=?) "
-                "AND status IN ('pending','confirmed')"
-            ).bind(uid, uid).run()
+            await mentorship.release(SimpleNamespace(**globals()), req, env, uid)
         except Exception as cleanup_exc:
             await capture_exception(
                 cleanup_exc, req, env, "api_delete_account.mentorship"
@@ -7199,6 +7203,9 @@ async def api_stripe_webhook(req, env):
         event = json.loads(payload)
         session = event["data"]["object"]
         metadata = session.get("metadata") or {}
+        if metadata.get("kind") == "mentorship":
+            await mentorship.settle(SimpleNamespace(**globals()), env, session)
+            return ok(None, "Mentorship payment handled")
         # Delayed payment methods complete as "unpaid" and send async_payment_succeeded later.
         if (
             event.get("type") not in ("checkout.session.completed", "checkout.session.async_payment_succeeded")
