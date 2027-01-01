@@ -727,9 +727,8 @@ class TestApiCreateDonationCheckout:
             "url": "https://checkout.stripe.com/pay/cs_donation_123",
         })
 
-        env = make_env(db=MockDB([
-            make_stmt(),  # INSERT INTO donation_checkout_sessions
-        ]))
+        insert = make_stmt()  # INSERT INTO donation_checkout_sessions
+        env = make_env(db=MockDB([insert]))
 
         with patch.object(worker, "_stripe_form_request", new=stripe_mock):
             r = await worker.api_create_donation_checkout(
@@ -741,6 +740,13 @@ class TestApiCreateDonationCheckout:
             assert data["success"] is True
             assert data["data"]["session_id"] == "cs_donation_123"
             assert data["data"]["checkout_url"] == "https://checkout.stripe.com/pay/cs_donation_123"
+            assert None not in insert.bind.call_args.args  # D1 cannot bind None
+
+    async def test_signed_out_feedback_is_saved(self):
+        insert = make_stmt()  # INSERT INTO feedback_messages
+        r = await worker.api_feedback(json_request("/api/feedback", {"message": "Hi"}), make_env(db=MockDB([insert])))
+        assert r.status == 200
+        assert None not in insert.bind.call_args.args  # D1 cannot bind None
 
     async def test_authenticated_donation_success_attaches_user_id(self):
         stripe_mock = AsyncMock(return_value={
