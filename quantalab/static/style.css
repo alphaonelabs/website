@@ -240,6 +240,9 @@ input[type="range"]::-webkit-slider-thumb {
   border-radius: var(--radius-md); padding: 20px; margin-bottom: 20px;
 }
 .results-panel h3, .objectives-panel h3 { font-size: 1.35rem; margin-bottom: 14px; }
+.results-heading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 14px; }
+.results-heading h3 { margin-bottom: 0; }
+.results-heading button:disabled { opacity: 0.6; cursor: not-allowed; }
 .measurements { display: flex; flex-wrap: wrap; gap: 12px; }
 .measurement {
   background: var(--bg-raised); border: 1px solid var(--border);
