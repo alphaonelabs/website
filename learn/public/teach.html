@@ -541,6 +541,10 @@ document.getElementById('form-session').addEventListener('submit', async e => {
 
     const startTime = SessionTime.toUtc(document.getElementById('s-start').value);
     const endTime = SessionTime.toUtc(document.getElementById('s-end').value);
+    if (startTime === null || endTime === null) {
+        showMsg('ses-err', 'That time does not exist in your time zone. Choose another time.', true);
+        return;
+    }
     if (startTime && endTime && endTime <= startTime) {
         showMsg('ses-err', 'End time must be after start time', true);
         return;

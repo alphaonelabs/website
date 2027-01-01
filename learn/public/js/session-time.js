@@ -20,13 +20,27 @@ const SessionTime = (() => {
     return isNaN(date.getTime()) ? null : date;
   }
 
+  function parseCalendar(value) {
+    const match = STORED.exec(value || '');
+    if (!match) return null;
+    const date = parse(match[3] ? value : value + 'Z');
+    if (!match[3] && date && date.toISOString().slice(0, 10) !== match[1]) return null;
+    return date;
+  }
+
   function isLegacy(value) {
     return Boolean(value) && !hasZone(value);
   }
 
   /** datetime-local value -> "YYYY-MM-DD HH:MMZ". */
   function toUtc(local) {
-    const date = STORED.test(local || '') ? parse(local) : null;
+    const match = STORED.exec(local || '');
+    const date = match && parse(local);
+    if (date && !match[3]) {
+      // Date silently advances nonexistent local times through the spring DST gap.
+      const entered = match[1] + 'T' + match[2].slice(0, 5);
+      if (localMinutes(date) !== entered) return null;
+    }
     // Pass an invalid value on, so the server rejects it instead of saving no time.
     return date ? date.toISOString().slice(0, 16).replace('T', ' ') + 'Z' : (local || '');
   }
@@ -38,6 +52,10 @@ const SessionTime = (() => {
     if (!match[3]) return match[1] + 'T' + match[2];
     const date = parse(value);
     if (!date) return '';
+    return localMinutes(date);
+  }
+
+  function localMinutes(date) {
     return pad(date.getFullYear(), 4) + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate()) +
       'T' + pad(date.getHours()) + ':' + pad(date.getMinutes());
   }
@@ -47,7 +65,9 @@ const SessionTime = (() => {
     const formatter = new Intl.DateTimeFormat(undefined, DISPLAY);
     const from = hasZone(start) && parse(start);
     const to = hasZone(end) && parse(end);
-    if (from && to && from < to && formatter.formatRange) return formatter.formatRange(from, to);
+    if (from && to && from < to && formatter.formatRange && from.getTimezoneOffset() === to.getTimezoneOffset()) {
+      return formatter.formatRange(from, to);
+    }
 
     const note = ' (time zone not set)';
     const one = (value, date) => (date ? formatter.format(date) : value + note);
@@ -60,5 +80,5 @@ const SessionTime = (() => {
     return zone === 'Asia/Calcutta' ? 'Asia/Kolkata' : zone; // Chrome reports India by its old name
   }
 
-  return { parse, isLegacy, toUtc, toLocalInput, format, zoneName };
+  return { parse, parseCalendar, isLegacy, toUtc, toLocalInput, format, zoneName };
 })();

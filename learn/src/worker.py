@@ -4264,7 +4264,7 @@ def _update_matched_no_rows(result) -> bool:
 async def _load_hosted_session(session_id: str, user, env):
     """Return (session, None) when the caller hosts it, else (None, 404 or 403 response)."""
     session = await env.DB.prepare(
-        "SELECT s.id,s.title,s.description,s.start_time,s.end_time,s.location,s.status,"
+        "SELECT s.id,s.title,s.description,s.start_time,s.end_time,s.location,s.status,s.sequence,"
         "a.host_id,a.id AS activity_id,a.title AS activity_title,a.slug AS activity_slug"
         " FROM sessions s JOIN activities a ON a.id=s.activity_id WHERE s.id=?"
     ).bind(session_id).first()
@@ -4281,7 +4281,7 @@ async def _save_session_change(env, update, session_id: str, reset_reminders: bo
     if reset_reminders:
         stmts.append(
             env.DB.prepare(
-                "DELETE FROM notifications WHERE type='session_reminder' AND related_id=?"
+                "DELETE FROM notifications WHERE type='session_reminder' AND related_id=? AND changes()=1"
             ).bind(session_id)
         )
     results = await env.DB.batch(stmts)
@@ -4373,10 +4373,10 @@ async def api_update_session(session_id: str, req, env):
         sets += ["sequence=sequence+1", "updated_at=datetime('now')"]
 
         update = env.DB.prepare(
-            "UPDATE sessions SET " + ", ".join(sets) + " WHERE id=? AND status<>'cancelled'"
-        ).bind(*binds, session.id)
+            "UPDATE sessions SET " + ", ".join(sets) + " WHERE id=? AND status<>'cancelled' AND sequence=?"
+        ).bind(*binds, session.id, session.sequence)
         if not await _save_session_change(env, update, session.id, reset_reminders=time_changed):
-            return err(cancelled_msg, 409)  # cancelled after we loaded it
+            return err("Session changed or was cancelled. Refresh and try again.", 409)
     except Exception as exc:
         await capture_exception(exc, req, env, "api_update_session")
         return err("Could not update session — please try again", 500)
@@ -11548,7 +11548,7 @@ async def run_scheduled_reminders(env):
     enc = env.ENCRYPTION_KEY
     try:
         rows = await env.DB.prepare(
-            "SELECT s.id AS session_id,s.title AS session_title,s.start_time,a.id AS activity_id,a.slug AS activity_slug,a.title AS activity_title,e.user_id,u.email,u.username"
+            "SELECT s.id AS session_id,s.title AS session_title,s.start_time,s.sequence,a.id AS activity_id,a.slug AS activity_slug,a.title AS activity_title,e.user_id,u.email,u.username"
             " FROM sessions s JOIN activities a ON a.id=s.activity_id"
             " JOIN enrollments e ON e.activity_id=a.id AND e.status='active'"
             " JOIN users u ON u.id=e.user_id"
@@ -11565,24 +11565,24 @@ async def run_scheduled_reminders(env):
     frontend_url = _frontend_url(env)
     for row in rows.results or []:
         try:
-            existing = await env.DB.prepare(
-                "SELECT id FROM notifications WHERE user_id=? AND type='session_reminder' AND related_id=? LIMIT 1"
-            ).bind(row.user_id, row.session_id).first()
-            if existing:
-                continue
-            await _create_notification(
-                env,
-                row.user_id,
-                "session_reminder",
-                "Upcoming Session",
-                f"'{row.session_title or 'Session'}' for '{row.activity_title}' starts soon.",
-                related_id=row.session_id,
-                category="session",
-            )
             pref = await env.DB.prepare(
                 "SELECT session_notify FROM notification_preferences WHERE user_id=?"
             ).bind(row.user_id).first()
             if (not pref) or bool(getattr(pref, "session_notify", 1)):
+                # Claim only the selected revision, even if another cron run or edit raced us.
+                claim = await env.DB.prepare(
+                    "INSERT INTO notifications (id,user_id,type,title,message,related_id)"
+                    " SELECT ?,?,'session_reminder',?,?,s.id FROM sessions s"
+                    " WHERE s.id=? AND s.sequence=? AND s.status<>'cancelled'"
+                    " AND NOT EXISTS (SELECT 1 FROM notifications WHERE user_id=?"
+                    " AND type='session_reminder' AND related_id=s.id)"
+                ).bind(
+                    new_id(), row.user_id, await encrypt_aes("Upcoming Session", enc),
+                    await encrypt_aes(f"'{row.session_title or 'Session'}' for '{row.activity_title}' starts soon.", enc),
+                    row.session_id, row.sequence, row.user_id,
+                ).run()
+                if _update_matched_no_rows(claim):
+                    continue
                 email = await decrypt_aes(row.email or "", enc)
                 username = await decrypt_aes(row.username or "", enc)
                 if email and email != "[decryption error]" and "@" in email:
@@ -11597,7 +11597,7 @@ async def run_scheduled_reminders(env):
                         "You can manage notification preferences from your Alpha One Labs account.",
                     )
                     await _send_email(email, "Upcoming Alpha One Labs session", html, env)
-            sent += 1
+                sent += 1
         except Exception as exc:
             await capture_exception(exc, _env=env, where="run_scheduled_reminders.row")
     return {"sent": sent}

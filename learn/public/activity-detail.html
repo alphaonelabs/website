@@ -459,19 +459,10 @@
   }
 
   function formatGoogleCalendarUrl(title, startStr, endStr, details, location) {
-    function toGCalDate(s) {
-      const d = SessionTime.parse(s);
-      if (!d) return '';
-      return d.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
-    }
-    const start = toGCalDate(startStr);
-    let end = toGCalDate(endStr);
-    if (!end && start) {
-      const d = SessionTime.parse(startStr);
-      d.setHours(d.getHours() + 1);
-      end = d.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
-    }
-    const dates = (start && end) ? `${start}/${end}` : '';
+    const stamp = date => date.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+    const start = SessionTime.parseCalendar(startStr);
+    const end = SessionTime.parseCalendar(endStr) || (start && new Date(start.getTime() + 3600000));
+    const dates = start ? stamp(start) + '/' + stamp(end) : '';
     const params = new URLSearchParams({
       action: 'TEMPLATE',
       text: title || 'Activity Session',
@@ -623,20 +614,36 @@
       });
       const body = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(body.error || 'Could not save the session. Please try again.');
-      dialog.close();
-      await loadActivityDetail();
-      const status = document.getElementById('sessions-status');
-      status.textContent = doneMessage;
-      status.classList.add('pt-4');
-      status.focus();
     } catch (err) {
       if (!dialog.open) dialog.showModal(); // Chrome lets a second Escape close it while saving
       showDialogError(dialog, err instanceof TypeError ? 'Could not reach the server. Please try again.' : err.message);
+      return;
     } finally {
       dialogSaving = false;
       submit.disabled = false;
       submit.textContent = label;
     }
+    dialog.close();
+    await refreshSessions(doneMessage);
+  }
+
+  async function refreshSessions(doneMessage) {
+    const refreshed = await loadActivityDetail(true);
+    const status = document.getElementById('sessions-status');
+    status.textContent = doneMessage;
+    if (!refreshed) {
+      status.textContent += ' Could not refresh the session list. ';
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.textContent = 'Retry refresh';
+      retry.onclick = () => {
+        retry.disabled = true;
+        refreshSessions(doneMessage);
+      };
+      status.appendChild(retry);
+    }
+    status.classList.add('pt-4');
+    status.focus();
   }
 
   document.getElementById('sessions-list').addEventListener('click', e => {
@@ -657,6 +664,10 @@
     e.preventDefault();
     if (dialogSaving) return;
     const changes = editedSessionFields();
+    if (changes.start_time === null || changes.end_time === null) {
+      showDialogError(editDialog, 'That time does not exist in your time zone. Choose another time.');
+      return;
+    }
     if (!Object.keys(changes).length) {
       showDialogError(editDialog, 'Nothing has changed yet.');
       return;
@@ -969,14 +980,14 @@
     }
   }
 
-  async function loadActivityDetail() {
+  async function loadActivityDetail(refresh = false) {
     const ref = activityRefFromLocation();
     if (!ref) {
       window.location.replace('/activity');
       return;
     }
     try {
-      const embedded = readServerActivityDetail(ref);
+      const embedded = !refresh && readServerActivityDetail(ref);
       let data = embedded ? normalizeActivityDetailPayload(embedded) : null;
       if (!data) {
         const headers = token ? { Authorization: 'Bearer ' + token } : {};
@@ -986,7 +997,11 @@
         data = normalizeActivityDetailPayload(body);
       }
       renderActivity(data);
+      document.getElementById('activity-shell').classList.remove('hidden');
+      document.getElementById('not-found').classList.add('hidden');
+      return true;
     } catch (err) {
+      if (refresh) return false;
       document.getElementById('activity-shell').classList.add('hidden');
       document.getElementById('not-found').classList.remove('hidden');
       setText('not-found-message', err.message || 'This activity could not be loaded.');

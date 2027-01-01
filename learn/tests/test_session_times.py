@@ -341,3 +341,27 @@ class TestEditDialogFields:
             Object.keys(editInitial).forEach(n => {{ editForm.elements[n] = {{ value: n in edits ? edits[n] : editInitial[n] }}; }});
         """ + function.split("\n  }\n", 1)[0] + "\n}"
         assert _js("editedSessionFields()", "Asia/Kolkata", setup) == sent
+
+
+@needs_node
+def test_dst_transitions():
+    tz = "America/New_York"
+    assert _js("SessionTime.toUtc('2027-03-14T02:30')", tz) is None
+    assert _js("SessionTime.toUtc('2027-03-14T03:30')", tz) == "2027-03-14 07:30Z"
+    shown = _js("SessionTime.format('2027-11-07 05:30Z', '2027-11-07 06:30Z')", tz)
+    assert "EDT" in shown and "EST" in shown
+
+
+@needs_node
+def test_google_calendar_legacy_times():
+    page = (PUBLIC / "activity-detail.html").read_text(encoding="utf-8")
+    start = page.index("function formatGoogleCalendarUrl")
+    setup = page[start:page.index("function activeSessions", start)] + """
+        const dates = (start, end) => new URL(formatGoogleCalendarUrl('', start, end)).searchParams.get('dates');
+    """
+    assert _js("""[dates('2027-01-10 18:00', ''), dates('2027-01-10 18:00', '2027-01-10 20:00'),
+                   dates('2027-13-45 11:00', ''), dates('2027-11-07 05:30Z', '')]""",
+               "America/New_York", setup) == [
+        "20270110T180000Z/20270110T190000Z", "20270110T180000Z/20270110T200000Z",
+        None, "20271107T053000Z/20271107T063000Z",
+    ]
