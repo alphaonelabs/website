@@ -3783,10 +3783,10 @@ async def api_feedback(req, env):
 
     async def insert_feedback():
         await env.DB.prepare(
-            "INSERT INTO feedback_messages (id,user_id,name,email,message) VALUES (?,?,?,?,?)"
+            "INSERT INTO feedback_messages (id,user_id,name,email,message) VALUES (?,NULLIF(?,''),?,?,?)"  # D1 cannot bind None
         ).bind(
             new_id(),
-            user["id"] if user else None,
+            user["id"] if user else "",
             await encrypt_aes(name, env.ENCRYPTION_KEY),
             await encrypt_aes(email, env.ENCRYPTION_KEY),
             await encrypt_aes(message, env.ENCRYPTION_KEY),
@@ -5904,11 +5904,11 @@ async def api_create_donation_checkout(req, env):
         await env.DB.prepare(
             "INSERT INTO donation_checkout_sessions"
             " (id,user_id,stripe_session_id,status,amount_total,currency,message)"
-            " VALUES (?,?,?,?,?,?,?)"
+            " VALUES (?,NULLIF(?,''),?,?,?,?,?)"  # D1 cannot bind None
             " ON CONFLICT(stripe_session_id) DO UPDATE SET status=excluded.status,amount_total=excluded.amount_total"
         ).bind(
             new_id(),
-            user["id"] if user else None,
+            user["id"] if user else "",
             session_id,
             "pending",
             amount_cents,
