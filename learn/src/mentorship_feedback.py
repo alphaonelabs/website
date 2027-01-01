@@ -58,7 +58,8 @@ async def summary(w, env, uid, role):
                  else ("learner_id", "mentor_id"))
     table = "mentorship_reviews" if role == "mentor" else "mentorship_learner_feedback"
     counts = await many(env,
-        "SELECT CASE WHEN status='pending' AND start_ts<=CAST(strftime('%s','now') AS INTEGER)"
+        "SELECT CASE WHEN (status='pending' OR (status='confirmed' AND payment_status='unpaid'))"
+        " AND start_ts<=CAST(strftime('%s','now') AS INTEGER)"
         " THEN 'expired' ELSE status END AS s, COUNT(*) AS n"
         f" FROM mentorship_bookings WHERE {me}=? GROUP BY s", uid)
     score = await one(env, f"SELECT COUNT(*) AS n, AVG(r.rating) AS a FROM {table} r"

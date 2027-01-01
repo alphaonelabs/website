@@ -309,7 +309,7 @@ async function detail(id) {
         <p>
           <b>Price:</b>
           ${money(m.price_cents)}
-          ${m.price_cents ? ' (payment is not collected yet)' : ''}
+          ${m.price_cents ? ' (you pay after the mentor accepts)' : ''}
         </p>
 
         <button class="mb">Request session</button>
