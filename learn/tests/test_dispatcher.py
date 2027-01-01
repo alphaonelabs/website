@@ -213,6 +213,30 @@ class TestStaticFileServing:
         r = await worker._dispatch(req, env)
         assert r.status == 200
 
+    async def test_practice_labs_renders_shared_layout(self):
+        from pathlib import Path
+        from unittest.mock import MagicMock
+
+        public = Path(__file__).resolve().parents[1] / "public"
+        env = make_env()
+
+        async def get_static(key, *args, **kwargs):
+            if key in {"base.html", "practice-labs.html", "partials/navbar.html", "partials/footer.html"}:
+                return (public / key).read_text(encoding="utf-8")
+            return None
+
+        storage = MagicMock()
+        storage.get = AsyncMock(side_effect=get_static)
+        setattr(env, "__STATIC_CONTENT", storage)
+
+        request = MockRequest(method="GET", url="http://localhost/practice-labs?experiment=ohms_law")
+        response = await worker._dispatch(request, env)
+
+        assert response.status == 200
+        assert "<title>Practice labs - Alpha One Labs</title>" in response.body
+        assert 'src="/js/practice-labs.js"' in response.body
+        assert "{%" not in response.body
+
     async def test_missing_file_renders_404_template_without_raw_tags(self):
         from unittest.mock import MagicMock
         env = make_env()
