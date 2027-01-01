@@ -80,7 +80,10 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: '3.35.7'
       - run: flutter pub get
+      - run: flutter analyze --no-fatal-infos
+      - run: dart format --output=none --set-exit-if-changed lib test
       - run: flutter test
 
   # The one required status check: passes only when every check that ran passed.
