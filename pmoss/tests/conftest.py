@@ -24,9 +24,13 @@ class Headers:
         self._values[name.lower()] = value
 
 
+from urllib.parse import urlparse
+
+
 class URL:
     def __init__(self, url):
         self.url = url
+        self.pathname = urlparse(url).path
         self.searchParams = self
         self._params = {}
         if "?" in url:

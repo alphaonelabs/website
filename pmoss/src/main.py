@@ -56,7 +56,7 @@ async def on_fetch(request, env):
             return serve_js()
         
         if path == '/auth':
-            return handle_auth(env)
+            return await handle_auth(env)
         
         if path == '/auth/callback':
             return await handle_auth_callback(request, env)
