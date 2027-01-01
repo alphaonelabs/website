@@ -10663,10 +10663,18 @@ async def api_create_blog_comment(req, env, post_id: str):
             if not parent:
                 return None, "Parent comment not found", 400
         approved = 1 if (post.author_id == user_id or user.get("role") == "admin") else 0
-        await env.DB.prepare(
-            "INSERT INTO blog_comments (id, post_id, author_id, parent_id, content, is_approved) "
-            "VALUES (?, ?, ?, ?, ?, ?)"
-        ).bind(comment_id, post_id, user_id, parent_id or None, content, approved).run()
+        # D1 rejects a Python None (it reaches D1 as undefined), so a top-level comment
+        # leaves parent_id out and the column default (NULL) applies.
+        if parent_id:
+            await env.DB.prepare(
+                "INSERT INTO blog_comments (id, post_id, author_id, parent_id, content, is_approved) "
+                "VALUES (?, ?, ?, ?, ?, ?)"
+            ).bind(comment_id, post_id, user_id, parent_id, content, approved).run()
+        else:
+            await env.DB.prepare(
+                "INSERT INTO blog_comments (id, post_id, author_id, content, is_approved) "
+                "VALUES (?, ?, ?, ?, ?)"
+            ).bind(comment_id, post_id, user_id, content, approved).run()
         row = await env.DB.prepare(
             f"SELECT {_BLOG_COMMENT_COLUMNS} FROM blog_comments c "
             "JOIN users u ON u.id = c.author_id WHERE c.id = ?"
