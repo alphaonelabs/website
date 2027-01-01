@@ -1,4 +1,4 @@
--- Migration 0017: let hosts edit, reschedule and cancel sessions
+-- Migration 0021: let hosts edit, reschedule and cancel sessions
 -- status is one of: scheduled, rescheduled, cancelled. cancel_reason is encrypted.
 
 ALTER TABLE sessions ADD COLUMN status TEXT NOT NULL DEFAULT 'scheduled';
