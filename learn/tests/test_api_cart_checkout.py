@@ -14,7 +14,9 @@ Tests for Cart, Checkout, and Donation API handlers:
 import hashlib
 import hmac
 import json
+import sqlite3
 import time
+from asyncio import gather, sleep
 from unittest.mock import AsyncMock, patch
 import pytest
 
@@ -983,6 +985,124 @@ class TestApiCompleteCheckout:
             data = _parse(r)
             assert data["success"] is True
             assert data["data"]["guest"] is True
+
+    async def _claim(self, *, enroll_error=None, token=VALID_GUEST_TOKEN, buyer_token=VALID_GUEST_TOKEN, headers=None):
+        """Finish a guest's paid checkout as a signed-in user and record what was written."""
+        env = make_env()
+        guest_id = worker._guest_cart_id(MockRequest(headers=_guest_headers(buyer_token)), env)
+        stripe_mock = AsyncMock(side_effect=[
+            {
+                "metadata": {"owner_kind": "guest", "user_id": "", "guest_id": guest_id, "cart_id": "cart-guest"},
+                "payment_status": "paid",
+                "amount_total": 4900,
+            },
+            {"data": [{"price": {"product": {"metadata": {"activity_id": "act-paid"}}}}]},
+        ])
+        claim, enroll, cart = make_stmt(), make_stmt(), make_stmt()
+        claim.bind.return_value.run = AsyncMock(return_value=MockRow(meta={"changes": 1}))
+        enroll.bind.return_value.run = AsyncMock(return_value=MockRow(meta={"changes": 1}), side_effect=enroll_error)
+        env.DB = MockDB([
+            claim,
+            make_stmt(all_results=[_paid_row("act-paid", price=4900)]),
+            enroll,
+            cart,
+            make_stmt(),
+        ])
+        if headers is None:
+            headers = {**_guest_headers(token), **_user_headers(uid="usr-1")}
+        with patch.object(worker, "_stripe_get_request", new=stripe_mock), \
+                patch.object(worker, "_notify_enrolled", new=AsyncMock()):
+            r = await worker.api_complete_checkout(self._req({"session_id": "cs_test_1"}, headers=headers), env)
+        return r, guest_id, claim, enroll, cart
+
+    async def test_signed_in_user_claims_their_guest_purchase(self):
+        r, guest_id, claim, enroll, cart = await self._claim()
+        assert r.status == 200
+        assert _parse(r)["data"] == {"enrolled": 1, "guest": False}
+        assert claim.bind.call_args.args == ("usr-1", "cs_test_1", guest_id, "usr-1")
+        assert enroll.bind.call_args.args[1:3] == ("act-paid", "usr-1")
+        assert cart.bind.call_args.args == ("cart-guest", "usr-1", guest_id)
+
+    async def test_only_one_account_can_claim_and_it_can_retry(self):
+        """Runs the real SQL, because MockDB cannot check the ownership condition."""
+        conn = sqlite3.connect(":memory:")
+        conn.executescript("""
+            CREATE TABLE activity_cart_items (cart_id, activity_id, unit_price_cents);
+            CREATE TABLE activities (id, title, status, host_id, invite_only, max_students);
+            CREATE TABLE activity_carts (id, user_id, guest_id, owner_kind, status, updated_at);
+            CREATE TABLE activity_checkout_sessions
+                (user_id, guest_id, owner_kind, stripe_session_id, status, completed_at, amount_total);
+            CREATE TABLE enrollments (id, activity_id, user_id, role, status, UNIQUE (activity_id, user_id));
+            INSERT INTO activities VALUES ('act-paid', 'Paid', 'published', 'host-1', 0, 0);
+            INSERT INTO activity_cart_items VALUES ('cart-guest', 'act-paid', 4900);
+        """)
+
+        class Statement:
+            def __init__(self, sql):
+                self.sql = sql
+
+            def bind(self, *args):
+                self.args = args
+                return self
+
+            async def all(self):
+                await sleep(0)  # let the other claim run, as D1 calls do
+                rows = conn.execute(self.sql, self.args)
+                names = [column[0] for column in rows.description]
+                return MockRow(results=[MockRow(**dict(zip(names, row))) for row in rows])
+
+            async def run(self):
+                await sleep(0)
+                return MockRow(meta={"changes": conn.execute(self.sql, self.args).rowcount})
+
+        env = make_env(db=MockRow(prepare=Statement))
+        guest_id = worker._guest_cart_id(MockRequest(headers=_guest_headers()), env)
+        conn.execute("INSERT INTO activity_carts VALUES ('cart-guest', NULL, ?, 'guest', 'open', '')", (guest_id,))
+        conn.execute(
+            "INSERT INTO activity_checkout_sessions VALUES (NULL, ?, 'guest', 'cs_test_1', 'unpaid', NULL, 0)",
+            (guest_id,),
+        )
+
+        async def stripe(_env, path):
+            if "line_items" in path:
+                return {"data": [{"price": {"product": {"metadata": {"activity_id": "act-paid"}}}}]}
+            return {
+                "metadata": {"owner_kind": "guest", "guest_id": guest_id, "cart_id": "cart-guest"},
+                "payment_status": "paid",
+                "amount_total": 4900,
+            }
+
+        async def claim(uid):
+            headers = {**_guest_headers(), **_user_headers(uid=uid)}
+            r = await worker.api_complete_checkout(self._req({"session_id": "cs_test_1"}, headers=headers), env)
+            return r.status
+
+        with patch.object(worker, "_stripe_get_request", new=stripe):
+            together = await gather(claim("usr-1"), claim("usr-2"))
+            again = [await claim("usr-1"), await claim("usr-2")]
+        assert sorted(together) == [200, 409]
+        assert again == together
+        winner = "usr-1" if together[0] == 200 else "usr-2"
+        assert conn.execute("SELECT activity_id, user_id FROM enrollments").fetchall() == [("act-paid", winner)]
+        assert conn.execute("SELECT user_id, status FROM activity_checkout_sessions").fetchall() == [(winner, "paid")]
+        assert conn.execute("SELECT status FROM activity_carts").fetchall() == [("checked_out",)]
+
+    async def test_failed_enrollment_is_not_reported_as_unlocked(self):
+        r, _, _, _, cart = await self._claim(enroll_error=RuntimeError("D1 is down"))
+        assert r.status == 500
+        cart.bind.assert_not_called()
+
+    async def test_guest_purchase_needs_the_token_that_paid(self):
+        r, _, claim, enroll, _ = await self._claim(token="gct_another-browser-token-000000")
+        assert r.status == 403
+        claim.bind.assert_not_called()
+        enroll.bind.assert_not_called()
+
+    async def test_guest_purchase_cannot_be_claimed_without_a_guest_token(self):
+        r, _, claim, enroll, _ = await self._claim(headers=_user_headers(uid="usr-1"))
+        assert r.status == 403
+        claim.bind.assert_not_called()
+        enroll.bind.assert_not_called()
 
 
 # ===========================================================================

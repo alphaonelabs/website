@@ -34,24 +34,56 @@
     function cartHeaders() {
       const headers = { 'Content-Type': 'application/json' };
       if (token) headers.Authorization = 'Bearer ' + token;
-      else headers['X-Guest-Cart'] = getGuestCartToken();
+      // Sent when signed in too, so a guest purchase can be moved to the account.
+      const guestToken = getGuestCartToken();
+      if (guestToken) headers['X-Guest-Cart'] = guestToken;
       return headers;
     }
-    async function completeCheckout() {
-      const params = new URLSearchParams(location.search);
-      const sessionId = params.get('session_id');
-      if (!sessionId) throw new Error('Missing checkout session.');
-      if (!token && !getGuestCartToken()) throw new Error('Missing guest cart session. Please contact support with your Stripe receipt.');
+    // Guest checkouts waiting for sign-in. Login reads this list to bring the buyer back here.
+    function updatePendingCheckouts(change) {
+      try {
+        const ids = change(JSON.parse(localStorage.getItem('pending_guest_checkouts') || '[]'));
+        localStorage.setItem('pending_guest_checkouts', JSON.stringify(ids));
+        return ids;
+      } catch (_) {
+        return [];
+      }
+    }
+    async function confirmCheckout(sessionId) {
       const res = await fetch('/api/checkout/complete', {
         method: 'POST',
         headers: cartHeaders(),
         body: JSON.stringify({ session_id: sessionId })
       });
       const body = await res.json();
+      // The server also answers as a guest when the sign-in has expired, so check its answer, not the token.
+      if (res.ok && body.data.guest) {
+        updatePendingCheckouts(ids => [...new Set([...ids, sessionId])]);
+        // The buyer may have signed in from another tab while this was loading.
+        if (!token && localStorage.getItem('edu_token')) location.reload();
+      } else if (res.ok || res.status === 403 || res.status === 409) {
+        // Claimed, or refused for good. Anything else stays so the buyer can retry.
+        updatePendingCheckouts(ids => ids.filter(id => id !== sessionId));
+      }
       if (!res.ok) throw new Error(body.error || 'Could not confirm checkout.');
+      return body;
+    }
+    async function completeCheckout() {
+      const params = new URLSearchParams(location.search);
+      const sessionId = params.get('session_id');
+      if (!sessionId) throw new Error('Missing checkout session.');
+      if (!token && !getGuestCartToken()) throw new Error('Missing guest cart session. Please contact support with your Stripe receipt.');
+      let earlierError = '';
+      if (token) {
+        for (const id of updatePendingCheckouts(ids => ids)) {
+          if (id !== sessionId) await confirmCheckout(id).catch(err => { earlierError = err.message; });
+        }
+      }
+      const body = await confirmCheckout(sessionId);
       document.getElementById('status-icon').innerHTML = '<i class="fas fa-check text-3xl text-teal-600 dark:text-teal-400"></i>';
       document.getElementById('status-title').textContent = 'Payment confirmed';
       document.getElementById('status-copy').textContent = body.message || 'Your activities are now available on your dashboard.';
+      if (earlierError) document.getElementById('status-copy').textContent += ' An earlier purchase could not be added: ' + earlierError;
       if (!token) {
         const link = document.getElementById('primary-link');
         link.href = '/login?tab=register';

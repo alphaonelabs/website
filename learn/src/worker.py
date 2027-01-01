@@ -6698,9 +6698,16 @@ async def api_complete_checkout(req, env):
         if metadata.get("kind") == "donation":
             return err("Checkout session is a donation, not an activity checkout", 400)
         owner_kind = metadata.get("owner_kind") or "user"
-        if owner_kind != owner["kind"]:
+        # A guest who pays and then signs in claims the purchase with the guest
+        # cart token that made it. A matching email alone is not proof.
+        claiming = owner["kind"] == "user" and owner_kind == "guest"
+        if claiming:
+            guest_id = _guest_cart_id(req, env)
+            if not guest_id or metadata.get("guest_id") != guest_id:
+                return err("Checkout session does not belong to this cart", 403)
+        elif owner_kind != owner["kind"]:
             return err("Checkout session does not belong to this cart", 403)
-        if owner["kind"] == "user" and metadata.get("user_id") != owner["user_id"]:
+        elif owner["kind"] == "user" and metadata.get("user_id") != owner["user_id"]:
             return err("Checkout session does not belong to this user", 403)
         if owner["kind"] == "guest" and metadata.get("guest_id") != owner["guest_id"]:
             return err("Checkout session does not belong to this guest cart", 403)
@@ -6708,13 +6715,28 @@ async def api_complete_checkout(req, env):
             return err("Payment is not complete yet", 400)
         cart_id = metadata.get("cart_id") or ""
         if owner["kind"] == "user":
-            enrolled, _failed = await _enroll_purchase(req, env, owner["user"], cart_id, session_id)
+            if claiming:
+                # The WHERE clause lets only one account claim a purchase, while
+                # still letting that account retry.
+                claim_res = await env.DB.prepare(
+                    "UPDATE activity_checkout_sessions SET user_id=?"
+                    " WHERE stripe_session_id=? AND guest_id=? AND owner_kind='guest'"
+                    " AND (user_id IS NULL OR user_id=?)"
+                ).bind(owner["user_id"], session_id, guest_id, owner["user_id"]).run()
+                meta = getattr(claim_res, "meta", None)
+                changes = meta.get("changes") if isinstance(meta, dict) else getattr(meta, "changes", None)
+                if changes == 0:
+                    return err("This purchase is already attached to another account", 409)
+            enrolled, enroll_failed = await _enroll_purchase(req, env, owner["user"], cart_id, session_id)
+            if enroll_failed:
+                # Leave the checkout open so the buyer can retry; finished enrollments are kept.
+                return err("Payment confirmed, but we could not add every activity. Please reload this page.", 500)
             await env.DB.prepare(
-                "UPDATE activity_carts SET status='checked_out', updated_at=datetime('now') WHERE id=? AND user_id=? AND owner_kind='user'"
-            ).bind(cart_id, owner["user_id"]).run()
+                "UPDATE activity_carts SET status='checked_out', updated_at=datetime('now') WHERE id=? AND ((owner_kind='user' AND user_id=?) OR (owner_kind='guest' AND guest_id=?))"
+            ).bind(cart_id, owner["user_id"], guest_id if claiming else "").run()
             await env.DB.prepare(
-                "UPDATE activity_checkout_sessions SET status='paid', completed_at=datetime('now'), amount_total=? WHERE stripe_session_id=? AND user_id=? AND owner_kind='user'"
-            ).bind(int(session.get("amount_total") or 0), session_id, owner["user_id"]).run()
+                "UPDATE activity_checkout_sessions SET status='paid', completed_at=datetime('now'), amount_total=? WHERE stripe_session_id=? AND user_id=? AND owner_kind=?"
+            ).bind(int(session.get("amount_total") or 0), session_id, owner["user_id"], owner_kind).run()
             return ok({"enrolled": enrolled, "guest": False}, "Payment confirmed and activities unlocked")
 
         customer_details = session.get("customer_details") or {}
@@ -6727,7 +6749,7 @@ async def api_complete_checkout(req, env):
         ).bind(int(session.get("amount_total") or 0), guest_email, session_id, owner["guest_id"]).run()
         return ok(
             {"enrolled": 0, "guest": True},
-            "Payment confirmed. Create or sign in to an account when you want these activities attached to your dashboard.",
+            "Payment confirmed. Create an account or sign in using this browser to add these activities to your dashboard.",
         )
     except Exception as exc:
         await capture_exception(exc, req, env, "api_complete_checkout")
