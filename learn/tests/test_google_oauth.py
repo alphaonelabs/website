@@ -235,7 +235,7 @@ class TestGoogleOAuthCallback:
             return
         assert response.status == 302
         update_sql = next(sql for sql in db.queries if "UPDATE users SET google_sub_hash" in sql)
-        assert "AND google_sub_hash IS NULL" in update_sql
+        assert "AND google_sub_hash IS NULL AND email_verified=1 AND email_hash=?" in update_sql
 
     async def test_refuses_link_to_an_account_with_another_google_subject(self, monkeypatch):
         identity = {"sub": "attacker-subject", "email": "person@example.com",

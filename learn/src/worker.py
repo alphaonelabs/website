@@ -2266,8 +2266,8 @@ async def api_google_oauth_callback(req, env):
                                     headers={"Set-Cookie": clear_cookie, "Content-Type": "text/plain"})
                 await env.DB.prepare(
                     "UPDATE users SET google_sub_hash=?,google_sub=? WHERE id=? AND google_sub_hash IS NULL"
-                )\
-                    .bind(sub_hash, await encrypt_aes(claims["sub"], enc), row.id).run()
+                    " AND email_verified=1 AND email_hash=?"  # unchanged if the account was deleted meanwhile
+                ).bind(sub_hash, await encrypt_aes(claims["sub"], enc), row.id, email_hash).run()
                 linked_row = await env.DB.prepare(
                     "SELECT google_sub_hash FROM users WHERE id=?"
                 ).bind(row.id).first()
