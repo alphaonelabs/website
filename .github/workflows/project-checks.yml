@@ -62,6 +62,9 @@ jobs:
         run: |
           npm ci
           if jq -e '.scripts.build' package.json >/dev/null; then npm run build; fi
+      - name: Test virtual campus
+        if: matrix.project == 'virtual'
+        run: npm test
       - name: Build GSoC ideas page
         if: matrix.project == 'gsoc'
         run: pip install markdown && python scripts/build_ideas.py
