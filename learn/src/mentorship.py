@@ -335,7 +335,7 @@ async def book(w, env, uid, body):
     if not row:
         await require_live(env, uid)
         await approved(env, mentor.user_id)
-        raise Bad("That time overlaps another booking", 409)
+        raise Bad("That time is no longer available. Reload and try again.", 409)
 
     await notify(
         w, env, mentor.user_id, "New booking request",

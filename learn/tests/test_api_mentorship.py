@@ -610,5 +610,7 @@ async def test_booking_fails_if_start_passes_before_insert(env, monkeypatch):
 
     monkeypatch.setattr(mentorship, "offered", stale_offer)
     monkeypatch.setattr(mentorship, "time", SimpleNamespace(time=lambda: 0))
-    assert (await book(env, "amy", 1000))[0] == 409
+    status, res = await book(env, "amy", 1000)
+    assert status == 409
+    assert res["error"] == "That time is no longer available. Reload and try again."
     assert count(env, "mentorship_bookings") == 0
