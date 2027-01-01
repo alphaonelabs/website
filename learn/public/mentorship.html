@@ -1,0 +1,133 @@
+{% extends "base.html" %}
+{% block title %}Mentorship - Alpha One Labs{% endblock %}
+{% block content %}
+{% include "partials/mentorship-js.html" %}
+<main class="mw">
+  <h1 id="title">Learner dashboard</h1>
+  <nav class="tabs"><a class="tab" id="t-learner" href="/mentorship">Learner</a><a class="tab" id="t-mentor" href="/mentorship?view=mentor">Mentor</a><a class="tab" href="/mentors">Find a mentor</a></nav>
+  <p id="msg" role="status"></p>
+  <div id="list">Loading…</div>
+  <div id="availability"></div>
+</main>
+<script>
+const role = new URLSearchParams(location.search).get('view') === 'mentor' ? 'mentor' : 'learner';
+const button = (b, action, label) => `<button class="mb ${['reject', 'cancel'].includes(action) ? 'alt' : ''}" data-id="${h(b.id)}" data-action="${action}">${label}</button>`;
+
+function booking(b) {
+  const future = b.start_ts * 1000 > Date.now(), mentor = role === 'mentor';
+  let out = `<article class="mc">${badge(b.status)}<h2>${h(b.topic)}</h2>
+  <p><b>${h(when(b.start_ts))}</b> (${(b.end_ts - b.start_ts) / 60} min) with ${h(b.other_name)} · ${money(b.price_cents)}</p>
+    <p>${h(b.objectives)}</p>`;
+  if (b.meeting_link) out += `<p><a href="${h(b.meeting_link)}" target="_blank" rel="noopener noreferrer">Join meeting</a></p>`;
+  if (mentor && b.status === 'pending') out += button(b, 'accept', 'Accept') + button(b, 'reject', 'Reject');
+  if (future && (b.status === 'confirmed' || (!mentor && b.status === 'pending'))) out += button(b, 'cancel', 'Cancel');
+  if (mentor && !future && b.status === 'confirmed') out += button(b, 'complete', 'Mark completed');
+  if (mentor && ['confirmed', 'completed'].includes(b.status)) out += `
+    <form data-id="${h(b.id)}" data-action="session">
+      <label>Meeting link<input class="mi" type="url" name="meeting_link" value="${h(b.meeting_link)}"></label>
+      <label>Private notes<textarea class="mi" name="private_notes" maxlength="5000">${h(b.private_notes)}</textarea></label>
+      <button class="mb">Save</button></form>`;
+  if (!mentor && b.status === 'completed') out += b.reviewed ? '<p>Feedback submitted.</p>' : `
+    <form data-id="${h(b.id)}" data-action="review">
+      <label>Rating (1–5)<input class="mi" type="number" name="rating" min="1" max="5" required></label>
+      <label>Feedback<textarea class="mi" name="comment" maxlength="2000"></textarea></label>
+      <button class="mb">Submit feedback</button></form>`;
+  return out + '</article>';
+}
+
+async function load() {
+  const all = (await api('/api/mentorship/bookings')).filter(b => b.role === role);
+  const groups = [[role === 'mentor' ? 'Incoming requests' : 'Pending requests', ['pending']],
+    ['Upcoming sessions', ['confirmed']], ['Completed sessions', ['completed']],
+    ['History: cancelled, rejected, expired', ['cancelled', 'rejected', 'expired']]];
+  $('list').innerHTML = groups.map(([title, states]) => {
+    const items = all.filter(b => states.includes(b.status));
+    if (states[0] === 'confirmed') items.reverse();
+    return `<h2>${title} (${items.length})</h2>${items.length
+      ? `<div class="grid-cards">${items.map(booking).join('')}</div>` : empty('Nothing here yet.')}`;
+  }).join('');
+  $('list').querySelectorAll('form').forEach(f => onSubmit(f, d => {
+    if (f.dataset.action === 'review') d.rating = Number(d.rating);
+    return send(f.dataset.id, f.dataset.action, d);
+  }));
+}
+async function send(id, action, body) {
+  try {
+    await api(`/api/mentorship/bookings/${id}/${action}`, action === 'session' ? 'PATCH' : 'POST', body);
+    say('Saved.');
+  } catch (e) { if (!body) await load(); throw e; }
+  await load();
+}
+$('list').onclick = e => {
+  const b = e.target.closest('button[data-action]');
+  if (b) guard(b, () => send(b.dataset.id, b.dataset.action));
+};
+
+const minutes = t => Number(t.slice(0, 2)) * 60 + Number(t.slice(3));
+const clock = m => String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0');
+
+function editProfile(m) {
+  const area = (name, label, value) => `<label>${label}<textarea class="mi" name="${name}" required>${h(value)}</textarea></label>`;
+  const input = (name, label, value) => `<label>${label}<input class="mi" name="${name}" value="${h(value)}"></label>`;
+  $('availability').insertAdjacentHTML('beforebegin', `<h2>My profile</h2><form id="pf" class="mc">
+    ${area('bio', 'Biography', m.bio)}${area('expertise', 'Expertise', m.expertise)}${area('skills', 'Skills', m.skills)}
+    ${input('years', 'Years of experience', m.years)}${input('languages', 'Languages (comma separated)', m.languages.join(', '))}
+    ${input('links', 'Links (separated by spaces)', m.links.join(' '))}${input('price', 'Price per session in USD (0 is free)', m.price_cents / 100)}
+    <button class="mb">Save profile</button></form>`);
+  onSubmit($('pf'), async ({price, ...d}) => {
+    if (!price.trim()) throw new Error('Enter a price (0 for free)');
+    await api('/api/mentors/me', 'PUT', {...d, years: Number(d.years), languages: list(d.languages),
+      links: d.links.split(/\s+/).filter(Boolean), price_cents: Math.round(Number(price) * 100)});
+    say('Profile saved.');
+  });
+}
+
+async function availability() {
+  const me = await api('/api/mentors/me');
+  if (me.status !== 'approved') {
+    $('availability').textContent = 'Mentor status: ' + me.status + '. Apply on the Mentors page.';
+    return;
+  }
+  editProfile(me);   
+  const a = await api('/api/mentors/me/availability');
+  const days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+  $('availability').innerHTML = `<h2>Availability</h2><form id="av" class="mc">
+   <label>Time zone<input class="mi" name="timezone" value="${h(me.timezone)}" required></label>
+    <label>Session length<select class="mi" name="slot_minutes">
+      ${[30, 60].map(n => `<option value="${n}" ${n === me.slot_minutes ? 'selected' : ''}>${n} minutes</option>`).join('')}
+    </select></label>
+    <div class="days">${days.map((d, i) => `<fieldset><legend>${d}</legend>${
+      [...a.rules.filter(x => x.weekday === i).sort((x, y) => x.start_min - y.start_min), null]
+        .map(r => `<input type="time" class="mi" aria-label="${d} start" value="${r ? clock(r.start_min) : ''}">
+          <input type="time" class="mi" aria-label="${d} end" value="${r ? clock(r.end_min % 1440) : ''}">`).join('')
+    }</fieldset>`).join('')}</div>
+    <p class="muted">An end of 00:00 means midnight. To add more than one new interval on a day, save and reload.</p>
+    <p class="muted">Leave a day blank if you are unavailable.</p>
+    <label>Blocked dates (YYYY-MM-DD, separated by spaces)
+      <input class="mi" name="blocked" value="${h(a.blocked_dates.join(' '))}"></label>
+    <button class="mb">Save availability</button></form>`;
+  onSubmit($('av'), async d => {
+    const rules = [];
+    $('av').querySelectorAll('fieldset').forEach((set, i) => {
+      const times = [...set.querySelectorAll('input')].map(x => x.value);
+      for (let j = 0; j < times.length; j += 2) {
+        const [start, end] = [times[j], times[j + 1]];
+        if (!start && !end) continue;
+        if (!start || !end) throw new Error(days[i] + ' needs both a start and an end time');
+        rules.push({weekday: i, start_min: minutes(start), end_min: minutes(end) || 1440});
+      }
+    });
+    await api('/api/mentors/me/availability', 'PUT', {timezone: d.timezone,
+      slot_minutes: Number(d.slot_minutes), rules, blocked_dates: d.blocked.split(/\s+/).filter(Boolean)});
+    say('Availability saved.');
+  });
+}
+
+$('t-' + role).setAttribute('aria-current', 'page');
+if (!token) location.href = '/login';
+else guard(null, async () => {
+  if (role === 'mentor') { $('title').textContent = 'Mentor dashboard'; await availability(); }
+  await load();
+});
+</script>
+{% endblock %}

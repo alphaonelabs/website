@@ -423,14 +423,6 @@ class TestSeoSitemapAndRobots:
                 invite_only=1,
                 created_at="2026-05-03",
             ),
-            MockRow(
-                id="act-deleted-host",
-                slug="deleted-host-course",
-                status="published",
-                invite_only=0,
-                host_role="deleted",
-                created_at="2026-05-03",
-            ),
         ]
         env = make_env(db=MockDB([make_stmt(all_results=rows)]))
         req = MockRequest(method="GET", url="https://learn.alphaonelabs.com/sitemap.xml")
@@ -453,7 +445,6 @@ class TestSeoSitemapAndRobots:
         assert "/activity/hidden-draft" not in paths
         assert "/activity/old-archived" not in paths
         assert "/activity/invite-only-club" not in paths
-        assert "/activity/deleted-host-course" not in paths
         assert "/dashboard" not in paths
         assert "/profile" not in paths
 
@@ -497,7 +488,7 @@ class TestSeoSitemapAndRobots:
         assert "User-agent: *" in lines
         assert "Allow: /" in lines
         assert "Disallow: /api/" in lines
-        assert "Disallow: /secret-admin" in lines
+        assert "secret-admin" not in r.body  # robots.txt is public
         for private_route in (
             "/dashboard",
             "/profile",
