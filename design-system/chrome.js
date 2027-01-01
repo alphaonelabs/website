@@ -15,6 +15,8 @@
  *   no-theme-toggle  hide the theme toggle
  *   compact          hide the Sign in / Explore Activities buttons
  * Site-specific header controls go in slot="actions".
+ * <a1-sites> adds the ecosystem site picker to a custom header. Use the
+ * inline attribute to expand the links within a drawer.
  * <a1-footer source="folder"> adds an "Edit this site on GitHub" link.
  *
  * Theme: follows the system unless the visitor picks one with the toggle. The
@@ -68,7 +70,7 @@
   };
   if (saved()) html.setAttribute("data-a1-theme", saved());
   prefersDark.addEventListener("change", () => { if (!saved()) notify(); });
-  window.A1Theme = {
+  const A1Theme = {
     get: current,
     set(theme) {
       const domain = location.hostname.endsWith("alphaonelabs.com") ? "; domain=.alphaonelabs.com" : "";
@@ -78,10 +80,12 @@
     },
     toggle() { this.set(current() === "light" ? "dark" : "light"); },
   };
+  Object.assign(window, { A1Theme });
   const followTheme = (el) => {
     const sync = () => el.setAttribute("data-mode", el.getAttribute("theme") || current());
     sync();
     listeners.add(sync);
+    return () => listeners.delete(sync);
   };
 
   const BASE = `
@@ -103,6 +107,71 @@
     .icon svg { width:19px; height:19px; fill:none; stroke:currentColor; stroke-width:2; stroke-linecap:round; }
   `;
 
+  const SITES_MENU = `
+    .sites { position:relative; }
+    .sites-btn { display:inline-flex; align-items:center; gap:8px; width:auto; padding:0 10px; font:700 14px/1 Inter,sans-serif; list-style:none; }
+    .sites-btn::-webkit-details-marker { display:none; }
+    .sites-btn::after { content:""; width:6px; height:6px; border:solid currentColor; border-width:0 2px 2px 0; transform:rotate(45deg) translateY(-2px); }
+    .menu { position:absolute; right:0; top:calc(100% + 10px); width:min(560px, 92vw); padding:8px; background:var(--a1-sites-bg, var(--bg)); border:1px solid var(--a1-sites-border, var(--hard)); display:grid; grid-template-columns:1fr 1fr; gap:2px; z-index:10; }
+    .menu a { display:grid; gap:2px; padding:10px 12px; border:1px solid transparent; }
+    .menu a:hover { border-color:var(--a1-sites-border-soft, var(--soft)); background:var(--a1-sites-hover, var(--hover)); }
+    .menu b { font:900 18px/1 "Barlow Condensed",sans-serif; text-transform:uppercase; }
+    .menu span { font-size:12px; color:var(--a1-sites-muted, var(--muted)); }
+  `;
+  const siteLinks = (attributes = "") => SITES.map(([title, href, description]) =>
+    `<a href="${href}"${attributes}><b>${title}</b><span>${description}</span></a>`).join("");
+
+  class A1Sites extends HTMLElement {
+    #disconnect;
+
+    connectedCallback() {
+      const root = this.shadowRoot || this.attachShadow({ mode: "open" });
+      if (!root.hasChildNodes()) {
+        root.innerHTML = `<style>${BASE}${SITES_MENU}
+          :host { flex:none; }
+          .sites { color:var(--a1-sites-text, var(--fg)); }
+          .sites-btn { color:inherit; }
+          .sites-btn:hover { border-color:var(--a1-sites-border-soft, var(--soft)); background:var(--a1-sites-hover, var(--hover)); }
+          details[open] .sites-btn::after { transform:rotate(225deg); }
+          .menu { max-height:calc(100dvh - 77px); overflow:auto; grid-template-columns:repeat(2, minmax(0, 1fr)); z-index:60; }
+          .sites-btn:focus-visible, .menu a:focus-visible { outline-color:var(--a1-sites-accent, var(--gold)); }
+          .menu a:focus-visible { outline-offset:-3px; }
+          :host([inline]) .menu { position:static; width:100%; max-height:none; }
+          @media (max-width: 480px) { :host([inline]) .menu { grid-template-columns:1fr; } }
+        </style>
+        <details class="sites"><summary class="icon sites-btn">Sites</summary><nav class="menu" aria-label="Alpha One Labs sites">
+          ${siteLinks()}
+        </nav></details>`;
+      }
+
+      const details = root.querySelector("details");
+      const summary = root.querySelector("summary");
+      const stopFollowingTheme = followTheme(this);
+      const events = new AbortController();
+      const options = { signal: events.signal };
+      document.addEventListener("click", (event) => {
+        if (!event.composedPath().includes(this)) details.open = false;
+      }, options);
+      // Focus changes within the shadow root do not bubble through the host.
+      this.addEventListener("focusout", () => { details.open = false; }, options);
+      document.addEventListener("keydown", (event) => {
+        if (event.key !== "Escape" || !details.open) return;
+        event.preventDefault();
+        details.open = false;
+        summary.focus();
+      }, options);
+      this.#disconnect = () => {
+        events.abort();
+        stopFollowingTheme();
+        details.open = false;
+      };
+    }
+
+    disconnectedCallback() {
+      this.#disconnect?.();
+    }
+  }
+
   class A1Header extends HTMLElement {
     connectedCallback() {
       if (this.shadowRoot) return;
@@ -113,8 +182,7 @@
       const root = this.attachShadow({ mode: "open" });
       followTheme(this);
       if (this.hasAttribute("sticky")) Object.assign(this.style, { position: "sticky", top: "0", zIndex: "1000" });
-      const sitesMenu = SITES.map(([t, h, d]) => `<a role="menuitem" href="${h}"><b>${t}</b><span>${d}</span></a>`).join("");
-      root.innerHTML = `<style>${BASE}
+      root.innerHTML = `<style>${BASE}${SITES_MENU}
         header { background:var(--bg); color:var(--fg); border-bottom:1px solid var(--soft); }
         .bar { max-width:1280px; margin:0 auto; min-height:76px; padding:0 clamp(16px,4vw,48px); display:flex; align-items:center; gap:18px; }
         .brand { display:flex; align-items:center; gap:12px; }
@@ -125,16 +193,6 @@
         nav.primary a { font:700 14px/1 Inter,sans-serif; padding:8px 0; border-bottom:2px solid transparent; }
         nav.primary a:hover { border-bottom-color:var(--gold); }
         .end { margin-left:auto; display:flex; align-items:center; gap:6px; }
-        details { position:relative; }
-        summary { list-style:none; }
-        summary::-webkit-details-marker { display:none; }
-        .sites-btn { display:inline-flex; align-items:center; gap:8px; width:auto; padding:0 10px; font:700 14px/1 Inter,sans-serif; }
-        .sites-btn::after { content:""; width:6px; height:6px; border:solid currentColor; border-width:0 2px 2px 0; transform:rotate(45deg) translateY(-2px); }
-        .menu { position:absolute; right:0; top:calc(100% + 10px); width:min(560px, 92vw); padding:8px; background:var(--bg); border:1px solid var(--hard); display:grid; grid-template-columns:1fr 1fr; gap:2px; z-index:10; }
-        .menu a { display:grid; gap:2px; padding:10px 12px; border:1px solid transparent; }
-        .menu a:hover { border-color:var(--soft); background:var(--hover); }
-        .menu b { font:900 18px/1 "Barlow Condensed",sans-serif; text-transform:uppercase; }
-        .menu span { font-size:12px; color:var(--muted); }
         .mobile { display:none; }
         .drawer { display:none; }
         :host([data-mode="light"]) .sun, :host([data-mode="dark"]) .moon { display:none; }
@@ -152,7 +210,7 @@
           <nav class="primary" aria-label="Alpha One Labs">${NAV.map(([t, h]) => `<a href="${h}">${t}</a>`).join("")}</nav>
           <div class="end">
             <slot name="actions"></slot>
-            <details class="sites"><summary class="icon sites-btn" aria-label="All Alpha One Labs sites">Sites</summary><div class="menu" role="menu">${sitesMenu}</div></details>
+            <details class="sites"><summary class="icon sites-btn" aria-label="All Alpha One Labs sites">Sites</summary><div class="menu" role="menu">${siteLinks(' role="menuitem"')}</div></details>
             ${showToggle ? `<button class="icon toggle" type="button" aria-label="Toggle light and dark theme">${SUN}${MOON}</button>` : ""}
             <a class="icon" href="${REPO}" aria-label="Alpha One Labs on GitHub">${GH}</a>
             ${compact ? "" : `<a class="btn signin" href="${LEARN}/login">Sign in</a><a class="btn btn--gold explore" href="${LEARN}/activity">Explore Activities ↗</a>`}
@@ -166,7 +224,7 @@
         </nav></div>
       </header>`;
       const toggle = root.querySelector(".toggle");
-      if (toggle) toggle.addEventListener("click", () => window.A1Theme.toggle());
+      if (toggle) toggle.addEventListener("click", () => A1Theme.toggle());
       const header = root.querySelector("header");
       const burger = root.querySelector(".mobile");
       burger.addEventListener("click", () => {
@@ -225,6 +283,7 @@
     }
   }
 
+  if (!customElements.get("a1-sites")) customElements.define("a1-sites", A1Sites);
   if (!customElements.get("a1-header")) customElements.define("a1-header", A1Header);
   if (!customElements.get("a1-footer")) customElements.define("a1-footer", A1Footer);
 })();

@@ -39,6 +39,10 @@ jobs:
             picked="$sites"
           else
             changed=$(git diff --name-only "$BEFORE" "$GITHUB_SHA" | cut -d/ -f1 | sort -u)
+            # Learn bundles the shared chrome into its own assets.
+            if ! git diff --quiet "$BEFORE" "$GITHUB_SHA" -- design-system/chrome.js; then
+              changed=$(printf '%s\nlearn\n' "$changed" | sort -u)
+            fi
             picked=$(comm -12 <(echo "$sites" | sort) <(echo "$changed"))
           fi
           echo "projects=$(echo "$picked" | jq -R . | jq -sc 'map(select(length > 0))')" >> "$GITHUB_OUTPUT"
