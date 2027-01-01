@@ -723,23 +723,34 @@ class RateLimiterDO(DurableObject):
         self.windows: dict[str, list[float]] = {}
         self._max_window: int = 60
 
-    async def alarm(self):
+    async def on_alarm(self, *_args):  # the name the Python runtime calls
+        """Delete expired counters, including ones saved before this object was last restarted."""
+        storage = getattr(self.ctx, "storage", None)
         now = time.time()
+        if storage:
+            self._max_window = max(self._max_window, int(await storage.get("max_window") or 0))
         cutoff = now - self._max_window
-        expired = []
         for key, ts in list(self.windows.items()):
-            active = [float(t) for t in ts if float(t) > cutoff]
-            if not active:
-                expired.append(key)
-            else:
-                self.windows[key] = active
-        for key in expired:
-            self.windows.pop(key, None)
-            if self.ctx and hasattr(self.ctx, "storage"):
-                try:
-                    await self.ctx.storage.delete(f"rl:{key}")
-                except (AttributeError, RuntimeError, TypeError, ValueError, KeyError, OSError):
-                    pass
+            if not ts or float(ts[-1]) <= cutoff:
+                self.windows.pop(key, None)
+        if not storage:
+            return
+
+        remaining, page = False, {"prefix": "rl:", "limit": 500}
+        while True:
+            rows = await storage.list(**page)
+            rows = rows.to_py() if hasattr(rows, "to_py") else rows
+            for name, stored in rows.items():
+                ts = json.loads(stored)
+                if ts and float(ts[-1]) > cutoff:
+                    remaining = True
+                else:
+                    await storage.delete(name)
+            if len(rows) < page["limit"]:
+                break
+            page["startAfter"] = name
+        if remaining:
+            await storage.setAlarm(int((now + self._max_window) * 1000))
 
     async def check_limit(
         self,
@@ -751,7 +762,10 @@ class RateLimiterDO(DurableObject):
         if now is None:
             now = time.time()
         now = float(now)
-        self._max_window = max(self._max_window, int(window_seconds))
+        if int(window_seconds) > self._max_window:
+            self._max_window = int(window_seconds)
+            if self.ctx and hasattr(self.ctx, "storage"):
+                await self.ctx.storage.put("max_window", self._max_window)
         cutoff = now - window_seconds
 
         if key not in self.windows and self.ctx and hasattr(self.ctx, "storage"):
@@ -807,7 +821,7 @@ class RateLimiterDO(DurableObject):
             if hasattr(self.ctx.storage, "getAlarm") and hasattr(self.ctx.storage, "setAlarm"):
                 try:
                     alarm_time = await self.ctx.storage.getAlarm()
-                    if alarm_time is None:
+                    if alarm_time is None or alarm_time < now * 1000:  # none, or one that failed
                         await self.ctx.storage.setAlarm(int((now + window_seconds) * 1000))
                 except (AttributeError, RuntimeError, TypeError, ValueError, KeyError, OSError):
                     pass
@@ -937,15 +951,11 @@ async def _eval_rate_limit(
     window_seconds: int,
     now: float,
 ) -> Response | None:
-    # 1. Durable Object check (RATE_LIMITER_DO or PRESENCE_DO)
+    # 1. Durable Object check (RATE_LIMITER_DO)
     do_binding = None
     if hasattr(env, "RATE_LIMITER_DO"):
         val = getattr(env, "RATE_LIMITER_DO", None)
         if not (type(val).__name__ == "MagicMock" and "RATE_LIMITER_DO" not in getattr(env, "__dict__", {})):
-            do_binding = val
-    if not do_binding and hasattr(env, "PRESENCE_DO") and getattr(env, "USE_PRESENCE_FOR_RATE_LIMIT", False):
-        val = getattr(env, "PRESENCE_DO", None)
-        if not (type(val).__name__ == "MagicMock" and "PRESENCE_DO" not in getattr(env, "__dict__", {})):
             do_binding = val
 
     if do_binding and hasattr(do_binding, "idFromName") and hasattr(do_binding, "get"):
@@ -1015,9 +1025,9 @@ async def _eval_rate_limit(
                 retry_after = max(1, math.ceil(window_seconds - (now - oldest)))
                 return _too_many_requests(retry_after)
             timestamps.append(now)
-            await kv_binding.put(kv_key, json.dumps(timestamps), expiration_ttl=max(60, window_seconds * 2))
+            await kv_binding.put(kv_key, json.dumps(timestamps), expirationTtl=max(60, window_seconds * 2))
             return None
-        except (AttributeError, RuntimeError, TypeError, ValueError, KeyError, OSError) as exc:
+        except Exception as exc:  # JsException included: fall back to memory
             print(f"[rate_limit.kv_error] {exc!r}")
 
     # 3. In-memory sliding-window fallback (_AUTH_RATE_LIMIT_STATE)

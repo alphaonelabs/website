@@ -528,7 +528,7 @@ class TestAuthRateLimiting:
         mock_kv = MagicMock()
         async def mock_get(key):
             return storage.get(key)
-        async def mock_put(key, val, expiration_ttl=None):
+        async def mock_put(key, val, expirationTtl=None):
             storage[key] = val
         mock_kv.get = AsyncMock(side_effect=mock_get)
         mock_kv.put = AsyncMock(side_effect=mock_put)
@@ -613,7 +613,7 @@ class TestAuthRateLimiting:
         mock_kv = MagicMock()
         async def mock_get(key):
             return storage.get(key)
-        async def mock_put(key, val, expiration_ttl=None):
+        async def mock_put(key, val, expirationTtl=None):
             storage[key] = val
         mock_kv.get = AsyncMock(side_effect=mock_get)
         mock_kv.put = AsyncMock(side_effect=mock_put)
@@ -672,6 +672,44 @@ class TestAuthRateLimiting:
         assert res6["allowed"] is False
         assert res6["retry_after"] == 55
 
+    async def test_rate_limiter_alarm_sweeps_keys_saved_before_a_restart(self):
+        now = worker.time.time()
+        stored = {f"rl:old{i:04}": json.dumps([now - 500]) for i in range(1100)}
+        stored.update({"rl:recent": json.dumps([now - 100]), "max_window": 120, "other": "kept"})
+        storage = MagicMock()
+
+        async def get(k):
+            return stored.get(k)
+
+        async def delete(k):
+            stored.pop(k, None)
+
+        async def list_(prefix, limit, startAfter=""):
+            names = sorted(k for k in stored if k.startswith(prefix) and k > startAfter)
+            return {k: stored[k] for k in names[:limit]}
+        storage.get, storage.delete, storage.list = get, delete, list_
+        storage.setAlarm = AsyncMock()
+        do = worker.RateLimiterDO(ctx=MagicMock(storage=storage))
+
+        await do.on_alarm()
+        assert set(stored) == {"rl:recent", "max_window", "other"}
+        storage.setAlarm.assert_awaited_once()  # the recent key still needs a later sweep
+
+        stored["rl:recent"] = json.dumps([now - 121])
+        await do.on_alarm()
+        assert set(stored) == {"max_window", "other"}
+        storage.setAlarm.assert_awaited_once()
+
+    async def test_kv_failure_falls_back_to_memory(self):
+        class JsError(Exception):
+            pass
+        kv = MagicMock()
+        kv.get = AsyncMock(side_effect=JsError("KV down"))
+        env = make_env()
+        env.RATE_LIMIT_KV = kv
+        assert await worker._eval_rate_limit(env, "login:kv", 1, 60, 1000.0) is None
+        assert (await worker._eval_rate_limit(env, "login:kv", 1, 60, 1001.0)).status == 429
+
     async def test_rate_limiter_do_on_fetch_paths(self):
         do = worker.RateLimiterDO()
         bad_type_req = worker.SimpleRequest(method="POST", url="http://rate-limiter/check", body=json.dumps([1, 2, 3]))
@@ -710,7 +748,7 @@ class TestAuthRateLimiting:
         storage = {}
         mock_kv = MagicMock()
         mock_kv.get = AsyncMock(side_effect=lambda k: storage.get(k))
-        async def mock_put(k, v, expiration_ttl=None):
+        async def mock_put(k, v, expirationTtl=None):
             storage[k] = v
         mock_kv.put = AsyncMock(side_effect=mock_put)
 
@@ -731,7 +769,7 @@ class TestAuthRateLimiting:
         async def mock_get(key):
             await asyncio.sleep(0)
             return storage.get(key)
-        async def mock_put(key, val, expiration_ttl=None):
+        async def mock_put(key, val, expirationTtl=None):
             storage[key] = val
         mock_kv.get = AsyncMock(side_effect=mock_get)
         mock_kv.put = AsyncMock(side_effect=mock_put)
