@@ -397,6 +397,7 @@ class TestUpdateTracker:
         assert data["current_value"] == 7
         assert data["percentage"] == 70
         assert update.bind.call_args.args == (7, "t-1", "user-1")
+        update.bind.return_value.run.assert_awaited_once()
         assert "SET current_value = ?, updated_at = datetime('now')" in db.sql[1]
         assert "WHERE id = ? AND user_id = ?" in db.sql[1]
 
@@ -456,6 +457,7 @@ class TestDeleteTracker:
         r = await worker.api_delete_tracker(_get("/api/trackers/t-1", _token()), make_env(db=db), "t-1")
         assert r.status == 200
         assert delete.bind.call_args.args == ("t-1", "user-1")
+        delete.bind.return_value.run.assert_awaited_once()
         assert "DELETE FROM progress_trackers WHERE id = ? AND user_id = ?" in db.sql[1]
 
     async def test_missing_or_foreign_tracker_is_404_and_deletes_nothing(self):
