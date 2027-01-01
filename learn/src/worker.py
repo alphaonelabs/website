@@ -2101,7 +2101,8 @@ def _google_oauth_origin(url):
         return None
 
 
-def _google_oauth_config(env):
+def _google_oauth_config(env, url):
+    """Return (client id, secret, redirect URI) for the site address in `url`, or None."""
     client_id = getattr(env, "GOOGLE_CLIENT_ID", "")
     client_secret = getattr(env, "GOOGLE_CLIENT_SECRET", "")
     redirect_uri = getattr(env, "GOOGLE_REDIRECT_URI", "")
@@ -2121,6 +2122,12 @@ def _google_oauth_config(env):
             or parsed_redirect.path != "/api/auth/google/callback"
             or parsed_redirect.query or parsed_redirect.fragment):
         return None
+    # The site is also served on subdomains (www, learn). Each one signs in on itself,
+    # so each callback must be registered with Google.
+    origin = _google_oauth_origin(url)
+    if (not is_local and origin and origin[0] == "https" and origin[2] == 443
+            and origin[1].endswith("." + parsed_redirect.hostname)):
+        redirect_uri = f"https://{origin[1]}/api/auth/google/callback"
     return client_id, client_secret, redirect_uri
 
 
@@ -2142,7 +2149,7 @@ def _google_oauth_cookie(value: str, max_age: int) -> str:
 
 async def api_google_oauth_start(req, env):
     """Start a Google OIDC authorization-code flow protected by state and PKCE."""
-    config = _google_oauth_config(env)
+    config = _google_oauth_config(env, req.url)
     if not config:
         return err("Google sign-in is not configured", 503)
     if _google_oauth_origin(req.url) != _google_oauth_origin(config[2]):
@@ -2248,7 +2255,7 @@ async def _google_issue_platform_token(user_row, env):
 
 async def api_google_oauth_callback(req, env):
     """Validate the OAuth response, resolve/link the account, then issue a platform token."""
-    config = _google_oauth_config(env)
+    config = _google_oauth_config(env, req.url)
     if not config:
         return err("Google sign-in is not configured", 503)
     if _google_oauth_origin(req.url) != _google_oauth_origin(config[2]):
@@ -12739,7 +12746,9 @@ async def _dispatch(request, env):
     if method in ("GET", "HEAD") and path == "/robots.txt":
         return await serve_robots_txt(request, env)
     if path == "/api/auth/config" and method == "GET":
-        return json_resp({"google": _google_oauth_config(env) is not None})
+        config = _google_oauth_config(env, request.url)
+        return json_resp({"google": bool(config)
+                          and _google_oauth_origin(config[2]) == _google_oauth_origin(request.url)})
     if path == "/api/auth/google" and method == "GET":
         return await api_google_oauth_start(request, env)
     if path == "/api/auth/google/callback" and method == "GET":
