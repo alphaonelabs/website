@@ -2816,11 +2816,10 @@ def _fold_ical_line(line: str) -> str:
     while idx < len(encoded):
         max_bytes = 75 if idx == 0 else 74
         next_idx = min(idx + max_bytes, len(encoded))
-        while next_idx > idx and (encoded[next_idx - 1] & 0xC0) == 0x80:
+        # Fold before the lead byte if the next byte continues a character.
+        while next_idx < len(encoded) and (encoded[next_idx] & 0xC0) == 0x80:
             next_idx -= 1
-        if next_idx == idx:
-            next_idx = min(idx + max_bytes, len(encoded))
-        piece = encoded[idx:next_idx].decode("utf-8", errors="replace")
+        piece = encoded[idx:next_idx].decode("utf-8")
         if idx == 0:
             parts.append(piece)
         else:
