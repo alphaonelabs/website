@@ -109,6 +109,10 @@ class MockDB:
         self._idx += 1
         return stmt
 
+    async def batch(self, stmts):
+        for stmt in stmts:
+            await stmt.run()
+
 
 # ---------------------------------------------------------------------------
 # Mock Env

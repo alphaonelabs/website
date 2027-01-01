@@ -184,12 +184,15 @@ class TestDeleteAccount:
         assert r.status == 400
 
     async def test_correct_confirmation_returns_200(self):
-        cart_rows = make_stmt(all_results=[])
-        cleanup_stmts = [make_stmt() for _ in range(13)]  # 13 cleanup DELETE statements
+        batch_stmts = [make_stmt() for _ in range(3)]
+        cleanup_stmts = [make_stmt() for _ in range(14)]
         archive_stmt = make_stmt()
-        final_update = make_stmt()
-        env = make_env(db=MockDB([cart_rows, *cleanup_stmts, archive_stmt, final_update]))
-        r   = await worker.api_delete_account(self._req({"confirmation": "DELETE"}), env)
+        env = make_env(
+            db=MockDB([*batch_stmts, *cleanup_stmts, archive_stmt])
+        )
+        r = await worker.api_delete_account(
+            self._req({"confirmation": "DELETE"}), env
+        )
         assert r.status == 200
         assert _parse(r)["success"] is True
 
