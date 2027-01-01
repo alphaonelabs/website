@@ -292,12 +292,15 @@ class StateManager {
     }
 
     // History management
-    saveHistory() {
+    saveHistory({ skipUnchanged = false } = {}) {
         const snapshot = {
             pages: JSON.parse(JSON.stringify(this.pages)),
             currentPageId: this.currentPageId
         };
         
+        if (skipUnchanged && JSON.stringify(snapshot) === JSON.stringify(this.history[this.historyIndex])) {
+            return;
+        }
         this.history = this.history.slice(0, this.historyIndex + 1);
         this.history.push(snapshot);
         this.historyIndex = this.history.length - 1;
