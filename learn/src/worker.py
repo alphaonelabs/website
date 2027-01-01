@@ -3442,6 +3442,53 @@ async def api_get_certificate(request, env, cert_uuid):
     })
 
 
+async def _join_rules_error(env, act) -> str:
+    """Return why nobody can join this activity right now, or "" if it is open."""
+    status = (getattr(act, "status", None) or "published").strip()
+    if status != "published":
+        return "This activity is not open to join"
+    if int(getattr(act, "invite_only", 0) or 0):
+        return "This activity is invite-only"
+    max_students = int(getattr(act, "max_students", 0) or 0)
+    if max_students > 0:
+        count_row = await env.DB.prepare(
+            "SELECT COUNT(*) AS cnt FROM enrollments WHERE activity_id=? AND status='active'"
+        ).bind(act.id).first()
+        if int(getattr(count_row, "cnt", 0) or 0) >= max_students:
+            return "This activity is full"
+    return ""
+
+
+async def _notify_enrolled(env, user: Dict[str, Any], act) -> None:
+    """Emit USER_ENROLLED for a new enrollment. Never raises."""
+    try:
+        participant_name = user.get("username") or "Participant"
+        host_id = getattr(act, "host_id", None)
+
+        if host_id != user["id"]:
+            try:
+                u_row = await env.DB.prepare(
+                    "SELECT name FROM users WHERE id=?"
+                ).bind(user["id"]).first()
+
+                if u_row and u_row.name:
+                    dec_name = await decrypt_aes(u_row.name, env.ENCRYPTION_KEY)
+                    if dec_name and dec_name != "[decryption error]":
+                        participant_name = dec_name
+            except Exception:
+                pass
+
+        await emit_event(env, "USER_ENROLLED", {
+            "user_id": user["id"],
+            "host_id": host_id,
+            "activity_id": act.id,
+            "activity_title": getattr(act, "title", "Activity"),
+            "participant_name": participant_name,
+        })
+    except Exception:
+        pass
+
+
 async def api_join(req, env):
     user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
     if not user:
@@ -3465,20 +3512,11 @@ async def api_join(req, env):
     if not act:
         return err("Activity not found", 404)
 
-    status = (getattr(act, "status", None) or "published").strip()
-    if status != "published":
-        return err("This activity is not open to join")
+    join_error = await _join_rules_error(env, act)
+    if join_error:
+        return err(join_error)
     if int(getattr(act, "price_cents", 0) or 0) > 0:
         return err("This activity requires checkout")
-    if int(getattr(act, "invite_only", 0) or 0):
-        return err("This activity is invite-only")
-    max_students = int(getattr(act, "max_students", 0) or 0)
-    if max_students > 0:
-        count_row = await env.DB.prepare(
-            "SELECT COUNT(*) AS cnt FROM enrollments WHERE activity_id=? AND status='active'"
-        ).bind(act_id).first()
-        if int(getattr(count_row, "cnt", 0) or 0) >= max_students:
-            return err("This activity is full")
 
     # 2️⃣ Insert enrollment
     enr_id = new_id()
@@ -3504,34 +3542,8 @@ async def api_join(req, env):
     if changes == 0:
         return ok(None, "Already joined this activity")
 
-    # 4️⃣ Participant name
-    participant_name = user.get("username") or "Participant"
-    host_id = getattr(act, "host_id", None)
-
-    if host_id != user["id"]:
-        try:
-            u_row = await env.DB.prepare(
-                "SELECT name FROM users WHERE id=?"
-            ).bind(user["id"]).first()
-
-            if u_row and u_row.name:
-                dec_name = await decrypt_aes(u_row.name, env.ENCRYPTION_KEY)
-                if dec_name and dec_name != "[decryption error]":
-                    participant_name = dec_name
-        except Exception:
-            pass
-
-    # 5️⃣ Emit notification
-    try:
-        await emit_event(env, "USER_ENROLLED", {
-            "user_id": user["id"],
-            "host_id": host_id,
-            "activity_id": act_id,
-            "activity_title": getattr(act, "title", "Activity"),
-            "participant_name": participant_name,
-        })
-    except Exception:
-        pass
+    # 4️⃣ Emit notification
+    await _notify_enrolled(env, user, act)
 
     return ok(None, "Joined activity successfully")
 async def api_dashboard(req, env):
@@ -6397,6 +6409,21 @@ async def _cart_payload(env, owner: Dict[str, Any]):
     }
 
 
+async def _cart_rules_error(env, owner: Dict[str, Any], act) -> str:
+    """Return why this cart owner cannot join the activity, or "" if they can."""
+    if owner["kind"] == "user":
+        if getattr(act, "host_id", None) == owner["user_id"]:
+            return "You are the host of this activity"
+        enrolled = await env.DB.prepare(
+            "SELECT id FROM enrollments WHERE activity_id=? AND user_id=?"
+        ).bind(act.id, owner["user_id"]).first()
+        if enrolled:
+            return "You have already joined this activity"
+    if getattr(act, "status", "") == "waitlist":
+        return "This class is in the waiting room. Express interest instead."
+    return await _join_rules_error(env, act)
+
+
 async def api_get_cart(req, env):
     owner, owner_err = _cart_owner(req, env)
     if owner_err:
@@ -6416,12 +6443,14 @@ async def api_add_cart_item(req, env):
     if not activity_id:
         return err("activity_id is required")
     act = await env.DB.prepare(
-        "SELECT id,title,price_cents,status FROM activities WHERE id=?"
+        "SELECT id,title,price_cents,status,host_id,invite_only,max_students"
+        " FROM activities WHERE id=?"
     ).bind(activity_id).first()
     if not act:
         return err("Activity not found", 404)
-    if getattr(act, "status", "") == "waitlist":
-        return err("This class is in the waiting room. Express interest instead.", 400)
+    cart_error = await _cart_rules_error(env, owner, act)
+    if cart_error:
+        return err(cart_error, 400)
     cart_id = await _active_cart_id(env, owner, create=True)
     if owner["kind"] == "guest":
         count_row = await env.DB.prepare(
@@ -6539,6 +6568,19 @@ async def api_create_checkout(req, env):
     if not cart_id or not items:
         return err("Add at least one activity to your cart before checkout", 400)
 
+    # An activity can fill up or close while it sits in the cart.
+    activities = {}
+    for item in items:
+        activity_id = item.get("activity_id", "")
+        act = await env.DB.prepare(
+            "SELECT id,title,status,host_id,invite_only,max_students FROM activities WHERE id=?"
+        ).bind(activity_id).first()
+        reason = await _cart_rules_error(env, owner, act) if act else "This activity is no longer available"
+        if reason:
+            title = item.get("title") or "Activity"
+            return err(f"{title}: {reason.rstrip('.')}. Remove it from your cart to continue.", 409)
+        activities[activity_id] = act
+
     if not paid_items:
         enrolled = 0
         if owner["kind"] == "user":
@@ -6551,6 +6593,7 @@ async def api_create_checkout(req, env):
                     changes = meta.get("changes") if isinstance(meta, dict) else getattr(meta, "changes", None)
                     if changes != 0:
                         enrolled += 1
+                        await _notify_enrolled(env, owner["user"], activities[item.get("activity_id", "")])
                 except Exception as exc:
                     await capture_exception(exc, req, env, "api_create_checkout.free_enroll")
         free_session_id = "free_" + new_id()
@@ -6658,6 +6701,66 @@ async def api_create_checkout(req, env):
         return err(str(exc), 500)
 
 
+async def _enroll_purchase(req, env, user: Dict[str, Any], cart_id: str, session_id: str):
+    """Enroll a signed-in buyer in what Stripe charged for, plus free cart items that are still open.
+
+    Shared by the success page and the webhook. Safe to repeat and to run from both.
+    Returns (number of new enrollments, whether any enrollment failed).
+    """
+    # Stripe's line items are the source of truth: the cart stays editable
+    # while the buyer is on Stripe.
+    line_items = await _stripe_get_request(
+        env,
+        "/checkout/sessions/" + quote(session_id, safe="")
+        + "/line_items?limit=100&expand[]=data.price.product",
+    )
+    paid_ids = set()
+    for li in line_items.get("data") or []:
+        product = (li.get("price") or {}).get("product") or {}
+        activity_id = (product.get("metadata") or {}).get("activity_id") if isinstance(product, dict) else None
+        if activity_id:
+            paid_ids.add(activity_id)
+
+    columns = "a.id,a.title,a.status,a.host_id,a.invite_only,a.max_students"
+    res = await env.DB.prepare(
+        f"SELECT ci.activity_id,ci.unit_price_cents,{columns}"
+        " FROM activity_cart_items ci"
+        " JOIN activities a ON a.id=ci.activity_id"
+        " WHERE ci.cart_id=?"
+    ).bind(cart_id).all()
+    rows = {row.activity_id: row for row in res.results or []}
+    free_ids = {
+        row.activity_id for row in rows.values()
+        if int(getattr(row, "unit_price_cents", 0) or 0) <= 0
+    }
+    buyer = {"kind": "user", "user_id": user["id"]}
+    enrolled = 0
+    failed = False
+    for activity_id in sorted(paid_ids | free_ids):
+        try:
+            act = rows.get(activity_id)
+            # Charged items are always enrolled, even if the activity is now full.
+            if activity_id not in paid_ids and await _cart_rules_error(env, buyer, act):
+                continue
+            insert_res = await env.DB.prepare(
+                "INSERT OR IGNORE INTO enrollments (id,activity_id,user_id,role,status) VALUES (?,?,?,?,?)"
+            ).bind(new_id(), activity_id, user["id"], "participant", "active").run()
+            meta = getattr(insert_res, "meta", None)
+            changes = meta.get("changes") if isinstance(meta, dict) else getattr(meta, "changes", None)
+            if changes != 0:
+                enrolled += 1
+                if act is None:  # Paid for, then removed from the cart.
+                    act = await env.DB.prepare(
+                        f"SELECT {columns} FROM activities a WHERE a.id=?"
+                    ).bind(activity_id).first()
+                if act:
+                    await _notify_enrolled(env, user, act)
+        except Exception as exc:
+            await capture_exception(exc, req, env, "enroll_purchase")
+            failed = True
+    return enrolled, failed
+
+
 async def api_complete_checkout(req, env):
     body, bad_resp = await parse_json_object(req)
     if bad_resp:
@@ -6683,42 +6786,8 @@ async def api_complete_checkout(req, env):
         if session.get("payment_status") != "paid":
             return err("Payment is not complete yet", 400)
         cart_id = metadata.get("cart_id") or ""
-        res = await env.DB.prepare(
-            "SELECT activity_id,unit_price_cents FROM activity_cart_items WHERE cart_id=?"
-        ).bind(cart_id).all()
-        enrolled = 0
         if owner["kind"] == "user":
-            # The cart stays editable while the buyer is on Stripe, so only
-            # enroll paid activities Stripe actually charged for (plus free ones).
-            line_items = await _stripe_get_request(
-                env,
-                "/checkout/sessions/" + quote(session_id, safe="")
-                + "/line_items?limit=100&expand[]=data.price.product",
-            )
-            paid_activity_ids = set()
-            for li in line_items.get("data") or []:
-                product = (li.get("price") or {}).get("product") or {}
-                activity_id = (product.get("metadata") or {}).get("activity_id") if isinstance(product, dict) else None
-                if activity_id:
-                    paid_activity_ids.add(activity_id)
-            # Stripe's paid line items are the source of truth even if the
-            # buyer removed an activity from the cart while payment was open.
-            # Keep the existing behavior for free activities still in the cart.
-            enrollment_ids = set(paid_activity_ids)
-            for row in res.results or []:
-                if int(getattr(row, "unit_price_cents", 0) or 0) <= 0:
-                    enrollment_ids.add(row.activity_id)
-            for activity_id in sorted(enrollment_ids):
-                try:
-                    insert_res = await env.DB.prepare(
-                        "INSERT OR IGNORE INTO enrollments (id,activity_id,user_id,role,status) VALUES (?,?,?,?,?)"
-                    ).bind(new_id(), activity_id, owner["user_id"], "participant", "active").run()
-                    meta = getattr(insert_res, "meta", None)
-                    changes = meta.get("changes") if isinstance(meta, dict) else getattr(meta, "changes", None)
-                    if changes != 0:
-                        enrolled += 1
-                except Exception as exc:
-                    await capture_exception(exc, req, env, "api_complete_checkout.enroll")
+            enrolled, _failed = await _enroll_purchase(req, env, owner["user"], cart_id, session_id)
             await env.DB.prepare(
                 "UPDATE activity_carts SET status='checked_out', updated_at=datetime('now') WHERE id=? AND user_id=? AND owner_kind='user'"
             ).bind(cart_id, owner["user_id"]).run()
@@ -6786,30 +6855,16 @@ async def api_stripe_webhook(req, env):
             return ok(None, "Ignored")
 
         session_id, user_id, cart_id = session["id"], metadata["user_id"], metadata["cart_id"]
-        line_items = await _stripe_get_request(
-            env,
-            "/checkout/sessions/" + quote(session_id, safe="") + "/line_items?limit=100&expand[]=data.price.product",
-        )
-        activity_ids = [li["price"]["product"]["metadata"]["activity_id"] for li in line_items.get("data") or []]
-        free = await env.DB.prepare(
-            "SELECT activity_id FROM activity_cart_items WHERE cart_id=? AND unit_price_cents<=0"
-        ).bind(cart_id).all()
-        activity_ids += [row.activity_id for row in free.results or []]
-
-        statements = [
-            env.DB.prepare(
-                "INSERT OR IGNORE INTO enrollments (id,activity_id,user_id,role,status) VALUES (?,?,?,?,?)"
-            ).bind(new_id(), activity_id, user_id, "participant", "active")
-            for activity_id in activity_ids
-        ]
-        statements.append(env.DB.prepare(
+        _, failed = await _enroll_purchase(req, env, {"id": user_id}, cart_id, session_id)
+        if failed:
+            return err("Could not fulfill checkout", 500)  # Stripe retries failed deliveries
+        statements = [env.DB.prepare(
             "UPDATE activity_carts SET status='checked_out', updated_at=datetime('now')"
             " WHERE id=? AND user_id=? AND owner_kind='user'"
-        ).bind(cart_id, user_id))
-        statements.append(env.DB.prepare(
+        ).bind(cart_id, user_id), env.DB.prepare(
             "UPDATE activity_checkout_sessions SET status='paid', completed_at=datetime('now'), amount_total=?"
             " WHERE stripe_session_id=? AND user_id=? AND owner_kind='user' AND status<>'paid'"
-        ).bind(int(session.get("amount_total") or 0), session_id, user_id))
+        ).bind(int(session.get("amount_total") or 0), session_id, user_id)]
         await env.DB.batch(statements)
         return ok(None, "Checkout fulfilled")
     except Exception as exc:
