@@ -119,6 +119,7 @@ async function load() {
     `<button type="button" class="tab" data-tab="${i}">${n}</button>`).join('')}</nav>` +
     groups.map(([, states], i) => {
       const items = all.filter(b => states.includes(b.status));
+      if (states[0] === 'confirmed') items.reverse(); // soonest first
       return `<div data-group="${i}">${items.length
         ? `<div class="grid-cards">${items.map(booking).join('')}</div>`
         : empty('Nothing here yet.')}</div>`;
@@ -152,7 +153,12 @@ async function send(id, action, body) {
     throw e;
   }
   await load();
-  await Promise.all([summary(), feedback(), focus_ ? open_(focus_) : goals()]);
+  const [people] = await Promise.all([summary(), feedback()]);
+  if (focus_ && !people.some(p => p.id === focus_)) {
+    focus_ = '';
+    $('detail').innerHTML = '';
+  }
+  await (focus_ ? open_(focus_) : goals());
 }
 
 $('list').onclick = e => {
@@ -216,8 +222,9 @@ async function availability() {
   const me = await api('/api/mentors/me');
 
   if (me.status !== 'approved') {
-    $('weekly').textContent =
-      'Mentor status: ' + me.status + '. Apply on the Mentors page.';
+    const note = `Mentor status: ${h(me.status)}. Apply on the <a href="/mentors">Mentors page</a>.`;
+    $('weekly').innerHTML = note;
+    $('profile').innerHTML = `<h2>My profile</h2><p class="mc">${note}</p>`;
     return;
   }
 

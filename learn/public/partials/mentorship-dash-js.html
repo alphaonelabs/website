@@ -102,7 +102,7 @@ async function feedback() {
       ${form(url, own ? 'PUT' : 'POST', `<label>Rating<select class="mi" name="rating" required>
         <option value="">Choose</option>${[5, 4, 3, 2, 1].map(n =>
         `<option value="${n}" ${own?.rating === n ? 'selected' : ''}>${n} stars</option>`).join('')}</select></label>
-        <label>Comment<textarea class="mi" name="comment" maxlength="2000" required>${h(own?.comment)}</textarea></label>`)}
+        <label>Comment<textarea class="mi" name="comment" maxlength="2000" ${mentor ? 'required' : ''}>${h(own?.comment)}</textarea></label>`)}
       ${own ? act('Delete', url, 'DELETE') : ''}</details></article>`;
   }).join('') || empty('Feedback opens after a session is completed.'));
 }

@@ -131,7 +131,7 @@ async def route(w, req, env, path, method):
         if bad:
             return bad
         rating = integer(body, "rating", 1, 5)
-        comment = await enc(w, env, text(body, "comment", 2000))
+        comment = await enc(w, env, text(body, "comment", 2000, kind == "feedback"))  # optional on reviews
         if method == "POST":
             row = await one(env,
                 f"INSERT INTO {table} (booking_id,rating,comment) SELECT ?,?,?"

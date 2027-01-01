@@ -709,6 +709,17 @@ async def test_calendar_slot_with_custom_length(env):
 
     assert row[0] == 2700
 
+
+async def test_booking_is_refused_when_the_length_changed(env):
+    start = (await make_mentor(env))[0]
+    body = {"mentor_id": "mentor", "start_ts": start, "topic": "t", "objectives": "o"}
+    assert (await call(env, "POST", BOOKINGS, "amy", {**body, "end_ts": start + 60}))[0] == 409
+    assert count(env, "mentorship_bookings") == 0
+    slots = (await call(env, "GET", "/api/mentors/mentor/slots"))[1]["data"]
+    end = next(s["end_ts"] for s in slots if s["start_ts"] == start)
+    assert (await call(env, "POST", BOOKINGS, "amy", {**body, "end_ts": end}))[0] == 200
+
+
 async def test_feedback_permissions(env):
     start = (await make_mentor(env))[0]
     bid = (await book(env, "amy", start))[1]["data"]["id"]
@@ -779,6 +790,8 @@ async def test_review_edit_and_delete_permissions(env):
     assert (await call(env, "PUT", f"{base}/review", "amy", changed))[0] == 200
     review = (await call(env, "GET", "/api/mentors/mentor/reviews"))[1]["data"]["reviews"][0]
     assert (review["rating"], review["review"], review["edited"]) == (2, "Changed", True)
+    assert (await call(env, "PUT", f"{base}/review", "amy", {"rating": 3, "comment": ""}))[0] == 200
+    assert (await call(env, "PUT", f"{base}/feedback", "mentor", {"rating": 3, "comment": ""}))[0] == 400
     assert (await call(env, "DELETE", f"{base}/review", "amy"))[0] == 200
     assert (await call(env, "DELETE", f"{base}/review", "amy"))[0] == 404
     env.DB.db.execute("UPDATE users SET password_hash='deleted:x' WHERE id='amy'")

@@ -317,6 +317,8 @@ async def book(w, env, uid, body):
     end, bid = start + minutes * 60, w.new_id()
     price = mentor.price_cents
 
+    if "end_ts" in body and body["end_ts"] != end:
+        raise Bad("The session length changed. Reload the page and try again.", 409)
     if "price_cents" in body and body["price_cents"] != price:
         raise Bad("The price changed. Reload the page and try again.", 409)
 
