@@ -281,6 +281,11 @@ function drawPlaceholder(id) {
 function simPendulum() {
   const W = canvas.width, H = canvas.height;
   const pivotX = W / 2, pivotY = 60;
+  const bobR = 18;
+  const maxLength = state.experiment.parameters.find((param) => param.id === 'length').max;
+  const edgePadding = 8;
+  const drawingRadius = Math.min(pivotX, H - pivotY) - bobR - edgePadding;
+  const pixelsPerMeter = Math.min(130, drawingRadius / maxLength);
   let angle, angularVel = 0, t = 0;
 
   function loop() {
@@ -293,8 +298,8 @@ function simPendulum() {
     const period = (2 * Math.PI) / omega;
     angle = initAngle * Math.cos(omega * t);
 
-    const bobX = pivotX + L * 130 * Math.sin(angle);
-    const bobY = pivotY + L * 130 * Math.cos(angle);
+    const bobX = pivotX + L * pixelsPerMeter * Math.sin(angle);
+    const bobY = pivotY + L * pixelsPerMeter * Math.cos(angle);
 
     // Clear
     ctx.fillStyle = C.bg;
@@ -313,7 +318,6 @@ function simPendulum() {
     ctx.stroke();
 
     // Bob
-    const bobR = 18;
     const grad = ctx.createRadialGradient(bobX - 4, bobY - 4, 2, bobX, bobY, bobR);
     grad.addColorStop(0, C.accentHi);
     grad.addColorStop(1, C.accentDeep);
