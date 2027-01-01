@@ -6,6 +6,22 @@ from js import Response, Headers, URL
 import json
 from github import sync_repository, update_github_issue, sync_issue
 
+async def rows_by_issue(env, select_sql, issue_ids):
+    """Fetch rows for many issues and group them by issue_id.
+
+    D1 allows at most 100 bound parameters per query, so IDs go in batches.
+    """
+    grouped = {}
+    for start in range(0, len(issue_ids), 100):
+        batch = issue_ids[start:start + 100]
+        placeholders = ','.join(['?'] * len(batch))
+        result = await env.DB.prepare(
+            f'{select_sql} WHERE issue_id IN ({placeholders})'
+        ).bind(*batch).all()
+        for row in result['results']:
+            grouped.setdefault(row['issue_id'], []).append(row)
+    return grouped
+
 
 async def handle_get_issues(request, env, session, cors_headers):
     """Get issues with filtering and sorting"""
@@ -63,17 +79,13 @@ async def handle_get_issues(request, env, session, cors_headers):
         # Execute query
         result = await env.DB.prepare(query).bind(*bindings).all()
         
-        # Get labels and assignees for each issue
+        # Get labels and assignees for all issues together
+        issue_ids = [issue['id'] for issue in result['results']]
+        labels = await rows_by_issue(env, 'SELECT issue_id, name, color FROM labels', issue_ids)
+        assignees = await rows_by_issue(env, 'SELECT issue_id, username FROM assignees', issue_ids)
         for issue in result['results']:
-            labels = await env.DB.prepare(
-                'SELECT name, color FROM labels WHERE issue_id = ?'
-            ).bind(issue['id']).all()
-            issue['labels'] = labels['results']
-            
-            assignees = await env.DB.prepare(
-                'SELECT username FROM assignees WHERE issue_id = ?'
-            ).bind(issue['id']).all()
-            issue['assignees'] = [a['username'] for a in assignees['results']]
+            issue['labels'] = [{'name': l['name'], 'color': l['color']} for l in labels.get(issue['id'], [])]
+            issue['assignees'] = [a['username'] for a in assignees.get(issue['id'], [])]
         
         # Get total count
         count_query = 'SELECT COUNT(DISTINCT i.id) as total FROM issues i'
