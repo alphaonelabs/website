@@ -606,6 +606,28 @@ class TestCalendarFeedToken:
         assert "internal detail" not in resp.body
         assert resp.headers["Cache-Control"] == "no-store"
 
+    @pytest.mark.parametrize("method,path", [("GET", FEED), ("POST", RESET)])
+    async def test_inactive_account_cannot_get_feed(self, feed_env, method, path):
+        url = await _feed_url(feed_env, "user-a")
+        feed_env.DB.conn.execute("UPDATE users SET role='deleted' WHERE id='user-a'")
+        for uid in ("user-a", "missing"):
+            resp = await _call(feed_env, method, path, bearer=_make_user_token(uid=uid))
+            assert resp.status == 401
+        assert (await _call(feed_env, "GET", url)).status == 401
+
+    async def test_revocation_failure_stops_deletion(self, feed_env):
+        url = await _feed_url(feed_env, "user-a")
+        feed_env.DB.conn.execute(
+            "CREATE TRIGGER fail_revoke BEFORE DELETE ON calendar_feed_tokens "
+            "BEGIN SELECT RAISE(ABORT, 'failed'); END"
+        )
+        resp = await _call(
+            feed_env, "DELETE", "/api/profile",
+            bearer=_make_user_token(uid="user-a"), body=json.dumps({"confirmation": "DELETE"}),
+        )
+        assert resp.status == 500
+        assert (await _call(feed_env, "GET", url)).status == 200
+
     async def test_account_deletion_revokes_feed(self, feed_env):
         url = await _feed_url(feed_env, "user-a")
         await _feed_url(feed_env, "user-b")

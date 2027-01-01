@@ -1,4 +1,4 @@
--- Migration 0017: Calendar feed tokens (one read-only iCal feed token per user)
+-- Migration 0020: Calendar feed tokens (one read-only iCal feed token per user)
 
 CREATE TABLE IF NOT EXISTS calendar_feed_tokens (
     user_id    TEXT PRIMARY KEY,

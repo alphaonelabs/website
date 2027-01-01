@@ -380,6 +380,16 @@ document.getElementById('resend-btn').addEventListener('click', async () => {
 function handlePostLoginRedirect() {
     const redirectUrl = sessionStorage.getItem('post_login_redirect');
     sessionStorage.removeItem('post_login_redirect');
+    // A guest who just paid goes back to the success page, which adds the purchase to this account.
+    // localStorage, because the email verification link opens in a new tab.
+    let pendingCheckouts = [];
+    try {
+        pendingCheckouts = JSON.parse(localStorage.getItem('pending_guest_checkouts') || '[]');
+    } catch (_) {}
+    if (pendingCheckouts.length) {
+        window.location.href = '/checkout-success?session_id=' + encodeURIComponent(pendingCheckouts[0]);
+        return;
+    }
     // Only honor same-origin, path-only redirects to prevent open-redirect abuse.
     const safe = redirectUrl && /^\/(?!\/)/.test(redirectUrl);
     window.location.href = safe ? redirectUrl : '/dashboard';

@@ -466,10 +466,12 @@
     }
 
     const firstSession = data.sessions[0];
+    const { title, description } = data.activity;
+    const activityUrl = `${window.location.origin}/activity/${encodeURIComponent(activityRef)}`;
     const gcalBtn = document.getElementById('btn-google-calendar');
     if (gcalBtn && firstSession) {
-      const gcalTitle = `${data.title || 'Activity'} - ${firstSession.title || 'Session'}`;
-      const gcalDetails = `${data.description ? data.description.slice(0, 300) : ''}\n\nView on Alpha One Labs: ${window.location.origin}/activity/${encodeURIComponent(data.slug || data.id)}`;
+      const gcalTitle = `${title || 'Activity'} - ${firstSession.title || 'Session'}`;
+      const gcalDetails = `${description ? description.slice(0, 300) : ''}\n\nView on Alpha One Labs: ${activityUrl}`;
       const gcalLoc = firstSession.location || 'Alpha One Labs';
       gcalBtn.href = formatGoogleCalendarUrl(gcalTitle, firstSession.start_time, firstSession.end_time, gcalDetails, gcalLoc);
     }
@@ -477,10 +479,10 @@
     ul.innerHTML = data.sessions.map(s => {
       const locked = !data.is_enrolled && !data.is_host;
       const sessionGcalUrl = s.start_time ? formatGoogleCalendarUrl(
-        `${data.title || 'Activity'} - ${s.title || 'Session'}`,
+        `${title || 'Activity'} - ${s.title || 'Session'}`,
         s.start_time,
         s.end_time,
-        `${s.description || (data.description ? data.description.slice(0, 200) : '')}\n\n${window.location.origin}/activity/${encodeURIComponent(data.slug || data.id)}`,
+        `${s.description || (description ? description.slice(0, 200) : '')}\n\n${activityUrl}`,
         locked ? '' : (s.location || '')
       ) : '';
 

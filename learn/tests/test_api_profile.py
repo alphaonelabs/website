@@ -185,14 +185,30 @@ class TestDeleteAccount:
 
     async def test_correct_confirmation_returns_200(self):
         cart_rows = make_stmt(all_results=[])
-        cleanup_stmts = [make_stmt() for _ in range(13)]  # 13 cleanup DELETE statements
+        cleanup_stmts = [make_stmt() for _ in range(14)]
+        mentorship_stmt = make_stmt()
         archive_stmt = make_stmt()
         final_update = make_stmt()
-        env = make_env(db=MockDB([cart_rows, *cleanup_stmts, archive_stmt, final_update]))
-        r   = await worker.api_delete_account(self._req({"confirmation": "DELETE"}), env)
+
+        env = make_env(db=MockDB([
+            make_stmt(),  # revoke calendar feed
+            cart_rows,
+            *cleanup_stmts,
+            mentorship_stmt,
+            archive_stmt,
+            final_update,
+        ]))
+
+        r = await worker.api_delete_account(
+            self._req({"confirmation": "DELETE"}), env
+        )
+
         assert r.status == 200
         assert _parse(r)["success"] is True
-
+        assert any(
+            "UPDATE mentorship_bookings SET status='cancelled'" in sql
+            for sql in env.DB.queries
+        )
 
 # ---------------------------------------------------------------------------
 # POST/DELETE /api/profile/avatar
