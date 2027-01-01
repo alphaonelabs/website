@@ -213,20 +213,20 @@ class TestNotificationOptOut:
         assert reported.await_args.kwargs == {"_env": env, "where": "_get_pref_map"}
 
     @pytest.mark.parametrize("trigger", [_create_session, _add_tags])
-    async def test_batch_and_individual_lookup_failures_notify_all_and_report_once(self, trigger, reported):
+    async def test_batch_and_individual_lookup_failures_notify_all_and_report_each_error(self, trigger, reported):
         env, db, ids = await _make_activity(3)
         _set_prefs(db, ids[1], session=0, system=0)
         db.fail_when = lambda sql: "FROM notification_preferences " in sql
 
         await trigger(env)
 
-        lookups = [params for sql, params in db.queries if db.fail_when(sql) and " IN (" not in sql]
-        assert sorted(lookups) == [(uid,) for uid in ids]
         # Individual failures default to enabled, even for the opted-out learner.
         assert _notified(db) == ids
-        reported.assert_awaited_once()
-        assert "overloaded" in str(reported.await_args.args[0])
-        assert reported.await_args.kwargs == {"_env": env, "where": "_get_pref_map"}
+        assert [call.kwargs for call in reported.await_args_list] == [
+            {"_env": env, "where": "_get_pref_map"},
+            *[{"_env": env, "where": "_create_notification.preference_lookup"} for _ in ids],
+        ]
+        assert all("overloaded" in str(call.args[0]) for call in reported.await_args_list)
 
     @pytest.mark.parametrize("trigger", [_create_session, _add_tags])
     async def test_missing_preferences_table_still_notifies(self, trigger, reported):

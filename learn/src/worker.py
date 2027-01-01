@@ -10865,8 +10865,10 @@ async def _create_notification(env, user_id: str, type_: str, title: str,
                     col = _NOTIF_PREF_MAP.get(category, "system_notify")
                     if not bool(getattr(pref, col, 1)):
                         return
-            except Exception:
-                pass  # table may not exist yet; default to enabled
+            except Exception as exc:
+                # Default to enabled if preferences are unavailable.
+                if not _is_no_such_table_error(exc):
+                    await capture_exception(exc, _env=env, where="_create_notification.preference_lookup")
 
         enc = env.ENCRYPTION_KEY
         await env.DB.prepare(
