@@ -61,8 +61,10 @@ List issues with filtering and sorting.
 | `assignee` | string | - | Filter by assignee username or `none` |
 | `sort` | string | `updated_at` | Sort field: `number`, `title`, `state`, `created_at`, `updated_at`, `closed_at`, `time_to_close` |
 | `order` | string | `desc` | Sort order: `asc`, `desc` |
-| `page` | integer | `1` | Page number for pagination |
-| `per_page` | integer | `50` | Results per page (max 100) |
+| `page` | integer | `1` | Positive page number for pagination |
+| `per_page` | integer | `50` | Results per page (1–100) |
+
+For authenticated requests, invalid pagination values return `400 Bad Request` before issue-list queries run. Session verification may still query the database.
 
 **Example Request**:
 ```bash
