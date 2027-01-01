@@ -191,6 +191,7 @@ class TestDeleteAccount:
         final_update = make_stmt()
 
         env = make_env(db=MockDB([
+            make_stmt(),  # revoke calendar feed
             cart_rows,
             *cleanup_stmts,
             mentorship_stmt,
