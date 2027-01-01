@@ -740,11 +740,11 @@ function simTitration() {
     if (Vt < equivVol) {
       const molesAcid = Ca * Va - Cb * Vt;
       const concAcid = molesAcid / totalVol;
-      return Math.max(1, -Math.log10(concAcid / 1000));
+      return Math.max(1, -Math.log10(concAcid));
     }
     const molesBase = Cb * Vt - Ca * Va;
     const concBase = molesBase / totalVol;
-    return Math.min(13, 14 + Math.log10(concBase / 1000));
+    return Math.min(13, 14 + Math.log10(concBase));
   }
 
   function draw() {
@@ -828,10 +828,10 @@ function drawTitrationCurve(cx, cy, xScale, yScale, current) {
     if (Math.abs(v - equivVol) < 0.5) ph = 7;
     else if (v < equivVol) {
       const mA = Ca * Va - Cb * v;
-      ph = Math.max(1, -Math.log10(mA / (Va + v) / 1000));
+      ph = Math.max(1, -Math.log10(mA / (Va + v) ));
     } else {
       const mB = Cb * v - Ca * Va;
-      ph = Math.min(13, 14 + Math.log10(mB / (Va + v) / 1000));
+      ph = Math.min(13, 14 + Math.log10(mB / (Va + v)));
     }
     const px = cx - xScale / 2 + (v / 60) * xScale;
     const py = cy + yScale / 2 - ((ph - 1) / 13) * yScale;
@@ -846,10 +846,10 @@ function drawTitrationCurve(cx, cy, xScale, yScale, current) {
   if (Math.abs(current - equivVol) < 0.5) cPh = 7;
   else if (current < equivVol) {
     const mA = Ca * Va - Cb * current;
-    cPh = Math.max(1, -Math.log10(mA / (Va + current) / 1000));
+    cPh = Math.max(1, -Math.log10(mA / (Va + current) ));
   } else {
     const mB = Cb * current - Ca * Va;
-    cPh = Math.min(13, 14 + Math.log10(mB / (Va + current) / 1000));
+    cPh = Math.min(13, 14 + Math.log10(mB / (Va + current)));
   }
   const dotX = cx - xScale / 2 + (current / 60) * xScale;
   const dotY = cy + yScale / 2 - ((cPh - 1) / 13) * yScale;
