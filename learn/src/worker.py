@@ -3882,6 +3882,11 @@ async def api_create_session(req, env):
     if bad_resp:
         return bad_resp
 
+    for field in ("title", "description", "start_time", "end_time", "location"):
+        value = body.get(field)
+        if value is not None and not isinstance(value, str):
+            return err(f"{field} must be a string")
+
     act_id      = body.get("activity_id")
     title       = (body.get("title")       or "").strip()
     description = (body.get("description") or "").strip()

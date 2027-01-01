@@ -48,6 +48,20 @@ class TestApiCreateSession:
         )
         assert r.status == 400
 
+    async def test_non_text_session_fields_return_400(self):
+        env = make_env(db=MockDB([]))
+        for field, value in (
+            ("title", 42),
+            ("description", []),
+            ("start_time", {}),
+            ("end_time", False),
+            ("location", ["Online"]),
+        ):
+            payload = {"activity_id": "act-1", "title": "Intro", field: value}
+            response = await worker.api_create_session(self._req(payload, _token()), env)
+            assert response.status == 400
+            assert field in _parse(response)["error"]
+
     async def test_activity_not_owned_returns_404(self):
         tok = _token(uid="host-1")
         # SELECT activity WHERE id=? AND host_id=? → not found
