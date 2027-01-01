@@ -17,6 +17,7 @@ from tests.helpers import (
     json_request, basic_auth_header, set_static_content, load_worker,
 )
 
+from tests.test_d1_parameter_limit import SQLiteD1
 
 worker = load_worker()
 
@@ -497,6 +498,24 @@ class TestSeoSitemapAndRobots:
         assert "/dashboard" not in paths
         assert "/profile" not in paths
 
+    async def test_sitemap_xml_leaves_out_activities_of_deleted_hosts(self):
+        db = SQLiteD1()
+        db.conn.executescript("""
+            CREATE TABLE users (id TEXT, password_hash TEXT);
+            CREATE TABLE activities (id TEXT, slug TEXT, status TEXT, invite_only INTEGER, created_at TEXT, host_id TEXT);
+            INSERT INTO users VALUES ('live', 'hash'), ('gone', 'deleted:abc');
+            INSERT INTO activities VALUES
+                ('a1', 'live-course', 'published', 0, '2026-06-01', 'live'),
+                ('a2', 'gone-course', 'published', 0, '2026-06-01', 'gone');
+        """)
+        req = MockRequest(method="GET", url="http://localhost/sitemap.xml")
+        r = await worker._dispatch(req, make_env(db=db))
+
+        assert r.status == 200
+        paths = _parse_sitemap_paths(r.body, "http", "localhost")
+        assert "/activity/live-course" in paths
+        assert "/activity/gone-course" not in paths
+
     async def test_sitemap_xml_escapes_special_slug_characters(self):
         rows = [
             MockRow(
@@ -550,6 +569,10 @@ class TestSeoSitemapAndRobots:
             "/progress",
             "/quizzes",
             "/surveys",
+            "/edit-activity",
+            "/mentorship",
+            "/teach",
+            "/mentor-admin",
         ):
             assert f"Disallow: {private_route}" in lines
         sitemap_lines = [line for line in lines if line.startswith("Sitemap: ")]

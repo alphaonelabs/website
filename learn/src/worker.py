@@ -5399,6 +5399,10 @@ async def serve_robots_txt(request, env):
         "/progress",
         "/quizzes",
         "/surveys",
+        "/edit-activity",
+        "/mentorship",
+        "/teach",
+        "/mentor-admin",
     ):
         lines.append(f"Disallow: {private_path}")
     lines.append("")
