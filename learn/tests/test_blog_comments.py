@@ -144,20 +144,20 @@ class TestCreateComment:
         data = _parse(resp)
         assert data["data"]["is_approved"] is False
         assert "approval" in data["message"]
-        assert db.bound_args("INSERT INTO blog_comments")[5] == 0
+        assert db.bound_args("INSERT INTO blog_comments")[4] == 0
 
     async def test_the_post_author_is_approved_straight_away(self):
         row = await _comment_row(is_approved=1, author_id="post-author")
         resp, db = await _create({"content": "hi"}, token=_token("post-author"), row=row)
         assert resp.status == 200
-        assert db.bound_args("INSERT INTO blog_comments")[5] == 1
+        assert db.bound_args("INSERT INTO blog_comments")[4] == 1
         assert _parse(resp)["data"]["is_approved"] is True
 
     async def test_an_admin_is_approved_straight_away(self):
         row = await _comment_row(is_approved=1, author_id="admin-1")
         resp, db = await _create({"content": "hi"}, token=_token("admin-1", "admin"), row=row)
         assert resp.status == 200
-        assert db.bound_args("INSERT INTO blog_comments")[5] == 1
+        assert db.bound_args("INSERT INTO blog_comments")[4] == 1
 
     async def test_author_and_approval_cannot_be_set_from_the_body(self):
         body = {"content": "hi", "author_id": "someone-else", "is_approved": 1}
@@ -165,7 +165,15 @@ class TestCreateComment:
         assert resp.status == 200
         args = db.bound_args("INSERT INTO blog_comments")
         assert args[2] == "user-1"
-        assert args[5] == 0
+        assert args[4] == 0
+
+    async def test_a_top_level_comment_never_binds_none_to_d1(self):
+        # D1 rejects a Python None (it arrives as undefined), so nothing bound may be None.
+        resp, db = await _create({"content": "hi"})
+        assert resp.status == 200
+        args = db.bound_args("INSERT INTO blog_comments")
+        assert None not in args
+        assert "parent_id" not in db.sql_of("INSERT INTO blog_comments")
 
     async def test_the_response_never_contains_user_ids(self):
         resp, _ = await _create({"content": "hi"})
