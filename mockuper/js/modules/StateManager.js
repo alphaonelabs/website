@@ -35,7 +35,7 @@ class StateManager {
             try {
                 const state = JSON.parse(saved);
                 this.pages = state.pages || [];
-                this.currentPageId = state.currentPageId;
+                this.currentPageId = this.pages.find(page => page.id === state.currentPageId)?.id ?? this.pages[0]?.id;
                 this.nextElementId = state.nextElementId || 1;
             } catch (e) {
                 console.error('Failed to load project:', e);
@@ -381,7 +381,7 @@ class StateManager {
             
             // Load the project data
             this.pages = projectData.pages;
-            this.currentPageId = projectData.currentPageId || (projectData.pages.length > 0 ? projectData.pages[0].id : null);
+            this.currentPageId = this.pages.find(page => page.id === projectData.currentPageId)?.id ?? this.pages[0]?.id;
             this.nextElementId = projectData.nextElementId || 1;
             
             // Ensure we have at least one page
