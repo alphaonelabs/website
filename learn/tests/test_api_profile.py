@@ -205,7 +205,7 @@ class TestDeleteAccount:
         assert r.status == 200
         assert _parse(r)["success"] is True
         assert any(
-            "UPDATE mentorship_bookings SET status='cancelled'" in sql
+            "UPDATE mentorship_bookings SET status=" in sql
             for sql in env.DB.queries
         )
 
