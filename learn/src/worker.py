@@ -10,7 +10,9 @@ API Routes
   POST /api/activities        – create activity              [host]
   GET  /api/activities/:id    – activity + sessions + state
   GET  /api/activities/:id/calendar.ics – export course sessions (.ics)
-  GET  /api/calendar/user.ics – student/instructor iCal feed (?token=...)
+  GET  /api/calendar/user.ics – student/instructor iCal feed (?token=<calendar feed token>)
+  GET  /api/calendar/feed     – personal iCal feed URL (created on first use)
+  POST /api/calendar/feed/reset – replace the feed URL and revoke the old one
   POST /api/join              – join an activity
   GET  /api/dashboard         – personal dashboard
   POST /api/sessions          – add a session to activity    [host]
@@ -23,7 +25,9 @@ Security model
   * HMAC-SHA256 blind indexes (username_hash, email_hash) allow O(1) row
     lookups without ever storing plaintext PII in an indexed column.
   * Activity descriptions and session locations/descriptions are encrypted.
-  * Passwords: PBKDF2-SHA256, per-user derived salt (username + global pepper).
+  * Passwords: PBKDF2-SHA256 with a random per-password salt
+    (pbkdf2_sha256$iterations$salt$hash); legacy username + pepper hashes
+    are still accepted and upgraded on login.
   * Auth tokens: HMAC-SHA256 signed, stateless (JWT-lite).
   AES-256-GCM authenticated encryption via js.crypto.subtle.
     96-bit random IV generated per encryption call.
@@ -44,6 +48,7 @@ import math
 import os
 import re
 import mentorship
+import secrets
 import time
 import traceback
 from types import SimpleNamespace
@@ -353,17 +358,33 @@ def _user_salt(username: str) -> bytes:
 
 
 def hash_password(password: str, username: str) -> str:
-    """PBKDF2-SHA256 with per-user derived salt."""
-    dk = hashlib.pbkdf2_hmac(
-        "sha256", password.encode("utf-8"), _user_salt(username), _PBKDF2_IT
-    )
+    """PBKDF2-SHA256 with a random salt: pbkdf2_sha256$iterations$salt$hash.
+
+    ``username`` is unused; it is kept so existing callers don't change.
+    """
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), _PBKDF2_IT)
+    encoded = base64.b64encode(dk).decode("ascii")
+    return f"pbkdf2_sha256${_PBKDF2_IT}${salt}${encoded}"
+
+
+def _legacy_hash_password(password: str, username: str) -> str:
+    """Old format: Base64 PBKDF2-SHA256 with salt derived from username + pepper."""
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), _user_salt(username), _PBKDF2_IT)
     return base64.b64encode(dk).decode("ascii")
+
+
+def is_legacy_password_hash(stored: str) -> bool:
+    """True for old Base64-only hashes, which have no ``$``-separated fields."""
+    return bool(stored) and "$" not in stored
 
 
 def verify_password(password: str, stored: str, username: str) -> bool:
     if _verify_django_password(password, stored):
         return True
-    return _hmac.compare_digest(hash_password(password, username), stored or "")
+    if not is_legacy_password_hash(stored):
+        return False
+    return _hmac.compare_digest(_legacy_hash_password(password, username), stored)
 
 
 def _verify_django_password(password: str, stored: str) -> bool:
@@ -1221,6 +1242,14 @@ _DDL = [
         created_at       TEXT NOT NULL DEFAULT (datetime('now'))
     )""",
     "CREATE INDEX IF NOT EXISTS idx_breakouts_parent ON classroom_breakouts(parent_room_id)",
+    # Calendar feed tokens (one read-only iCal feed token per user)
+    """CREATE TABLE IF NOT EXISTS calendar_feed_tokens (
+        user_id    TEXT PRIMARY KEY,
+        token_enc  TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    )""",
 ]
 
 _MENTORSHIP_DDL = [
@@ -1259,6 +1288,10 @@ _MENTORSHIP_DDL = [
         CHECK (status IN ('pending','confirmed','rejected','cancelled','completed')),
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       price_cents INTEGER NOT NULL DEFAULT 0,
+      payment_status TEXT NOT NULL DEFAULT 'none'
+        CHECK (payment_status IN ('none','unpaid','paid','refunded')),
+      stripe_session_id TEXT NOT NULL DEFAULT '',
+      payment_intent TEXT NOT NULL DEFAULT '',
       CHECK (end_ts > start_ts AND mentor_id <> learner_id)
     )""",
     "CREATE INDEX IF NOT EXISTS idx_booking_mentor ON mentorship_bookings(mentor_id, start_ts)",
@@ -1307,6 +1340,10 @@ async def init_db(env):
 
     legacy_alters = [
         "ALTER TABLE users ADD COLUMN legacy_user_id TEXT",
+        "ALTER TABLE mentorship_bookings ADD COLUMN payment_status TEXT NOT NULL DEFAULT 'none'"
+        " CHECK (payment_status IN ('none','unpaid','paid','refunded'))",
+        "ALTER TABLE mentorship_bookings ADD COLUMN stripe_session_id TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE mentorship_bookings ADD COLUMN payment_intent TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1",
         "ALTER TABLE users ADD COLUMN is_staff INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE users ADD COLUMN last_login TEXT",
@@ -2007,6 +2044,17 @@ async def api_login(req, env):
             },
             403,
         )
+
+    if is_legacy_password_hash(password_hash):
+        try:
+            new_hash = hash_password(password, stored_username)
+            await env.DB.prepare("UPDATE users SET password_hash=? WHERE id=? AND password_hash=?").bind(
+                new_hash, user_id, password_hash
+            ).run()
+        except Exception as exc:
+            # Login still succeeds; the hash is upgraded on a later login. Log only the error type.
+            warning = {"level": "warn", "where": "api_login.upgrade_password_hash", "error_type": type(exc).__name__}
+            print(json.dumps(warning))
 
     real_role = await decrypt_aes(role_enc, enc)
     real_name = await decrypt_aes(name_enc, enc)
@@ -3340,9 +3388,8 @@ async def api_activity_calendar_ics(activity_ref: str, req, env):
     enc = getattr(env, "ENCRYPTION_KEY", "")
     jwt_secret = getattr(env, "JWT_SECRET", "")
 
-    params = parse_qs(urlparse(req.url).query)
-    token = (params.get("token") or [None])[0] or req.headers.get("Authorization")
-    user = verify_token(token or "", jwt_secret) if token and jwt_secret else None
+    auth_header = req.headers.get("Authorization")
+    user = verify_token(auth_header or "", jwt_secret)
 
     act = await env.DB.prepare(
         "SELECT a.*, u.name AS host_name_enc, u.id AS host_uid"
@@ -3451,20 +3498,134 @@ async def api_activity_calendar_ics(activity_ref: str, req, env):
         headers={
             "Content-Type": "text/calendar; charset=utf-8",
             "Content-Disposition": f'attachment; filename="{filename}"',
-            "Cache-Control": "public, max-age=60",
+            # The same URL serves public and unlocked content, so never share the latter.
+            "Cache-Control": "private, no-store" if auth_header else "public, max-age=60",
+            "Vary": "Authorization",
             **_CORS,
         },
     )
 
 
+async def _new_calendar_feed_token(enc: str) -> tuple:
+    """Return a new (plaintext, encrypted, hash) calendar feed token."""
+    token = generate_secure_token()
+    return token, await encrypt_aes(token, enc), hash_token(token)
+
+
+async def _get_or_create_calendar_feed_token(env, user_id: str) -> str:
+    """Return the user's calendar feed token, creating or repairing it when needed."""
+    enc = env.ENCRYPTION_KEY
+    select_sql = "SELECT token_enc, token_hash FROM calendar_feed_tokens WHERE user_id=?"
+
+    # Concurrent requests may both insert; only one wins and everyone reads that row.
+    _, token_enc, token_hash = await _new_calendar_feed_token(enc)
+    await env.DB.prepare(
+        "INSERT INTO calendar_feed_tokens (user_id, token_enc, token_hash) VALUES (?, ?, ?)"
+        " ON CONFLICT(user_id) DO NOTHING"
+    ).bind(user_id, token_enc, token_hash).run()
+    row = await env.DB.prepare(select_sql).bind(user_id).first()
+    token = await decrypt_aes(row.token_enc, enc)
+    if hash_token(token) == row.token_hash:
+        return token
+
+    # Unreadable ("[decryption error]" or garbage, e.g. after a key change): replace it,
+    # but only if no other request has replaced it already.
+    _, token_enc, token_hash = await _new_calendar_feed_token(enc)
+    await env.DB.prepare(
+        "UPDATE calendar_feed_tokens SET token_enc=?, token_hash=?, created_at=datetime('now')"
+        " WHERE user_id=? AND token_hash=?"
+    ).bind(token_enc, token_hash, user_id, row.token_hash).run()
+    row = await env.DB.prepare(select_sql).bind(user_id).first()
+    token = await decrypt_aes(row.token_enc, enc)
+    if hash_token(token) != row.token_hash:
+        raise RuntimeError("Calendar feed token could not be decrypted after replacement")
+    return token
+
+
+async def _reset_calendar_feed_token(env, user_id: str) -> str:
+    """Replace the user's calendar feed token, which revokes the previous feed URL."""
+    token, token_enc, token_hash = await _new_calendar_feed_token(env.ENCRYPTION_KEY)
+    await env.DB.prepare(
+        "INSERT INTO calendar_feed_tokens (user_id, token_enc, token_hash) VALUES (?, ?, ?)"
+        " ON CONFLICT(user_id) DO UPDATE SET"
+        " token_enc=excluded.token_enc, token_hash=excluded.token_hash, created_at=datetime('now')"
+    ).bind(user_id, token_enc, token_hash).run()
+    return token
+
+
+async def _calendar_feed_user(env, token: str) -> Optional[Dict[str, Any]]:
+    """Return {"id": ...} for the owner of a calendar feed token, or None if it is unknown."""
+    try:
+        row = await env.DB.prepare(
+            "SELECT t.user_id FROM calendar_feed_tokens t JOIN users u ON u.id=t.user_id "
+            "WHERE t.token_hash=? AND u.role <> 'deleted'"
+        ).bind(hash_token(token)).first()
+    except Exception as exc:
+        if _is_no_such_table_error(exc):
+            return None
+        raise
+    return {"id": row.user_id} if row else None
+
+
+def _calendar_feed_resp(data, status: int = 200):
+    """Return a JSON response that is never cached, because it can carry a feed token."""
+    return Response(
+        json.dumps(data),
+        status=status,
+        headers={"Content-Type": "application/json", "Cache-Control": "no-store", **_CORS},
+    )
+
+
+async def _calendar_feed_url_response(req, env, get_token, where: str):
+    """Authenticate by login JWT, then return the feed URL for the token from get_token."""
+    user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+    if not user or not user.get("id"):
+        return _calendar_feed_resp({"error": "Authentication required"}, 401)
+
+    try:
+        account = await env.DB.prepare("SELECT role FROM users WHERE id=?").bind(user["id"]).first()
+        if not account or account.role == "deleted":
+            return _calendar_feed_resp({"error": "Authentication required"}, 401)
+        try:
+            token = await get_token(env, user["id"])
+        except Exception as exc:
+            if not _is_no_such_table_error(exc):
+                raise
+            await init_db(env)
+            token = await get_token(env, user["id"])
+    except Exception as exc:
+        await capture_exception(exc, req, env, where)
+        return _calendar_feed_resp({"error": "Could not load the calendar feed URL"}, 500)
+
+    feed_url = f"{_frontend_url(env, req)}/api/calendar/user.ics?token={quote(token, safe='')}"
+    return _calendar_feed_resp({"feed_url": feed_url})
+
+
+async def api_get_calendar_feed(req, env):
+    """GET /api/calendar/feed — return the user's iCal feed URL, creating its token if missing."""
+    return await _calendar_feed_url_response(
+        req, env, _get_or_create_calendar_feed_token, "api_get_calendar_feed"
+    )
+
+
+async def api_reset_calendar_feed(req, env):
+    """POST /api/calendar/feed/reset — replace the feed token and return the new feed URL."""
+    return await _calendar_feed_url_response(
+        req, env, _reset_calendar_feed_token, "api_reset_calendar_feed"
+    )
+
+
 async def api_user_calendar_ics(req, env):
-    """GET /api/calendar/user.ics?token=... — iCal subscription feed for student/host schedule."""
+    """GET /api/calendar/user.ics — iCal schedule, by ?token=<feed token> or login JWT header."""
     enc = getattr(env, "ENCRYPTION_KEY", "")
     jwt_secret = getattr(env, "JWT_SECRET", "")
 
-    params = parse_qs(urlparse(req.url).query)
-    token = (params.get("token") or [None])[0] or req.headers.get("Authorization")
-    user = verify_token(token or "", jwt_secret) if token and jwt_secret else None
+    # A ?token= is only ever a calendar feed token: no login JWTs, no fallback to the header.
+    params = parse_qs(urlparse(req.url).query, keep_blank_values=True)
+    if "token" in params:
+        user = await _calendar_feed_user(env, params["token"][0])
+    else:
+        user = verify_token(req.headers.get("Authorization") or "", jwt_secret)
 
     if not user or not user.get("id"):
         return Response(
@@ -4171,6 +4332,7 @@ async def api_delete_account(req, env):
     deleted_label = f"deleted-{uid[:8]}"
     deleted_email = f"deleted-{uid}@alphaonelabs.invalid"
     try:
+        await env.DB.prepare("DELETE FROM calendar_feed_tokens WHERE user_id=?").bind(uid).run()
         cart_rows = await env.DB.prepare("SELECT id FROM activity_carts WHERE user_id=?").bind(uid).all()
         for cart in cart_rows.results or []:
             await env.DB.prepare("DELETE FROM activity_cart_items WHERE cart_id=?").bind(cart.id).run()
@@ -4198,11 +4360,7 @@ async def api_delete_account(req, env):
                 await capture_exception(cleanup_exc, req, env, "api_delete_account.cleanup")
                 continue
         try:
-            await env.DB.prepare(
-                "UPDATE mentorship_bookings SET status='cancelled' "
-                "WHERE (mentor_id=? OR learner_id=?) "
-                "AND status IN ('pending','confirmed')"
-            ).bind(uid, uid).run()
+            await mentorship.release(SimpleNamespace(**globals()), req, env, uid)
         except Exception as cleanup_exc:
             await capture_exception(
                 cleanup_exc, req, env, "api_delete_account.mentorship"
@@ -5557,6 +5715,159 @@ STATIC_CLEAN_ROUTES = {
     "/mentorship": "/mentorship.html",
     "/mentor-admin": "/mentor-admin.html",
 }
+
+_SITEMAP_STATIC_LASTMOD = "2026-12-21"  # when the static pages last changed; update with them
+
+_SITEMAP_STATIC_PAGES = (
+    ("/", "daily"),
+    ("/activity", "daily"),
+    ("/classes-map", "daily"),
+    ("/requests", "daily"),
+    ("/waiting-rooms", "daily"),
+    ("/study-groups", "daily"),
+    ("/forum", "daily"),
+    ("/blog", "daily"),
+    ("/memes", "daily"),
+    ("/users", "daily"),
+    ("/referral-leaderboard", "daily"),
+    ("/challenges", "weekly"),
+    ("/grade-links", "weekly"),
+    ("/success-stories", "weekly"),
+    ("/feature-votes", "weekly"),
+    ("/contributors", "weekly"),
+    ("/gsoc", "weekly"),
+    ("/status", "daily"),
+    ("/about", "monthly"),
+    ("/affiliations", "monthly"),
+    ("/donate", "monthly"),
+    ("/feedback", "monthly"),
+    ("/calculator", "monthly"),
+    ("/whiteboard", "monthly"),
+    ("/terms", "monthly"),
+    ("/privacy", "monthly"),
+    ("/cookies", "monthly"),
+)
+
+
+def _xml_escape(value: Any) -> str:
+    return _html.escape(str(value or ""), quote=True).replace("&#x27;", "&apos;")
+
+
+def _sitemap_lastmod(raw_value: Any, fallback_date: str) -> str:
+    raw = str(raw_value or "").strip()
+    match = re.match(r"^(\d{4}-\d{2}-\d{2})", raw)
+    return match.group(1) if match else fallback_date
+
+
+def _sitemap_url_entry(loc: str, lastmod: str, changefreq: str) -> str:
+    return (
+        "  <url>\n"
+        f"    <loc>{_xml_escape(loc)}</loc>\n"
+        f"    <lastmod>{_xml_escape(lastmod)}</lastmod>\n"
+        f"    <changefreq>{_xml_escape(changefreq)}</changefreq>\n"
+        "  </url>"
+    )
+
+
+async def serve_sitemap_xml(request, env):
+    """GET /sitemap.xml — dynamic XML sitemap for public pages and activities."""
+    base_url = _frontend_url(env, request).rstrip("/")
+
+    entries = []
+    seen_locs = set()
+    for page_path, changefreq in _SITEMAP_STATIC_PAGES:
+        loc = f"{base_url}{page_path}"
+        if loc in seen_locs:
+            continue
+        seen_locs.add(loc)
+        entries.append(_sitemap_url_entry(loc, _SITEMAP_STATIC_LASTMOD, changefreq))
+
+    rows = []
+    try:
+        res = await env.DB.prepare(
+            "SELECT a.id, a.slug, a.status, a.invite_only, a.created_at"
+            " FROM activities a JOIN users u ON u.id = a.host_id"
+            " WHERE COALESCE(a.status, 'published') IN ('published', 'waitlist')"
+            " AND COALESCE(a.invite_only, 0) = 0"
+            " AND u.password_hash NOT LIKE 'deleted:%'"
+            " ORDER BY a.created_at DESC"
+        ).all()
+        rows = list(res.results or [])
+    except Exception as exc:
+        if not _is_no_such_table_error(exc):
+            raise
+
+    for row in rows:
+        row_status = (getattr(row, "status", None) or "published").strip().lower()
+        if row_status not in ("published", "waitlist"):
+            continue
+        if int(getattr(row, "invite_only", 0) or 0):
+            continue
+        ref = (getattr(row, "slug", None) or "").strip() or (getattr(row, "id", None) or "").strip()
+        if not ref:
+            continue
+        loc = f"{base_url}/activity/{quote(ref, safe='-_~.')}"
+        if loc in seen_locs:
+            continue
+        seen_locs.add(loc)
+        lastmod = _sitemap_lastmod(getattr(row, "created_at", None), _SITEMAP_STATIC_LASTMOD)
+        entries.append(_sitemap_url_entry(loc, lastmod, "weekly"))
+
+    xml_body = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+        + "\n".join(entries)
+        + "\n</urlset>\n"
+    )
+    return Response(
+        xml_body,
+        status=200,
+        headers={
+            "Content-Type": "application/xml; charset=utf-8",
+            "Cache-Control": "public, max-age=300, s-maxage=600",
+            **_CORS,
+        },
+    )
+
+
+async def serve_robots_txt(request, env):
+    """GET /robots.txt — crawler policy pointing to dynamic sitemap.xml."""
+    base_url = _frontend_url(env, request).rstrip("/")
+    # ADMIN_URL is deliberately left out: this file is public.
+    lines = [
+        "User-agent: *",
+        "Allow: /",
+        "Disallow: /api/",
+    ]
+    for private_path in (
+        "/dashboard",
+        "/profile",
+        "/messages",
+        "/notifications",
+        "/notification-preferences",
+        "/cart",
+        "/checkout-success",
+        "/calendar",
+        "/progress",
+        "/quizzes",
+        "/surveys",
+        "/edit-activity",
+        "/mentorship",
+        "/teach",
+        "/mentor-admin",
+    ):
+        lines.append(f"Disallow: {private_path}")
+    lines.append("")
+    lines.append(f"Sitemap: {base_url}/sitemap.xml")
+    return Response(
+        "\n".join(lines) + "\n",
+        status=200,
+        headers={
+            "Content-Type": "text/plain; charset=utf-8",
+            "Cache-Control": "public, max-age=3600, s-maxage=3600",
+            **_CORS,
+        },
+    )
 
 
 LANGUAGE_URL_PREFIXES = {"en", "es", "fr", "de", "zh"}
@@ -7186,6 +7497,9 @@ async def api_stripe_webhook(req, env):
         event = json.loads(payload)
         session = event["data"]["object"]
         metadata = session.get("metadata") or {}
+        if metadata.get("kind") == "mentorship":
+            await mentorship.settle(SimpleNamespace(**globals()), env, session)
+            return ok(None, "Mentorship payment handled")
         # Delayed payment methods complete as "unpaid" and send async_payment_succeeded later.
         if (
             event.get("type") not in ("checkout.session.completed", "checkout.session.async_payment_succeeded")
@@ -10577,6 +10891,11 @@ async def _dispatch(request, env):
     if method == "OPTIONS":
         return Response("", status=204, headers=_CORS)
 
+    if method in ("GET", "HEAD") and path == "/sitemap.xml":
+        return await serve_sitemap_xml(request, env)
+
+    if method in ("GET", "HEAD") and path == "/robots.txt":
+        return await serve_robots_txt(request, env)
     if path == "/api/auth/config" and method == "GET":
         return json_resp({"google": _google_oauth_config(env) is not None})
     if path == "/api/auth/google" and method == "GET":
@@ -10765,6 +11084,12 @@ async def _dispatch(request, env):
 
         if path == "/api/calendar/user.ics" and method == "GET":
             return await api_user_calendar_ics(request, env)
+
+        if path == "/api/calendar/feed" and method == "GET":
+            return await api_get_calendar_feed(request, env)
+
+        if path == "/api/calendar/feed/reset" and method == "POST":
+            return await api_reset_calendar_feed(request, env)
 
         if path == "/api/profile" and method in ("GET", "PATCH", "DELETE"):
             return await (api_delete_account(request, env) if method == "DELETE" else api_profile(request, env))

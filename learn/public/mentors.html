@@ -93,7 +93,7 @@ async function detail(id) {
       </select></label>
       <label>Topic<input class="mi" name="topic" maxlength="200" required></label>
       <label>Learning objectives<textarea class="mi" name="objectives" maxlength="2000" required></textarea></label>
-      <p><b>Price:</b> ${money(m.price_cents)}${m.price_cents ? ' (payment is not collected yet)' : ''}</p>
+      <p><b>Price:</b> ${money(m.price_cents)}${m.price_cents ? ' (you pay after the mentor accepts)' : ''}</p>
       <button class="mb">Request session</button></form>`;
       for (const [name, value] of Object.entries(old)) {
         const field = $('bf').elements[name];

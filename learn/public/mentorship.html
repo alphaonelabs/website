@@ -16,12 +16,15 @@ const button = (b, action, label) => `<button class="mb ${['reject', 'cancel'].i
 function booking(b) {
   const future = b.start_ts * 1000 > Date.now(), mentor = role === 'mentor';
   let out = `<article class="mc">${badge(b.status)}<h2>${h(b.topic)}</h2>
-  <p><b>${h(when(b.start_ts))}</b> (${(b.end_ts - b.start_ts) / 60} min) with ${h(b.other_name)} · ${money(b.price_cents)}</p>
+  <p><b>${h(when(b.start_ts))}</b> (${(b.end_ts - b.start_ts) / 60} min) with ${h(b.other_name)} · ${money(b.price_cents)}${{unpaid: ', not paid yet', paid: ', paid', refunded: ', refunded'}[b.payment_status] || ''}</p>
     <p>${h(b.objectives)}</p>`;
   if (b.meeting_link) out += `<p><a href="${h(b.meeting_link)}" target="_blank" rel="noopener noreferrer">Join meeting</a></p>`;
   if (mentor && b.status === 'pending') out += button(b, 'accept', 'Accept') + button(b, 'reject', 'Reject');
+  if (!mentor && future && b.status === 'confirmed' && b.payment_status === 'unpaid')
+    out += button(b, 'pay', `Pay ${money(b.price_cents)}`) + '<p class="muted">You get the meeting link after paying.</p>';
+  if (b.status === 'cancelled' && b.payment_status === 'paid') out += button(b, 'refund', 'Retry refund');
   if (future && (b.status === 'confirmed' || (!mentor && b.status === 'pending'))) out += button(b, 'cancel', 'Cancel');
-  if (mentor && !future && b.status === 'confirmed') out += button(b, 'complete', 'Mark completed');
+  if (mentor && !future && b.status === 'confirmed' && b.payment_status !== 'unpaid') out += button(b, 'complete', 'Mark completed');
   if (mentor && ['confirmed', 'completed'].includes(b.status)) out += `
     <form data-id="${h(b.id)}" data-action="session">
       <label>Meeting link<input class="mi" type="url" name="meeting_link" value="${h(b.meeting_link)}"></label>
@@ -53,7 +56,8 @@ async function load() {
 }
 async function send(id, action, body) {
   try {
-    await api(`/api/mentorship/bookings/${id}/${action}`, action === 'session' ? 'PATCH' : 'POST', body);
+    const result = await api(`/api/mentorship/bookings/${id}/${action}`, action === 'session' ? 'PATCH' : 'POST', body);
+    if (result && result.checkout_url) { location.href = result.checkout_url; return; }
     say('Saved.');
   } catch (e) { if (!body) await load(); throw e; }
   await load();
@@ -127,6 +131,13 @@ $('t-' + role).setAttribute('aria-current', 'page');
 if (!token) location.href = '/login';
 else guard(null, async () => {
   if (role === 'mentor') { $('title').textContent = 'Mentor dashboard'; await availability(); }
+  const paid = new URLSearchParams(location.search).get('paid');
+  if (paid) {
+    await api(`/api/mentorship/bookings/${encodeURIComponent(paid)}/verify`, 'POST')
+      .then(() => say('Thank you. Your payment is recorded below.'),
+        () => say('We could not confirm your payment yet. Reload this page in a minute.'));
+    history.replaceState(null, '', '/mentorship');
+  }
   await load();
 });
 </script>

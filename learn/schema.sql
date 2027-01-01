@@ -226,6 +226,15 @@ CREATE TABLE IF NOT EXISTS classroom_breakouts (
 
 CREATE INDEX IF NOT EXISTS idx_breakouts_parent ON classroom_breakouts (parent_room_id);
 
+-- CALENDAR FEED TOKENS (one read-only iCal feed token per user)
+CREATE TABLE IF NOT EXISTS calendar_feed_tokens (
+    user_id    TEXT PRIMARY KEY,
+    token_enc  TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
 -- Mentorship (keep identical to _MENTORSHIP_DDL in src/worker.py)
 CREATE TABLE IF NOT EXISTS mentor_profiles (
   user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
@@ -262,6 +271,10 @@ CREATE TABLE IF NOT EXISTS mentorship_bookings (
     CHECK (status IN ('pending','confirmed','rejected','cancelled','completed')),
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   price_cents INTEGER NOT NULL DEFAULT 0,
+  payment_status TEXT NOT NULL DEFAULT 'none'
+    CHECK (payment_status IN ('none','unpaid','paid','refunded')),
+  stripe_session_id TEXT NOT NULL DEFAULT '',
+  payment_intent TEXT NOT NULL DEFAULT '',
   CHECK (end_ts > start_ts AND mentor_id <> learner_id)
 );
 CREATE INDEX IF NOT EXISTS idx_booking_mentor ON mentorship_bookings(mentor_id, start_ts);
