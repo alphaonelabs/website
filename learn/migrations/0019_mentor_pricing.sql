@@ -1,0 +1,4 @@
+ALTER TABLE mentor_profiles ADD COLUMN languages TEXT NOT NULL DEFAULT '';
+ALTER TABLE mentor_profiles ADD COLUMN price_cents INTEGER NOT NULL DEFAULT 0
+  CHECK (price_cents BETWEEN 0 AND 100000);
+ALTER TABLE mentorship_bookings ADD COLUMN price_cents INTEGER NOT NULL DEFAULT 0;

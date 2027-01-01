@@ -107,6 +107,20 @@ You can also verify by account name:
 ./scripts/upload-vars.sh .env.production --account-name "Your Account Name"
 ```
 
+Paid checkout also needs two Stripe secrets:
+
+```bash
+wrangler secret put STRIPE_SECRET_KEY
+wrangler secret put STRIPE_WEBHOOK_SECRET
+```
+
+To get `STRIPE_WEBHOOK_SECRET`, add a webhook endpoint in the Stripe Dashboard:
+
+- URL: `https://YOUR_DOMAIN/api/stripe/webhook`
+- Events: `checkout.session.completed` and `checkout.session.async_payment_succeeded`
+
+The endpoint returns 503 until the secret is set.
+
 Optional Sentry tuning secrets:
 
 ```bash
