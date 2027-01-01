@@ -199,6 +199,7 @@ function renderControls(params) {
     slider.addEventListener('input', () => {
       state.params[p.id] = parseFloat(slider.value);
       valueSpan.textContent = slider.value;
+      if (state.experiment.id === 'hookes_law') simHookesLaw();
     });
 
     group.append(labelRow, slider);
@@ -256,6 +257,7 @@ function startSimulation(id) {
     pendulum:         simPendulum,
     projectile:       simProjectile,
     ohms_law:         simOhmsLaw,
+    hookes_law:       simHookesLaw,
     acid_base:        simAcidBase,
     boyles_law:       simBoylesLaw,
     titration:        simTitration,
@@ -267,6 +269,67 @@ function startSimulation(id) {
   const sim = sims[id];
   if (sim) sim();
   else drawPlaceholder(id);
+}
+
+// Hooke's law uses the equilibrium of an ideal spring, so redraw only when a control changes.
+function simHookesLaw() {
+  const force = state.params.force;
+  const stiffness = state.params.stiffness;
+  const extension = force / stiffness;
+  const x = canvas.width / 2;
+  const anchorY = 44;
+  const zeroY = 130;
+  const scale = 180;
+  const endY = zeroY + extension * scale;
+  const rulerX = x + 114;
+
+  ctx.fillStyle = C.bg;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  ctx.font = '14px Inter, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillStyle = C.text;
+  ctx.strokeStyle = C.muted;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(rulerX, zeroY);
+  ctx.lineTo(rulerX, zeroY + scale);
+  for (let tick = 0; tick <= 4; tick++) {
+    const y = zeroY + tick * scale / 4;
+    ctx.moveTo(rulerX, y);
+    ctx.lineTo(rulerX + 10, y);
+    ctx.fillText((tick / 4).toFixed(2) + ' m', rulerX + 16, y + 5);
+  }
+  ctx.stroke();
+
+  ctx.strokeStyle = C.accent;
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(x - 38, anchorY);
+  ctx.lineTo(x + 38, anchorY);
+  ctx.moveTo(x, anchorY);
+  for (let turn = 1; turn <= 12; turn++) {
+    const offset = turn % 2 ? 18 : -18;
+    ctx.lineTo(x + offset, anchorY + (endY - anchorY) * turn / 13);
+  }
+  ctx.lineTo(x, endY);
+  ctx.stroke();
+
+  ctx.fillStyle = C.accent;
+  ctx.fillRect(x - 26, endY, 52, 25);
+  ctx.lineWidth = 1;
+  ctx.setLineDash([5, 4]);
+  ctx.beginPath();
+  ctx.moveTo(x + 26, endY);
+  ctx.lineTo(rulerX, endY);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  setMeasurements([
+    { label: 'Applied force', value: force.toFixed(1) + ' N' },
+    { label: 'Spring stiffness', value: stiffness.toFixed(1) + ' N/m' },
+    { label: 'Extension', value: extension.toFixed(3) + ' m' },
+  ]);
 }
 
 function drawPlaceholder(id) {
@@ -1352,6 +1415,7 @@ resetBtn.addEventListener('click', () => {
     if (slider) slider.value = p.default;
     if (valSpan) valSpan.textContent = p.default;
   });
+  if (state.experiment.id === 'hookes_law') simHookesLaw();
 });
 
 // ── Init ──────────────────────────────────────────────────────────────────
