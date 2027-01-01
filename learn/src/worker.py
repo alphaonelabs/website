@@ -2,7 +2,7 @@
 Alpha One Labs – Cloudflare Python Worker (Activities Model)
 =========================================================
 API Routes
-  POST /api/init              – initialise DB schema
+  POST /api/init              – initialise DB schema        [admin]
   POST /api/seed              – seed sample data          [admin]
   POST /api/register          – register a new user
   POST /api/login             – authenticate -> signed token
@@ -735,6 +735,7 @@ def _check_auth_rate_limit(req, env, route: str):
 
 
 def _is_basic_auth_valid(req, env) -> bool:
+    """True when the request carries the admin basic-auth credentials (compared in constant time)."""
     username = (getattr(env, "ADMIN_BASIC_USER", "") or "").strip()
     password = (getattr(env, "ADMIN_BASIC_PASS", "") or "").strip()
     if not username or not password:
@@ -751,7 +752,9 @@ def _is_basic_auth_valid(req, env) -> bool:
     except Exception:
         return False
 
-    return _hmac.compare_digest(user, username) and _hmac.compare_digest(pwd, password)
+    # compare_digest only accepts ASCII str, so compare UTF-8 bytes (non-ASCII input would raise).
+    return (_hmac.compare_digest(user.encode("utf-8"), username.encode("utf-8"))
+            and _hmac.compare_digest(pwd.encode("utf-8"), password.encode("utf-8")))
 
 
 # ---------------------------------------------------------------------------
@@ -1616,6 +1619,27 @@ def _is_no_such_table_error(exc: Exception) -> bool:
         return True
     cause = getattr(exc, "__cause__", None)
     return bool(cause and _NO_SUCH_TABLE_RE.search(str(cause) or ""))
+
+
+# Cloudflare D1 rejects queries with more bound parameters than this.
+_D1_MAX_BOUND_PARAMS = 100
+
+
+async def _d1_select_in(env, sql_prefix: str, values) -> list:
+    """Run ``<sql_prefix> IN (...)`` in D1-sized batches and return all rows.
+
+    Duplicate values are dropped, keeping first-seen order. ``sql_prefix`` is
+    inserted into the SQL as is, so it must only ever be trusted, hardcoded SQL.
+    Anything dynamic belongs in ``values``, which are always bound.
+    """
+    unique = list(dict.fromkeys(values))
+    rows = []
+    for start in range(0, len(unique), _D1_MAX_BOUND_PARAMS):
+        batch = unique[start:start + _D1_MAX_BOUND_PARAMS]
+        placeholders = ",".join(["?"] * len(batch))
+        res = await env.DB.prepare(f"{sql_prefix} IN ({placeholders})").bind(*batch).all()
+        rows.extend(res.results or [])
+    return rows
 
 
 def _empty_d1_result():
@@ -9884,9 +9908,8 @@ async def api_list_message_requests(req, env):
         user_ids = list({r.from_user_id for r in rows})
         user_map = {}
         if user_ids:
-            placeholders = ",".join(["?"] * len(user_ids))
-            u_res = await env.DB.prepare(f"SELECT id, name, username FROM users WHERE id IN ({placeholders})").bind(*user_ids).all()
-            for u in (u_res.results or []):
+            u_rows = await _d1_select_in(env, "SELECT id, name, username FROM users WHERE id", user_ids)
+            for u in u_rows:
                 dec_name = await decrypt_aes(u.name or "", enc)
                 dec_uname = await decrypt_aes(getattr(u, "username", "") or "", enc)
                 user_map[u.id] = (
@@ -9947,9 +9970,8 @@ async def api_activity_contacts(req, env, activity_id: str):
     pids = list(participants)
     user_map = {}
     if pids:
-        placeholders = ",".join(["?"] * len(pids))
-        u_res = await env.DB.prepare(f"SELECT id, name, username FROM users WHERE id IN ({placeholders})").bind(*pids).all()
-        for u in (u_res.results or []):
+        u_rows = await _d1_select_in(env, "SELECT id, name, username FROM users WHERE id", pids)
+        for u in u_rows:
             dec_name = await decrypt_aes(u.name or "", enc)
             dec_uname = await decrypt_aes(getattr(u, "username", "") or "", enc)
             user_map[u.id] = (
@@ -10104,9 +10126,8 @@ async def api_list_message_threads(req, env):
         other_ids = list({r.to_user_id if r.from_user_id == user["id"] else r.from_user_id for r in threads_rows})
         user_map = {}
         if other_ids:
-            placeholders = ",".join(["?"] * len(other_ids))
-            u_res = await env.DB.prepare(f"SELECT id, name, username FROM users WHERE id IN ({placeholders})").bind(*other_ids).all()
-            for u in (u_res.results or []):
+            u_rows = await _d1_select_in(env, "SELECT id, name, username FROM users WHERE id", other_ids)
+            for u in u_rows:
                 dec_name = await decrypt_aes(u.name or "", enc)
                 dec_uname = await decrypt_aes(getattr(u, "username", "") or "", enc)
                 user_map[u.id] = (
@@ -10546,6 +10567,7 @@ async def api_classroom_breakouts(req, env, room_id: str):
 # ---------------------------------------------------------------------------
 
 async def _dispatch(request, env):
+    """Route a request to its API handler or page renderer."""
     path   = urlparse(request.url).path
     method = request.method.upper()
     admin_path = _clean_path(getattr(env, "ADMIN_URL", ""))
@@ -10667,6 +10689,8 @@ async def _dispatch(request, env):
                 worker_context, request, env, path, method
             )
         if path == "/api/init" and method == "POST":
+            if not _is_basic_auth_valid(request, env):
+                return _unauthorized_basic()
             try:
                 await init_db(env)
                 return ok(None, "Database initialised")
@@ -11049,14 +11073,16 @@ async def _get_pref_map(env, user_ids: list, pref_col: str) -> Optional[dict]:
     allowed = {"enrollment_notify", "session_notify", "system_notify"}
     if pref_col not in allowed:
         pref_col = "system_notify"
-    placeholders = ",".join(["?"] * len(user_ids))
     try:
-        rows = await env.DB.prepare(
-            f"SELECT user_id, {pref_col} AS enabled FROM notification_preferences"
-            f" WHERE user_id IN ({placeholders})"
-        ).bind(*user_ids).all()
-        return {r.user_id: bool(r.enabled) for r in (rows.results or [])}
-    except Exception:
+        rows = await _d1_select_in(
+            env,
+            f"SELECT user_id, {pref_col} AS enabled FROM notification_preferences WHERE user_id",
+            user_ids,
+        )
+        return {r.user_id: bool(r.enabled) for r in rows}
+    except Exception as exc:
+        if not _is_no_such_table_error(exc):
+            await capture_exception(exc, _env=env, where="_get_pref_map")
         return None
 
 
@@ -11099,7 +11125,7 @@ async def _on_session_created(env, p: dict) -> None:
         await _create_notification(
             env, uid, "info", f"New Session: {p['session_title']}",
             f"A new session was added to '{p['activity_title']}'.",
-            related_id=p["session_id"], category="session", skip_pref_check=True,
+            related_id=p["session_id"], category="session", skip_pref_check=pref_map is not None,
         )
 
 
@@ -11122,7 +11148,7 @@ async def _on_activity_tags_updated(env, p: dict) -> None:
         await _create_notification(
             env, uid, "info", f"Activity Updated: {p['activity_title']}",
             f"New tags were added to '{p['activity_title']}'.",
-            related_id=p["activity_id"], category="system", skip_pref_check=True,
+            related_id=p["activity_id"], category="system", skip_pref_check=pref_map is not None,
         )
 
 
@@ -11146,8 +11172,10 @@ async def _create_notification(env, user_id: str, type_: str, title: str,
                     col = _NOTIF_PREF_MAP.get(category, "system_notify")
                     if not bool(getattr(pref, col, 1)):
                         return
-            except Exception:
-                pass  # table may not exist yet; default to enabled
+            except Exception as exc:
+                # Default to enabled if preferences are unavailable.
+                if not _is_no_such_table_error(exc):
+                    await capture_exception(exc, _env=env, where="_create_notification.preference_lookup")
 
         enc = env.ENCRYPTION_KEY
         await env.DB.prepare(
