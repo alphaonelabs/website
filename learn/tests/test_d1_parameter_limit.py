@@ -213,6 +213,22 @@ class TestNotificationOptOut:
         assert reported.await_args.kwargs == {"_env": env, "where": "_get_pref_map"}
 
     @pytest.mark.parametrize("trigger", [_create_session, _add_tags])
+    async def test_batch_and_individual_lookup_failures_notify_all_and_report_once(self, trigger, reported):
+        env, db, ids = await _make_activity(3)
+        _set_prefs(db, ids[1], session=0, system=0)
+        db.fail_when = lambda sql: "FROM notification_preferences " in sql
+
+        await trigger(env)
+
+        lookups = [params for sql, params in db.queries if db.fail_when(sql) and " IN (" not in sql]
+        assert sorted(lookups) == [(uid,) for uid in ids]
+        # Individual failures default to enabled, even for the opted-out learner.
+        assert _notified(db) == ids
+        reported.assert_awaited_once()
+        assert "overloaded" in str(reported.await_args.args[0])
+        assert reported.await_args.kwargs == {"_env": env, "where": "_get_pref_map"}
+
+    @pytest.mark.parametrize("trigger", [_create_session, _add_tags])
     async def test_missing_preferences_table_still_notifies(self, trigger, reported):
         env, db, ids = await _make_activity(3)
         db.conn.execute("DROP TABLE notification_preferences")
