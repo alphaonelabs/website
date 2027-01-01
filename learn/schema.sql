@@ -160,8 +160,8 @@ CREATE TABLE IF NOT EXISTS message_requests (
     id TEXT PRIMARY KEY,
     from_user_id TEXT NOT NULL,
     to_user_id TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'pending',   
-    source TEXT NOT NULL DEFAULT 'email',     
+    status TEXT NOT NULL DEFAULT 'pending',
+    source TEXT NOT NULL DEFAULT 'email',
     activity_id TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     FOREIGN KEY (from_user_id) REFERENCES users(id) ON DELETE CASCADE,
@@ -288,3 +288,20 @@ BEGIN
     (SELECT id FROM mentorship_bookings WHERE mentor_id=NEW.id);
   DELETE FROM mentor_profiles WHERE user_id=NEW.id;
 END;
+-- PROGRESS TRACKERS
+CREATE TABLE IF NOT EXISTS progress_trackers (
+    id            TEXT PRIMARY KEY,
+    user_id       TEXT NOT NULL,
+    title         TEXT NOT NULL,
+    description   TEXT,
+    current_value INTEGER NOT NULL DEFAULT 0 CHECK (current_value >= 0),
+    target_value  INTEGER NOT NULL CHECK (target_value >= 1),
+    color         TEXT NOT NULL DEFAULT 'blue-600',
+    is_public     INTEGER NOT NULL DEFAULT 0,
+    embed_code    TEXT NOT NULL UNIQUE,
+    created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at    TEXT,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_progress_trackers_user ON progress_trackers(user_id);
