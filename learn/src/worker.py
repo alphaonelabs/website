@@ -44,6 +44,7 @@ import json
 import math
 import os
 import re
+import mentorship
 import time
 import traceback
 from types import SimpleNamespace
@@ -62,6 +63,7 @@ _SENTRY_DSN: str = ""
 _AUTH_RATE_LIMIT_STATE: Dict[str, Dict[str, Any]] = {}
 _AUTH_RATE_LIMIT_WINDOW_SECONDS = 60
 _AUTH_RATE_LIMIT_MAX_ATTEMPTS = 5
+_AUTH_RATE_LIMIT_ACCOUNT_FACTOR = 5
 _AUTH_RATE_LIMIT_MAX_KEYS = 10000
 _AUTH_RATE_LIMIT_SWEEP_INTERVAL = 100
 _AUTH_RATE_LIMIT_SWEEP_CALLS = 0
@@ -926,7 +928,10 @@ async def _eval_rate_limit(
             do_id = do_binding.idFromName("auth_rate_limiter")
             stub = do_binding.get(do_id)
             if hasattr(stub, "check_limit") and callable(stub.check_limit):
-                res = await stub.check_limit(key, max_attempts=max_attempts, window_seconds=window_seconds, now=now)
+                # Positional only: keyword arguments do not survive a Durable Object RPC call.
+                res = await stub.check_limit(key, max_attempts, window_seconds, now)
+                if hasattr(res, "to_py"):
+                    res = res.to_py()
                 if not res.get("allowed", True):
                     return _too_many_requests(int(res.get("retry_after", 1)))
                 return None
@@ -954,7 +959,7 @@ async def _eval_rate_limit(
                 if getattr(res, "status", 200) != 200:
                     raise RuntimeError(f"DO returned status {getattr(res, 'status', 200)}")
                 return None
-        except (AttributeError, RuntimeError, TypeError, ValueError, KeyError, OSError) as exc:
+        except Exception as exc:  # JsException included: fall back, never fail the login
             print(f"[rate_limit.do_error] {exc!r}")
 
     # 2. Best-effort KV fallback (RATE_LIMIT_KV or AUTH_RATE_LIMIT_KV).
@@ -1078,7 +1083,10 @@ async def _check_auth_rate_limit(req, env, route: str, identifier: str = "") -> 
     # Check per-identifier sliding window (e.g. username_hash or email_hash)
     if identifier:
         id_key = f"{route}:id:{identifier}"
-        blocked = await _eval_rate_limit(env, id_key, max_attempts, window_seconds, now)
+        # Looser than the per-IP limit, so one address cannot lock someone else's account.
+        blocked = await _eval_rate_limit(
+            env, id_key, max_attempts * _AUTH_RATE_LIMIT_ACCOUNT_FACTOR, window_seconds, now
+        )
         if blocked:
             return blocked
 
@@ -1174,22 +1182,31 @@ async def _send_email_via_mailgun(to_email: str, subject: str, html: str, env) -
     Body: application/x-www-form-urlencoded
     """
     raw_key = (
-        getattr(env, "MAILGUN_SENDING_KEY", None)
-        or getattr(env, "mailgun_sending_key", None)
-        or getattr(env, "MAILGUN_API_KEY", None)
-        or getattr(env, "mailgun_api_key", None)
+        getattr(env, "MAILGUN_SENDING_KEY", "")
+        or getattr(env, "mailgun_sending_key", "")
+        or getattr(env, "MAILGUN_API_KEY", "")
+        or getattr(env, "mailgun_api_key", "")
+        or ""
     )
-    api_key = (raw_key if isinstance(raw_key, str) else "").strip()
+    if not isinstance(raw_key, str) or not raw_key.strip():
+        return False
+    api_key = raw_key.strip()
 
-    raw_domain = getattr(env, "MAILGUN_DOMAIN", None) or getattr(env, "mailgun_domain", None)
-    domain = (raw_domain if isinstance(raw_domain, str) else "").strip()
+    raw_domain = getattr(env, "MAILGUN_DOMAIN", "") or getattr(env, "mailgun_domain", "") or ""
+    if not isinstance(raw_domain, str) or not raw_domain.strip():
+        return False
+    domain = raw_domain.strip()
 
-    raw_base = getattr(env, "MAILGUN_API_BASE", None) or getattr(env, "mailgun_api_base", None) or "https://api.mailgun.net/v3"
-    api_base = (raw_base if isinstance(raw_base, str) else "https://api.mailgun.net/v3").strip().rstrip("/")
+    raw_api_base = getattr(env, "MAILGUN_API_BASE", "") or getattr(env, "mailgun_api_base", "") or "https://api.mailgun.net/v3"
+    api_base = raw_api_base.strip().rstrip("/") if isinstance(raw_api_base, str) and raw_api_base.strip() else "https://api.mailgun.net/v3"
     if not re.search(r"/v\d+$", api_base):
         api_base += "/v3"
-    raw_from = getattr(env, "EMAIL_FROM", None) or getattr(env, "DEFAULT_FROM_EMAIL", None) or "info@alphaonelabs.com"
-    from_addr = (raw_from if isinstance(raw_from, str) else "info@alphaonelabs.com").strip()
+    raw_from = (
+        getattr(env, "EMAIL_FROM", "")
+        or getattr(env, "DEFAULT_FROM_EMAIL", "")
+        or "info@alphaonelabs.com"
+    )
+    from_addr = raw_from.strip() if isinstance(raw_from, str) else "info@alphaonelabs.com"
 
     if not api_key or not domain:
         print(json.dumps({"level": "warn", "where": "_send_email_via_mailgun",
@@ -1237,15 +1254,17 @@ async def _send_email(to_email: str, subject: str, html: str, env) -> bool:
     Fall back to Mailgun only when Mailgun credentials are present.
     """
     has_sendgrid = bool((getattr(env, "SENDGRID_API_KEY", "") or getattr(env, "sendgrid_api_key", "") or "").strip())
+    raw_key = (
+        getattr(env, "MAILGUN_SENDING_KEY", "")
+        or getattr(env, "mailgun_sending_key", "")
+        or getattr(env, "MAILGUN_API_KEY", "")
+        or getattr(env, "mailgun_api_key", "")
+        or ""
+    )
+    raw_domain = getattr(env, "MAILGUN_DOMAIN", "") or getattr(env, "mailgun_domain", "") or ""
     has_mailgun = bool(
-        (
-            getattr(env, "MAILGUN_SENDING_KEY", "")
-            or getattr(env, "mailgun_sending_key", "")
-            or getattr(env, "MAILGUN_API_KEY", "")
-            or getattr(env, "mailgun_api_key", "")
-            or ""
-        ).strip()
-        and (getattr(env, "MAILGUN_DOMAIN", "") or getattr(env, "mailgun_domain", "") or "").strip()
+        isinstance(raw_key, str) and raw_key.strip()
+        and isinstance(raw_domain, str) and raw_domain.strip()
     )
 
     if has_mailgun:
@@ -1534,8 +1553,96 @@ _DDL = [
         FOREIGN KEY (quiz_id) REFERENCES quizzes(id) ON DELETE CASCADE
     )""",
     "CREATE INDEX IF NOT EXISTS idx_quiz_questions_quiz ON quiz_questions(quiz_id)",
+    # Classroom transcripts (persisted, searchable live captions)
+    """CREATE TABLE IF NOT EXISTS classroom_transcripts (
+        id             TEXT PRIMARY KEY,
+        room_id        TEXT NOT NULL,
+        session_id     TEXT,
+        participant_id TEXT NOT NULL,
+        display_name   TEXT NOT NULL,
+        text           TEXT NOT NULL,
+        timestamp      TEXT NOT NULL DEFAULT (datetime('now')),
+        source         TEXT NOT NULL DEFAULT 'live'
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_transcripts_room ON classroom_transcripts(room_id)",
+    "CREATE INDEX IF NOT EXISTS idx_transcripts_time ON classroom_transcripts(timestamp)",
+    # Classroom breakouts (breakout room tracking)
+    """CREATE TABLE IF NOT EXISTS classroom_breakouts (
+        id               TEXT PRIMARY KEY,
+        parent_room_id   TEXT NOT NULL,
+        breakout_room_id TEXT NOT NULL,
+        title            TEXT NOT NULL,
+        created_at       TEXT NOT NULL DEFAULT (datetime('now'))
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_breakouts_parent ON classroom_breakouts(parent_room_id)",
 ]
 
+_MENTORSHIP_DDL = [
+    """CREATE TABLE IF NOT EXISTS mentor_profiles (
+      user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      bio TEXT NOT NULL, expertise TEXT NOT NULL, skills TEXT NOT NULL,
+      years INTEGER NOT NULL CHECK (years BETWEEN 0 AND 60),
+      links TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected')),
+      timezone TEXT NOT NULL DEFAULT 'UTC',
+      slot_minutes INTEGER NOT NULL DEFAULT 60 CHECK (slot_minutes IN (30,60)),
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      languages TEXT NOT NULL DEFAULT '',
+      price_cents INTEGER NOT NULL DEFAULT 0 CHECK (price_cents BETWEEN 0 AND 100000)
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_mentor_status ON mentor_profiles(status)",
+    """CREATE TABLE IF NOT EXISTS mentor_availability (
+      mentor_id TEXT NOT NULL REFERENCES mentor_profiles(user_id) ON DELETE CASCADE,
+      weekday INTEGER NOT NULL CHECK (weekday BETWEEN 0 AND 6),
+      start_min INTEGER NOT NULL, end_min INTEGER NOT NULL,
+      CHECK (start_min >= 0 AND end_min <= 1440 AND start_min < end_min),
+      PRIMARY KEY (mentor_id, weekday, start_min)
+    )""",
+    """CREATE TABLE IF NOT EXISTS mentor_blocked_dates (
+      mentor_id TEXT NOT NULL REFERENCES mentor_profiles(user_id) ON DELETE CASCADE,
+      day TEXT NOT NULL,
+      PRIMARY KEY (mentor_id, day)
+    )""",
+    """CREATE TABLE IF NOT EXISTS mentorship_bookings (
+      id TEXT PRIMARY KEY,
+      mentor_id TEXT NOT NULL REFERENCES users(id),
+      learner_id TEXT NOT NULL REFERENCES users(id),
+      start_ts INTEGER NOT NULL, end_ts INTEGER NOT NULL,
+      topic TEXT NOT NULL, objectives TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending','confirmed','rejected','cancelled','completed')),
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      price_cents INTEGER NOT NULL DEFAULT 0,
+      CHECK (end_ts > start_ts AND mentor_id <> learner_id)
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_booking_mentor ON mentorship_bookings(mentor_id, start_ts)",
+    "CREATE INDEX IF NOT EXISTS idx_booking_learner ON mentorship_bookings(learner_id, start_ts)",
+    """CREATE TABLE IF NOT EXISTS mentorship_sessions (
+      booking_id TEXT PRIMARY KEY REFERENCES mentorship_bookings(id) ON DELETE CASCADE,
+      meeting_link TEXT NOT NULL DEFAULT '',
+      private_notes TEXT NOT NULL DEFAULT ''
+    )""",
+    """CREATE TABLE IF NOT EXISTS mentorship_reviews (
+      booking_id TEXT PRIMARY KEY REFERENCES mentorship_bookings(id) ON DELETE CASCADE,
+      rating INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 5),
+      comment TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )""",
+    """CREATE TRIGGER IF NOT EXISTS trg_mentorship_account_deleted
+    AFTER UPDATE OF password_hash ON users
+    WHEN NEW.password_hash LIKE 'deleted:%'
+    BEGIN
+      UPDATE mentorship_bookings SET status='cancelled'
+        WHERE (mentor_id=NEW.id OR learner_id=NEW.id) AND status IN ('pending','confirmed');
+      UPDATE mentorship_reviews SET comment='' WHERE booking_id IN
+        (SELECT id FROM mentorship_bookings WHERE learner_id=NEW.id);
+      UPDATE mentorship_bookings SET topic='', objectives='' WHERE learner_id=NEW.id;
+      UPDATE mentorship_sessions SET meeting_link='', private_notes='' WHERE booking_id IN
+        (SELECT id FROM mentorship_bookings WHERE mentor_id=NEW.id);
+      DELETE FROM mentor_profiles WHERE user_id=NEW.id;
+    END""",
+]
+_DDL += _MENTORSHIP_DDL
 
 async def init_db(env):
     for sql in _DDL:
@@ -2523,7 +2630,7 @@ async def api_reset_password(req, env):
     return ok(None, "Password reset successfully. You can now sign in with your new password.")
 
 
-_ACTIVITY_LIST_CACHE_SECONDS = 120
+_ACTIVITY_LIST_CACHE_SECONDS = 15
 
 
 async def api_list_activities_cached(req, env):
@@ -2552,8 +2659,8 @@ async def api_list_activities_cached(req, env):
                     "Cache-Control": f"public, max-age={_ACTIVITY_LIST_CACHE_SECONDS}",
                 },
             }, dict_converter=js.Object.fromEntries)))
-        except Exception:
-            pass
+        except Exception as exc:
+            print(json.dumps({"level": "warn", "where": "api_list_activities_cached.cache_put", "error": str(exc)}))
     return Response(body, headers={"Content-Type": "application/json", "X-Cache": "MISS", **_CORS})
 
 
@@ -2700,6 +2807,26 @@ async def _activity_list_payload(req, env):
         },
     }
 
+def _parse_price_cents(value):
+    """Return (cents, error). Rejects fractional cents, bad types and out-of-range amounts."""
+    if isinstance(value, bool):
+        return None, "price_cents must be a whole number of cents"
+    if isinstance(value, float):
+        if not value.is_integer():
+            return None, "price_cents must be a whole number of cents"
+        value = int(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not re.fullmatch(r"\d+", text):
+            return None, "price_cents must be a whole number of cents"
+        value = int(text)
+    if not isinstance(value, int):
+        return None, "price_cents must be a whole number of cents"
+    if value < 0 or value > 1_000_000:
+        return None, "price_cents must be between 0 and 1000000"
+    if 0 < value < 50:
+        return None, "Paid activities must cost at least $0.50"
+    return value, None
 
 async def api_create_activity(req, env):
     user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
@@ -2725,25 +2852,51 @@ async def api_create_activity(req, env):
     if schedule_type not in ("one_time", "multi_session", "recurring", "ongoing"):
         schedule_type = "ongoing"
 
+    # ---- pricing (checkout is USD-only) ----
+    price_currency = (body.get("price_currency") or "USD").strip().upper()
+    if price_currency != "USD":
+        return err("Only USD pricing is supported right now")
+
+    is_free = body.get("is_free")
+    if is_free in (None, ""):
+        is_free = not (body.get("price") or body.get("price_cents"))
+    is_free = _legacy_bool(is_free) == 1
+
+    price_cents = 0
+    if not is_free:
+        if body.get("price_cents") not in (None, ""):
+            price_cents, price_err = _parse_price_cents(body.get("price_cents"))
+            if price_err:
+                return err(price_err)
+        else:
+            raw_price = _legacy_text(body.get("price")).strip()
+            if not re.fullmatch(r"\d+(\.\d{1,2})?|\.\d{1,2}", raw_price):
+                return err("Price must be a valid amount with at most two decimals")
+            price_cents = int(round(float(raw_price) * 100))
+        if price_cents < 50:
+            return err("Paid activities must cost at least $0.50 (or mark the activity as free)")
+        if price_cents > 1_000_000:
+            return err("Price is too large")
     enc    = env.ENCRYPTION_KEY
     act_id = new_id()
     try:
         slug   = await _unique_activity_slug(env, title, act_id)
         await env.DB.prepare(
             "INSERT INTO activities "
-            "(id,title,description,type,format,schedule_type,host_id,slug)"
-            " VALUES (?,?,?,?,?,?,?,?)"
+            "(id,title,description,type,format,schedule_type,host_id,slug,price_cents,price_currency)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?)"
         ).bind(
             act_id, title,
             await encrypt_aes(description, enc) if description else "",
-            atype, fmt, schedule_type, user["id"], slug
+            atype, fmt, schedule_type, user["id"], slug,
+            price_cents, price_currency,
         ).run()
     except Exception as e:
         await capture_exception(e, req, env, "api_create_activity.insert_activity")
         return err("Failed to create activity — please try again", 500)
 
     for tag_name in (body.get("tags") or []):
-        tag_name = tag_name.strip()
+        tag_name = str(tag_name).strip()
         if not tag_name:
             continue
         t_row = await env.DB.prepare(
@@ -2766,13 +2919,13 @@ async def api_create_activity(req, env):
             ).bind(act_id, tag_id).run()
         except Exception as e:
             await capture_exception(e, req, env, f"api_create_activity.insert_activity_tags: tag_name={tag_name}, tag_id={tag_id}, act_id={act_id}")
-            pass
 
     await emit_event(env, "ACTIVITY_CREATED", {
         "user_id": user["id"], "activity_id": act_id, "title": title,
     })
 
-    return ok({"id": act_id, "slug": slug, "title": title}, "Activity created")
+    return ok({"id": act_id, "slug": slug, "title": title,
+               "price_cents": price_cents, "price_currency": price_currency}, "Activity created")
 
 
 async def api_classes_near_me(req, env):
@@ -3049,6 +3202,14 @@ async def api_update_activity(activity_ref: str, req, env):
         sets.append("level=?")
         binds.append(level)
 
+    price_cents = None
+    if "price_cents" in body:
+        price_cents, price_err = _parse_price_cents(body.get("price_cents"))
+        if price_err:
+            return err(price_err)
+        sets.append("price_cents=?")
+        binds.append(price_cents)
+
     tag_ids = None
     if "tags" in body:
         raw_tags = body.get("tags")
@@ -3087,6 +3248,15 @@ async def api_update_activity(activity_ref: str, req, env):
             env.DB.prepare(
                 "UPDATE activities SET " + ", ".join(sets) + " WHERE id=? AND host_id=?"
             ).bind(*binds, act.id, user["id"])
+        )
+    if price_cents is not None:
+        # Open carts only: checked-out carts are payment history and must not change.
+        stmts.append(
+            env.DB.prepare(
+                "UPDATE activity_cart_items SET unit_price_cents=?, updated_at=datetime('now')"
+                " WHERE activity_id=? AND cart_id IN"
+                " (SELECT id FROM activity_carts WHERE status='open')"
+            ).bind(price_cents, act.id)
         )
     if tag_ids is not None:
         stmts.append(env.DB.prepare("DELETE FROM activity_tags WHERE activity_id=?").bind(act.id))
@@ -3649,6 +3819,53 @@ async def api_get_certificate(request, env, cert_uuid):
     })
 
 
+async def _join_rules_error(env, act) -> str:
+    """Return why nobody can join this activity right now, or "" if it is open."""
+    status = (getattr(act, "status", None) or "published").strip()
+    if status != "published":
+        return "This activity is not open to join"
+    if int(getattr(act, "invite_only", 0) or 0):
+        return "This activity is invite-only"
+    max_students = int(getattr(act, "max_students", 0) or 0)
+    if max_students > 0:
+        count_row = await env.DB.prepare(
+            "SELECT COUNT(*) AS cnt FROM enrollments WHERE activity_id=? AND status='active'"
+        ).bind(act.id).first()
+        if int(getattr(count_row, "cnt", 0) or 0) >= max_students:
+            return "This activity is full"
+    return ""
+
+
+async def _notify_enrolled(env, user: Dict[str, Any], act) -> None:
+    """Emit USER_ENROLLED for a new enrollment. Never raises."""
+    try:
+        participant_name = user.get("username") or "Participant"
+        host_id = getattr(act, "host_id", None)
+
+        if host_id != user["id"]:
+            try:
+                u_row = await env.DB.prepare(
+                    "SELECT name FROM users WHERE id=?"
+                ).bind(user["id"]).first()
+
+                if u_row and u_row.name:
+                    dec_name = await decrypt_aes(u_row.name, env.ENCRYPTION_KEY)
+                    if dec_name and dec_name != "[decryption error]":
+                        participant_name = dec_name
+            except Exception:
+                pass
+
+        await emit_event(env, "USER_ENROLLED", {
+            "user_id": user["id"],
+            "host_id": host_id,
+            "activity_id": act.id,
+            "activity_title": getattr(act, "title", "Activity"),
+            "participant_name": participant_name,
+        })
+    except Exception:
+        pass
+
+
 async def api_join(req, env):
     user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
     if not user:
@@ -3672,20 +3889,11 @@ async def api_join(req, env):
     if not act:
         return err("Activity not found", 404)
 
-    status = (getattr(act, "status", None) or "published").strip()
-    if status != "published":
-        return err("This activity is not open to join")
+    join_error = await _join_rules_error(env, act)
+    if join_error:
+        return err(join_error)
     if int(getattr(act, "price_cents", 0) or 0) > 0:
         return err("This activity requires checkout")
-    if int(getattr(act, "invite_only", 0) or 0):
-        return err("This activity is invite-only")
-    max_students = int(getattr(act, "max_students", 0) or 0)
-    if max_students > 0:
-        count_row = await env.DB.prepare(
-            "SELECT COUNT(*) AS cnt FROM enrollments WHERE activity_id=? AND status='active'"
-        ).bind(act_id).first()
-        if int(getattr(count_row, "cnt", 0) or 0) >= max_students:
-            return err("This activity is full")
 
     # 2️⃣ Insert enrollment
     enr_id = new_id()
@@ -3711,34 +3919,8 @@ async def api_join(req, env):
     if changes == 0:
         return ok(None, "Already joined this activity")
 
-    # 4️⃣ Participant name
-    participant_name = user.get("username") or "Participant"
-    host_id = getattr(act, "host_id", None)
-
-    if host_id != user["id"]:
-        try:
-            u_row = await env.DB.prepare(
-                "SELECT name FROM users WHERE id=?"
-            ).bind(user["id"]).first()
-
-            if u_row and u_row.name:
-                dec_name = await decrypt_aes(u_row.name, env.ENCRYPTION_KEY)
-                if dec_name and dec_name != "[decryption error]":
-                    participant_name = dec_name
-        except Exception:
-            pass
-
-    # 5️⃣ Emit notification
-    try:
-        await emit_event(env, "USER_ENROLLED", {
-            "user_id": user["id"],
-            "host_id": host_id,
-            "activity_id": act_id,
-            "activity_title": getattr(act, "title", "Activity"),
-            "participant_name": participant_name,
-        })
-    except Exception:
-        pass
+    # 4️⃣ Emit notification
+    await _notify_enrolled(env, user, act)
 
     return ok(None, "Joined activity successfully")
 async def api_dashboard(req, env):
@@ -3749,7 +3931,7 @@ async def api_dashboard(req, env):
     enc = env.ENCRYPTION_KEY
 
     res = await env.DB.prepare(
-        "SELECT a.id,a.title,a.description,a.slug,a.type,a.format,a.schedule_type,a.created_at,"
+        "SELECT a.id,a.title,a.description,a.slug,a.type,a.format,a.schedule_type,a.created_at,a.price_cents,"
         "(SELECT COUNT(*) FROM enrollments WHERE activity_id=a.id AND status='active')"
         " AS participant_count,"
         "(SELECT COUNT(*) FROM sessions WHERE activity_id=a.id) AS session_count"
@@ -3758,7 +3940,7 @@ async def api_dashboard(req, env):
 
     hosted = []
     for r in res.results or []:
-        desc = await decrypt_aes(r.description or "", enc)
+        desc = await decrypt_aes(getattr(r, "description", "") or "", enc)
         t_res = await env.DB.prepare(
             "SELECT t.name FROM tags t JOIN activity_tags at2 ON at2.tag_id=t.id"
             " WHERE at2.activity_id=?"
@@ -3775,6 +3957,7 @@ async def api_dashboard(req, env):
             "session_count":     r.session_count,
             "tags":              [t.name for t in (t_res.results or [])],
             "created_at":        r.created_at,
+            "price_cents":       int(getattr(r, "price_cents", 0) or 0),
         })
 
     res2 = await env.DB.prepare(
@@ -3789,7 +3972,7 @@ async def api_dashboard(req, env):
 
     joined = []
     for r in res2.results or []:
-        desc = await decrypt_aes(r.description or "", enc)
+        desc = await decrypt_aes(getattr(r, "description", "") or "", enc)
         t_res = await env.DB.prepare(
             "SELECT t.name FROM tags t JOIN activity_tags at2 ON at2.tag_id=t.id"
             " WHERE at2.activity_id=?"
@@ -4073,7 +4256,16 @@ async def api_delete_account(req, env):
             except Exception as cleanup_exc:
                 await capture_exception(cleanup_exc, req, env, "api_delete_account.cleanup")
                 continue
-
+        try:
+            await env.DB.prepare(
+                "UPDATE mentorship_bookings SET status='cancelled' "
+                "WHERE (mentor_id=? OR learner_id=?) "
+                "AND status IN ('pending','confirmed')"
+            ).bind(uid, uid).run()
+        except Exception as cleanup_exc:
+            await capture_exception(
+                cleanup_exc, req, env, "api_delete_account.mentorship"
+            )
         try:
             await env.DB.prepare(
                 "UPDATE activities SET status='archived' WHERE host_id=? AND status <> 'archived'"
@@ -4120,10 +4312,10 @@ async def api_feedback(req, env):
 
     async def insert_feedback():
         await env.DB.prepare(
-            "INSERT INTO feedback_messages (id,user_id,name,email,message) VALUES (?,?,?,?,?)"
+            "INSERT INTO feedback_messages (id,user_id,name,email,message) VALUES (?,NULLIF(?,''),?,?,?)"  # D1 cannot bind None
         ).bind(
             new_id(),
-            user["id"] if user else None,
+            user["id"] if user else "",
             await encrypt_aes(name, env.ENCRYPTION_KEY),
             await encrypt_aes(email, env.ENCRYPTION_KEY),
             await encrypt_aes(message, env.ENCRYPTION_KEY),
@@ -5420,6 +5612,9 @@ STATIC_CLEAN_ROUTES = {
     "/success-stories": "/success-stories.html",
     "/feature-votes": "/feature-votes.html",
     "/messages": "/messages.html",
+    "/mentors": "/mentors.html",
+    "/mentorship": "/mentorship.html",
+    "/mentor-admin": "/mentor-admin.html",
 }
 
 
@@ -6241,11 +6436,11 @@ async def api_create_donation_checkout(req, env):
         await env.DB.prepare(
             "INSERT INTO donation_checkout_sessions"
             " (id,user_id,stripe_session_id,status,amount_total,currency,message)"
-            " VALUES (?,?,?,?,?,?,?)"
+            " VALUES (?,NULLIF(?,''),?,?,?,?,?)"  # D1 cannot bind None
             " ON CONFLICT(stripe_session_id) DO UPDATE SET status=excluded.status,amount_total=excluded.amount_total"
         ).bind(
             new_id(),
-            user["id"] if user else None,
+            user["id"] if user else "",
             session_id,
             "pending",
             amount_cents,
@@ -6259,6 +6454,37 @@ async def api_create_donation_checkout(req, env):
     except Exception as exc:
         await capture_exception(exc, req, env, "api_create_donation_checkout")
         return err("Could not create donation checkout", 500)
+
+
+async def api_complete_donation(req, env):
+    """Mark a donation as paid once Stripe confirms it. Works signed out and is safe to repeat."""
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+    session_id = _legacy_text(body.get("session_id")).strip()
+    if not re.fullmatch(r"cs_[A-Za-z0-9_]+", session_id):
+        return err("Valid Stripe checkout session_id is required", 400)
+    try:
+        row = await env.DB.prepare(
+            "SELECT status FROM donation_checkout_sessions WHERE stripe_session_id=?"
+        ).bind(session_id).first()
+        if not row:
+            return err("Donation not found", 404)
+        if row.status != "paid":
+            session = await _stripe_get_request(env, "/checkout/sessions/" + quote(session_id, safe=""))
+            metadata = session.get("metadata") or {}
+            if metadata.get("kind") != "donation":
+                return err("Checkout session is not a donation", 400)
+            if session.get("payment_status") != "paid":
+                return err("Payment is not complete yet", 400)
+            await env.DB.prepare(
+                "UPDATE donation_checkout_sessions SET status='paid', completed_at=datetime('now'), amount_total=?"
+                " WHERE stripe_session_id=? AND status<>'paid'"
+            ).bind(int(session.get("amount_total") or 0), session_id).run()
+        return ok(None, "Thank you for your donation!")
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_complete_donation")
+        return err("Could not confirm donation", 500)
 
 
 async def serve_r2_media(path: str, env):
@@ -6560,6 +6786,21 @@ async def _cart_payload(env, owner: Dict[str, Any]):
     }
 
 
+async def _cart_rules_error(env, owner: Dict[str, Any], act) -> str:
+    """Return why this cart owner cannot join the activity, or "" if they can."""
+    if owner["kind"] == "user":
+        if getattr(act, "host_id", None) == owner["user_id"]:
+            return "You are the host of this activity"
+        enrolled = await env.DB.prepare(
+            "SELECT id FROM enrollments WHERE activity_id=? AND user_id=?"
+        ).bind(act.id, owner["user_id"]).first()
+        if enrolled:
+            return "You have already joined this activity"
+    if getattr(act, "status", "") == "waitlist":
+        return "This class is in the waiting room. Express interest instead."
+    return await _join_rules_error(env, act)
+
+
 async def api_get_cart(req, env):
     owner, owner_err = _cart_owner(req, env)
     if owner_err:
@@ -6579,12 +6820,14 @@ async def api_add_cart_item(req, env):
     if not activity_id:
         return err("activity_id is required")
     act = await env.DB.prepare(
-        "SELECT id,title,price_cents,status FROM activities WHERE id=?"
+        "SELECT id,title,price_cents,status,host_id,invite_only,max_students"
+        " FROM activities WHERE id=?"
     ).bind(activity_id).first()
     if not act:
         return err("Activity not found", 404)
-    if getattr(act, "status", "") == "waitlist":
-        return err("This class is in the waiting room. Express interest instead.", 400)
+    cart_error = await _cart_rules_error(env, owner, act)
+    if cart_error:
+        return err(cart_error, 400)
     cart_id = await _active_cart_id(env, owner, create=True)
     if owner["kind"] == "guest":
         count_row = await env.DB.prepare(
@@ -6593,19 +6836,15 @@ async def api_add_cart_item(req, env):
         if count_row and int(getattr(count_row, "cnt", 0) or 0) >= 20:
             return err("Guest carts are limited to 20 activities", 400)
     item_id = new_id()
+
     await env.DB.prepare(
-        "INSERT OR IGNORE INTO activity_cart_items"
-        " (id,cart_id,activity_id,session_id,quantity,unit_price_cents,title_snapshot)"
-        " VALUES (?,?,?,?,?,?,?)"
-    ).bind(
-        item_id,
-        cart_id,
-        activity_id,
-        session_id,
-        1,
-        int(getattr(act, "price_cents", 0) or 0),
-        act.title or "",
-    ).run()
+    "INSERT INTO activity_cart_items"
+    " (id,cart_id,activity_id,session_id,quantity,unit_price_cents,title_snapshot)"
+    " SELECT ?,?,a.id,?,1,COALESCE(a.price_cents,0),a.title FROM activities a WHERE a.id=?"
+    " ON CONFLICT(cart_id,activity_id,session_id) DO UPDATE SET"
+    " unit_price_cents=excluded.unit_price_cents, updated_at=datetime('now')"
+    ).bind(new_id(), cart_id, session_id, activity_id).run()
+
     await env.DB.prepare(
         "UPDATE activity_carts SET updated_at=datetime('now') WHERE id=?"
     ).bind(cart_id).run()
@@ -6706,6 +6945,19 @@ async def api_create_checkout(req, env):
     if not cart_id or not items:
         return err("Add at least one activity to your cart before checkout", 400)
 
+    # An activity can fill up or close while it sits in the cart.
+    activities = {}
+    for item in items:
+        activity_id = item.get("activity_id", "")
+        act = await env.DB.prepare(
+            "SELECT id,title,status,host_id,invite_only,max_students FROM activities WHERE id=?"
+        ).bind(activity_id).first()
+        reason = await _cart_rules_error(env, owner, act) if act else "This activity is no longer available"
+        if reason:
+            title = item.get("title") or "Activity"
+            return err(f"{title}: {reason.rstrip('.')}. Remove it from your cart to continue.", 409)
+        activities[activity_id] = act
+
     if not paid_items:
         enrolled = 0
         if owner["kind"] == "user":
@@ -6718,6 +6970,7 @@ async def api_create_checkout(req, env):
                     changes = meta.get("changes") if isinstance(meta, dict) else getattr(meta, "changes", None)
                     if changes != 0:
                         enrolled += 1
+                        await _notify_enrolled(env, owner["user"], activities[item.get("activity_id", "")])
                 except Exception as exc:
                     await capture_exception(exc, req, env, "api_create_checkout.free_enroll")
         free_session_id = "free_" + new_id()
@@ -6825,6 +7078,66 @@ async def api_create_checkout(req, env):
         return err(str(exc), 500)
 
 
+async def _enroll_purchase(req, env, user: Dict[str, Any], cart_id: str, session_id: str):
+    """Enroll a signed-in buyer in what Stripe charged for, plus free cart items that are still open.
+
+    Shared by the success page and the webhook. Safe to repeat and to run from both.
+    Returns (number of new enrollments, whether any enrollment failed).
+    """
+    # Stripe's line items are the source of truth: the cart stays editable
+    # while the buyer is on Stripe.
+    line_items = await _stripe_get_request(
+        env,
+        "/checkout/sessions/" + quote(session_id, safe="")
+        + "/line_items?limit=100&expand[]=data.price.product",
+    )
+    paid_ids = set()
+    for li in line_items.get("data") or []:
+        product = (li.get("price") or {}).get("product") or {}
+        activity_id = (product.get("metadata") or {}).get("activity_id") if isinstance(product, dict) else None
+        if activity_id:
+            paid_ids.add(activity_id)
+
+    columns = "a.id,a.title,a.status,a.host_id,a.invite_only,a.max_students"
+    res = await env.DB.prepare(
+        f"SELECT ci.activity_id,ci.unit_price_cents,{columns}"
+        " FROM activity_cart_items ci"
+        " JOIN activities a ON a.id=ci.activity_id"
+        " WHERE ci.cart_id=?"
+    ).bind(cart_id).all()
+    rows = {row.activity_id: row for row in res.results or []}
+    free_ids = {
+        row.activity_id for row in rows.values()
+        if int(getattr(row, "unit_price_cents", 0) or 0) <= 0
+    }
+    buyer = {"kind": "user", "user_id": user["id"]}
+    enrolled = 0
+    failed = False
+    for activity_id in sorted(paid_ids | free_ids):
+        try:
+            act = rows.get(activity_id)
+            # Charged items are always enrolled, even if the activity is now full.
+            if activity_id not in paid_ids and await _cart_rules_error(env, buyer, act):
+                continue
+            insert_res = await env.DB.prepare(
+                "INSERT OR IGNORE INTO enrollments (id,activity_id,user_id,role,status) VALUES (?,?,?,?,?)"
+            ).bind(new_id(), activity_id, user["id"], "participant", "active").run()
+            meta = getattr(insert_res, "meta", None)
+            changes = meta.get("changes") if isinstance(meta, dict) else getattr(meta, "changes", None)
+            if changes != 0:
+                enrolled += 1
+                if act is None:  # Paid for, then removed from the cart.
+                    act = await env.DB.prepare(
+                        f"SELECT {columns} FROM activities a WHERE a.id=?"
+                    ).bind(activity_id).first()
+                if act:
+                    await _notify_enrolled(env, user, act)
+        except Exception as exc:
+            await capture_exception(exc, req, env, "enroll_purchase")
+            failed = True
+    return enrolled, failed
+
+
 async def api_complete_checkout(req, env):
     body, bad_resp = await parse_json_object(req)
     if bad_resp:
@@ -6838,54 +7151,48 @@ async def api_complete_checkout(req, env):
     try:
         session = await _stripe_get_request(env, "/checkout/sessions/" + quote(session_id, safe=""))
         metadata = session.get("metadata") or {}
+        if metadata.get("kind") == "donation":
+            return err("Checkout session is a donation, not an activity checkout", 400)
         owner_kind = metadata.get("owner_kind") or "user"
-        if owner_kind != owner["kind"]:
+        # A guest who pays and then signs in claims the purchase with the guest
+        # cart token that made it. A matching email alone is not proof.
+        claiming = owner["kind"] == "user" and owner_kind == "guest"
+        if claiming:
+            guest_id = _guest_cart_id(req, env)
+            if not guest_id or metadata.get("guest_id") != guest_id:
+                return err("Checkout session does not belong to this cart", 403)
+        elif owner_kind != owner["kind"]:
             return err("Checkout session does not belong to this cart", 403)
-        if owner["kind"] == "user" and metadata.get("user_id") != owner["user_id"]:
+        elif owner["kind"] == "user" and metadata.get("user_id") != owner["user_id"]:
             return err("Checkout session does not belong to this user", 403)
         if owner["kind"] == "guest" and metadata.get("guest_id") != owner["guest_id"]:
             return err("Checkout session does not belong to this guest cart", 403)
         if session.get("payment_status") != "paid":
             return err("Payment is not complete yet", 400)
         cart_id = metadata.get("cart_id") or ""
-        res = await env.DB.prepare(
-            "SELECT activity_id,unit_price_cents FROM activity_cart_items WHERE cart_id=?"
-        ).bind(cart_id).all()
-        enrolled = 0
         if owner["kind"] == "user":
-            # The cart stays editable while the buyer is on Stripe, so only
-            # enroll paid activities Stripe actually charged for (plus free ones).
-            line_items = await _stripe_get_request(
-                env,
-                "/checkout/sessions/" + quote(session_id, safe="")
-                + "/line_items?limit=100&expand[]=data.price.product",
-            )
-            paid_activity_ids = set()
-            for li in line_items.get("data") or []:
-                product = (li.get("price") or {}).get("product") or {}
-                activity_id = (product.get("metadata") or {}).get("activity_id") if isinstance(product, dict) else None
-                if activity_id:
-                    paid_activity_ids.add(activity_id)
-            for row in res.results or []:
-                is_free = int(getattr(row, "unit_price_cents", 0) or 0) <= 0
-                if not is_free and row.activity_id not in paid_activity_ids:
-                    continue
-                try:
-                    insert_res = await env.DB.prepare(
-                        "INSERT OR IGNORE INTO enrollments (id,activity_id,user_id,role,status) VALUES (?,?,?,?,?)"
-                    ).bind(new_id(), row.activity_id, owner["user_id"], "participant", "active").run()
-                    meta = getattr(insert_res, "meta", None)
-                    changes = meta.get("changes") if isinstance(meta, dict) else getattr(meta, "changes", None)
-                    if changes != 0:
-                        enrolled += 1
-                except Exception as exc:
-                    await capture_exception(exc, req, env, "api_complete_checkout.enroll")
+            if claiming:
+                # The WHERE clause lets only one account claim a purchase, while
+                # still letting that account retry.
+                claim_res = await env.DB.prepare(
+                    "UPDATE activity_checkout_sessions SET user_id=?"
+                    " WHERE stripe_session_id=? AND guest_id=? AND owner_kind='guest'"
+                    " AND (user_id IS NULL OR user_id=?)"
+                ).bind(owner["user_id"], session_id, guest_id, owner["user_id"]).run()
+                meta = getattr(claim_res, "meta", None)
+                changes = meta.get("changes") if isinstance(meta, dict) else getattr(meta, "changes", None)
+                if changes == 0:
+                    return err("This purchase is already attached to another account", 409)
+            enrolled, enroll_failed = await _enroll_purchase(req, env, owner["user"], cart_id, session_id)
+            if enroll_failed:
+                # Leave the checkout open so the buyer can retry; finished enrollments are kept.
+                return err("Payment confirmed, but we could not add every activity. Please reload this page.", 500)
             await env.DB.prepare(
-                "UPDATE activity_carts SET status='checked_out', updated_at=datetime('now') WHERE id=? AND user_id=? AND owner_kind='user'"
-            ).bind(cart_id, owner["user_id"]).run()
+                "UPDATE activity_carts SET status='checked_out', updated_at=datetime('now') WHERE id=? AND ((owner_kind='user' AND user_id=?) OR (owner_kind='guest' AND guest_id=?))"
+            ).bind(cart_id, owner["user_id"], guest_id if claiming else "").run()
             await env.DB.prepare(
-                "UPDATE activity_checkout_sessions SET status='paid', completed_at=datetime('now'), amount_total=? WHERE stripe_session_id=? AND user_id=? AND owner_kind='user'"
-            ).bind(int(session.get("amount_total") or 0), session_id, owner["user_id"]).run()
+                "UPDATE activity_checkout_sessions SET status='paid', completed_at=datetime('now'), amount_total=? WHERE stripe_session_id=? AND user_id=? AND owner_kind=?"
+            ).bind(int(session.get("amount_total") or 0), session_id, owner["user_id"], owner_kind).run()
             return ok({"enrolled": enrolled, "guest": False}, "Payment confirmed and activities unlocked")
 
         customer_details = session.get("customer_details") or {}
@@ -6898,11 +7205,70 @@ async def api_complete_checkout(req, env):
         ).bind(int(session.get("amount_total") or 0), guest_email, session_id, owner["guest_id"]).run()
         return ok(
             {"enrolled": 0, "guest": True},
-            "Payment confirmed. Create or sign in to an account when you want these activities attached to your dashboard.",
+            "Payment confirmed. Create an account or sign in using this browser to add these activities to your dashboard.",
         )
     except Exception as exc:
         await capture_exception(exc, req, env, "api_complete_checkout")
         return err(str(exc), 500)
+
+
+def _stripe_signature_valid(payload: str, header: str, secret: str, tolerance: int = 300) -> bool:
+    """Check a Stripe-Signature header: https://docs.stripe.com/webhooks#verify-manually"""
+    timestamp = ""
+    signatures = []
+    for part in header.split(","):
+        key, _, value = part.strip().partition("=")
+        if key == "t":
+            timestamp = value
+        elif key == "v1":
+            signatures.append(value)
+    if not re.fullmatch(r"[0-9]{1,12}", timestamp) or abs(time.time() - int(timestamp)) > tolerance:
+        return False
+    expected = _hmac.new(secret.encode(), f"{timestamp}.{payload}".encode(), hashlib.sha256).hexdigest()
+    # Stripe sends one v1 signature per active secret while a secret is being rotated.
+    return any(_hmac.compare_digest(expected.encode(), s.encode()) for s in signatures)
+
+
+async def api_stripe_webhook(req, env):
+    """POST /api/stripe/webhook: enroll signed-in buyers who never return to the success page.
+
+    Safe to run more than once, and alongside api_complete_checkout.
+    """
+    secret = getattr(env, "STRIPE_WEBHOOK_SECRET", "") or ""
+    if not secret:
+        return err("Stripe webhook is not configured", 503)
+    payload = await req.text()
+    if not _stripe_signature_valid(payload, req.headers.get("Stripe-Signature") or "", secret):
+        return err("Invalid signature", 400)
+
+    try:
+        event = json.loads(payload)
+        session = event["data"]["object"]
+        metadata = session.get("metadata") or {}
+        # Delayed payment methods complete as "unpaid" and send async_payment_succeeded later.
+        if (
+            event.get("type") not in ("checkout.session.completed", "checkout.session.async_payment_succeeded")
+            or session.get("payment_status") != "paid"
+            or metadata.get("owner_kind") != "user"
+        ):
+            return ok(None, "Ignored")
+
+        session_id, user_id, cart_id = session["id"], metadata["user_id"], metadata["cart_id"]
+        _, failed = await _enroll_purchase(req, env, {"id": user_id}, cart_id, session_id)
+        if failed:
+            return err("Could not fulfill checkout", 500)  # Stripe retries failed deliveries
+        statements = [env.DB.prepare(
+            "UPDATE activity_carts SET status='checked_out', updated_at=datetime('now')"
+            " WHERE id=? AND user_id=? AND owner_kind='user'"
+        ).bind(cart_id, user_id), env.DB.prepare(
+            "UPDATE activity_checkout_sessions SET status='paid', completed_at=datetime('now'), amount_total=?"
+            " WHERE stripe_session_id=? AND user_id=? AND owner_kind='user' AND status<>'paid'"
+        ).bind(int(session.get("amount_total") or 0), session_id, user_id)]
+        await env.DB.batch(statements)
+        return ok(None, "Checkout fulfilled")
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_stripe_webhook")
+        return err("Could not fulfill checkout", 500)  # Stripe retries failed deliveries
 
 
 async def api_list_learning_intents(req, env):
@@ -7159,9 +7525,12 @@ _MIME = {
 }
 
 
-def _static_cache_control(ext: str) -> str:
+def _static_cache_control(ext: str, key: str = "") -> str:
+    """Return Cache-Control header based on file extension and key."""
+    if ext == "html" and key in {"index.html", "activity.html"}:
+        return "public, max-age=60"
     if ext in {"html", "json"}:
-        return "public, max-age=60, s-maxage=300"
+        return "no-cache, no-store, must-revalidate"
     return "public, max-age=31536000, s-maxage=31536000, immutable"
 
 
@@ -7171,7 +7540,7 @@ _SECURITY_HEADERS = {
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "strict-origin-when-cross-origin",
     "Cross-Origin-Opener-Policy": "same-origin",
-    "Permissions-Policy": "camera=(self), microphone=(), geolocation=(self), payment=(self)",
+    "Permissions-Policy": "camera=(self), microphone=(self), geolocation=(self), payment=(self)",
 }
 
 
@@ -7857,27 +8226,28 @@ async def serve_static(path: str, env, req=None):
         content,
         headers={
             "Content-Type": mime,
-            "Cache-Control": _static_cache_control(ext),
+            "Cache-Control": _static_cache_control(ext, key),
             **_SECURITY_HEADERS,
             **_CORS,
         },
     )
 
 class ClassroomDO(DurableObject):
-    """WebSocket based virtual classroom Durable Object.
-
-    Each room_id maps to one DO instance.  Connected clients share:
-      - room_state   (participant list, broadcast on join/leave)
-      - position_update (x/y movement relay)
-      - chat_message  (basic text relay)
-      - seat mgmt     (update_seat / leave_seat)
-      - whiteboard_event / whiteboard_clear with persisted room replay
-    """
+    """Room-scoped virtual classroom Durable Object managing WebRTC signaling, presence,
+    seat allocations, screen sharing, whiteboard sync, and instructor controls."""
 
     def __init__(self, ctx, env):
+        """Initialize ClassroomDO instance and restore hibernated WebSockets."""
         super().__init__(ctx, env)
-        # sessions: session_id -> {ws, participant_id, display_name, position, direction, is_moving, seat_id}
+        # sessions: session_id -> {ws, participant_id, display_name, position, direction, is_moving, seat_id, ...}
         self.sessions = {}
+        self.screen_sharer = None
+        self.screen_sharer_session_id = None
+        self.spotlight_peer_id = None
+        self.hand_raise_queue = []
+        self.breakout_rooms = []
+        self.transcripts = []
+        self.room_id = None
 
         # Restore hibernated WebSocket connections
         for ws in self.ctx.getWebSockets():
@@ -7886,17 +8256,44 @@ class ClassroomDO(DurableObject):
                 if not attachment:
                     continue
                 data = json.loads(attachment) if isinstance(attachment, str) else attachment
+                restored_room_id = data.get("room_id")
+                if isinstance(restored_room_id, str) and restored_room_id and not self.room_id:
+                    self.room_id = restored_room_id
                 sid = data.get("session_id", str(uuid.uuid4()))
+                pid = data.get("participant_id", "unknown")
+                media_state = data.get("media_state", {"audio": False, "video": False, "mic_enabled": False, "cam_enabled": False})
+                hand_raised = bool(data.get("hand_raised", False))
+                is_sharing = bool(data.get("is_screen_sharing", False))
+                stream_id = data.get("screen_stream_id")
+                connection_mode = data.get("connection_mode", "full")
+
                 self.sessions[sid] = {
                     "ws":             ws,
-                    "participant_id": data.get("participant_id", "unknown"),
+                    "participant_id": pid,
                     "display_name":   data.get("display_name", "Unknown"),
                     "position":       data.get("position", {"x": 0.5, "y": 0.5}),
                     "direction":      data.get("direction", "down"),
                     "is_moving":      False,
                     "seat_id":        data.get("seat_id", ""),
+                    "role":           data.get("role", "student"),
+                    "is_instructor":  bool(data.get("is_instructor", False)),
                     "can_interact":   bool(data.get("can_interact", True)),
+                    "media_state":    media_state,
+                    "hand_raised":    hand_raised,
+                    "connection_mode": connection_mode,
+                    "client_ip":      data.get("client_ip", ""),
                 }
+
+                if is_sharing:
+                    self.screen_sharer = {
+                        "participant_id": pid,
+                        "display_name":   data.get("display_name", "Unknown"),
+                        "stream_id":      stream_id,
+                    }
+                    self.screen_sharer_session_id = sid
+
+                if hand_raised and pid not in self.hand_raise_queue:
+                    self.hand_raise_queue.append(pid)
             except Exception as exc:
                 print(f"[ClassroomDO.__init__.restore] error={exc!r}")
 
@@ -7904,7 +8301,80 @@ class ClassroomDO(DurableObject):
             WebSocketRequestResponsePair.new("ping", "pong")
         )
 
+    async def _resolve_activity_creator(self, room_id: str):
+        """Lookup activity creator host_id and name for the given room_id."""
+        if not room_id or not hasattr(self.env, "DB") or not self.env.DB:
+            return None, None
+        try:
+            lookup_id = room_id.split(":breakout:")[0] if ":breakout:" in room_id else room_id
+            clean_id = lookup_id
+            for prefix in ("course-", "activity-"):
+                if clean_id.startswith(prefix):
+                    clean_id = clean_id[len(prefix):]
+                    break
+            enc = getattr(self.env, "ENCRYPTION_KEY", "")
+            stmt = self.env.DB.prepare(
+                "SELECT a.id, a.host_id, u.username, u.name AS name_enc "
+                "FROM activities a "
+                "LEFT JOIN users u ON a.host_id = u.id "
+                "WHERE a.slug=? OR a.id=?"
+            )
+            act = await stmt.bind(lookup_id, lookup_id).first()
+            if not act and clean_id != lookup_id:
+                act = await stmt.bind(clean_id, clean_id).first()
+            if act:
+                dec_name = await decrypt_aes(getattr(act, "name_enc", "") or "", enc) if enc else ""
+                dec_uname = await decrypt_aes(getattr(act, "username", "") or "", enc) if enc else ""
+                host_name = dec_name if (dec_name and dec_name != "[decryption error]") else (
+                    dec_uname if (dec_uname and dec_uname != "[decryption error]") else (
+                        getattr(act, "username", "") or ""
+                    )
+                )
+                return act.host_id, host_name
+        except Exception as e:
+            print(f"[ClassroomDO._resolve_activity_creator] error={e!r}")
+            raise
+        return None, None
+
+    async def _is_authorized_instructor(self, info: dict) -> bool:
+        if not info.get("is_instructor", False):
+            return False
+        pid = info.get("participant_id")
+        if not pid or pid.startswith("anon-"):
+            return False
+        if not (hasattr(self.env, "DB") and self.env.DB):
+            return True
+        try:
+            stmt = self.env.DB.prepare("SELECT role FROM users WHERE id=?")
+            if hasattr(stmt, "bind"):
+                stmt = stmt.bind(pid)
+            row = await stmt.first()
+            if not row:
+                info["is_instructor"] = False
+                return False
+            stored_role = getattr(row, "role", None) or ""
+            if stored_role.startswith("v1:"):
+                enc = getattr(self.env, "ENCRYPTION_KEY", "")
+                if enc:
+                    stored_role = await decrypt_aes(stored_role, enc)
+            if stored_role == "deleted":
+                info["is_instructor"] = False
+                return False
+            if getattr(self, "activity_host_id", None):
+                if pid == self.activity_host_id or stored_role == "admin":
+                    return True
+                info["is_instructor"] = False
+                return False
+            if stored_role in ("instructor", "teacher", "host", "admin"):
+                return True
+            info["is_instructor"] = False
+            return False
+        except Exception as exc:
+            print(f"[ClassroomDO._is_authorized_instructor] pid={pid} error={exc!r}")
+            return False
+
     async def on_fetch(self, request):
+        """Handle WebSocket upgrade requests for classroom real-time sessions."""
         parsed = urlparse(getattr(request, "url", ""))
         if parsed.path in ("/check", "/rate-limit", "/rate-limiter"):
             if not hasattr(self, "_limiter") or self._limiter is None:
@@ -7913,6 +8383,25 @@ class ClassroomDO(DurableObject):
 
         upgrade = request.headers.get("Upgrade") or ""
         if upgrade.lower() != "websocket":
+            path = urlparse(request.url).path
+            method = request.method.upper()
+            if method == "POST" and path.endswith("/broadcast_internal"):
+                try:
+                    raw_text = await request.text()
+                    body = json.loads(raw_text) if raw_text else {}
+                    msg = json.dumps(body) if isinstance(body, dict) else str(body)
+                    self._broadcast(msg)
+                    if isinstance(body, dict) and body.get("type") == "live_caption":
+                        text = str(body.get("text", "")).strip()[:500]
+                        if text:
+                            internal_info = {
+                                "participant_id": body.get("participant_id") or "voxbridge",
+                                "display_name": body.get("display_name") or "Anonymous",
+                            }
+                            await self._persist_transcript("internal", internal_info, text, "voxbridge")
+                    return Response(json.dumps({"ok": True}), status=200, headers={"Content-Type": "application/json"})
+                except Exception as exc:
+                    return Response(json.dumps({"error": str(exc)}), status=400, headers={"Content-Type": "application/json"})
             return Response(
                 json.dumps({"error": "Expected WebSocket upgrade"}),
                 status=426,
@@ -7927,53 +8416,116 @@ class ClassroomDO(DurableObject):
         display_name_param = (qs.get("display_name") or [None])[0]
 
         authenticated_user = verify_token(token_param or "", self.env.JWT_SECRET) if token_param else None
-        can_interact = authenticated_user is not None
+        is_explicit_viewer = (qs.get("viewer") or ["0"])[0] == "1" or (qs.get("read_only") or ["0"])[0] == "1"
+        can_interact = (authenticated_user is not None) or not is_explicit_viewer
 
+        room_id = parsed.path.strip("/").split("/")[-1]
+        if not getattr(self, "room_id", None):
+            self.room_id = room_id
+
+        # Resolve activity creator from database
+        host_lookup_ok = True
+        if not hasattr(self, "activity_host_id"):
+            try:
+                self.activity_host_id, self.activity_host_name = await self._resolve_activity_creator(room_id)
+            except Exception:
+                host_lookup_ok = False
+
+        is_instructor = False
         if authenticated_user:
-            # Derive identity from the verified token, not from untrusted query params.
             participant_id = authenticated_user["id"]
             display_name = authenticated_user.get("username") or participant_id
+            user_role = (authenticated_user.get("role") or "").lower()
+            if not host_lookup_ok:
+                is_instructor = False
+            elif self.activity_host_id:
+                if participant_id == self.activity_host_id or user_role == "admin":
+                    is_instructor = True
+            elif user_role in ("instructor", "teacher", "host", "admin"):
+                is_instructor = True
         else:
-            # Anonymous clients may view the classroom, but they are read-only.
-            if token_param or not participant_param:
-                return Response(
-                    json.dumps({"error": "Authentication required"}),
-                    status=401,
-                    headers={"Content-Type": "application/json"},
-                )
-            participant_id = participant_param
-            display_name = display_name_param or participant_id
+            participant_id = f"anon-{uuid.uuid4().hex}"
+            display_name = display_name_param or participant_param or participant_id
+            is_instructor = False
 
-        # Sanitise inputs
         participant_id = participant_id[:64]
         display_name   = display_name[:64]
 
-        # Create WebSocket pair
+        # Cap sockets per participant/client to prevent resource exhaustion
+        MAX_SOCKETS_PER_PARTICIPANT = 5
+        MAX_ROOM_ANON_SOCKETS = 50
+        client_ip = (request.headers.get("CF-Connecting-IP") or "").strip()
+
+        if authenticated_user:
+            existing_count = sum(1 for s in self.sessions.values() if s.get("participant_id") == participant_id)
+            if existing_count >= MAX_SOCKETS_PER_PARTICIPANT:
+                return Response(
+                    json.dumps({"error": "Too many connections for participant"}),
+                    status=429,
+                    headers={"Content-Type": "application/json"},
+                )
+        else:
+            if client_ip:
+                existing_count = sum(1 for s in self.sessions.values() if s.get("client_ip") == client_ip)
+                if existing_count >= MAX_SOCKETS_PER_PARTICIPANT:
+                    return Response(
+                        json.dumps({"error": "Too many connections for participant"}),
+                        status=429,
+                        headers={"Content-Type": "application/json"},
+                    )
+            else:
+                anon_count = sum(1 for s in self.sessions.values() if s.get("participant_id", "").startswith("anon-"))
+                if anon_count >= MAX_ROOM_ANON_SOCKETS:
+                    return Response(
+                        json.dumps({"error": "Classroom anonymous capacity reached"}),
+                        status=429,
+                        headers={"Content-Type": "application/json"},
+                    )
+
         client, server = WebSocketPair.new().object_values()
         self.ctx.acceptWebSocket(server)
 
         session_id = str(uuid.uuid4())
 
-        # Re-use the last known position/seat if the same participant reconnects
-        # (e.g. page refresh or network blip).
         existing = next(
             (s for s in self.sessions.values()
              if s.get("can_interact", True) and s["participant_id"] == participant_id),
             None,
         )
         already_connected = can_interact and existing is not None
-        initial_position  = dict(existing["position"])       if existing else {"x": 0.5, "y": 0.5}
+        default_pos = {"x": 0.5, "y": 0.25} if is_instructor else {"x": 0.5, "y": 0.5}
+        initial_position  = dict(existing["position"])       if existing else default_pos
         initial_direction = existing["direction"]             if existing else "down"
-        initial_seat_id   = existing.get("seat_id", "")      if existing else ""
+
+        if is_instructor:
+            initial_seat_id = existing.get("seat_id", "") if existing else "seat-teacher"
+            if not initial_seat_id:
+                initial_seat_id = "seat-teacher"
+        else:
+            ex_seat = existing.get("seat_id", "") if existing else ""
+            initial_seat_id = "" if ex_seat == "seat-teacher" else ex_seat
+
+        initial_media_state = {"audio": False, "video": False, "mic_enabled": False, "cam_enabled": False}
+
+        is_breakout = ":breakout:" in room_id
+        parent_room_id = room_id.split(":breakout:")[0] if is_breakout else None
 
         attachment = json.dumps({
-            "session_id":     session_id,
-            "participant_id": participant_id,
-            "display_name":   display_name,
-            "position":       initial_position,
-            "direction":      initial_direction,
-            "seat_id":        initial_seat_id,
-            "can_interact":   can_interact,
+            "session_id":        session_id,
+            "room_id":           self.room_id,
+            "participant_id":    participant_id,
+            "display_name":      display_name,
+            "position":          initial_position,
+            "direction":         initial_direction,
+            "seat_id":           initial_seat_id,
+            "role":              "instructor" if is_instructor else "student",
+            "is_instructor":     is_instructor,
+            "can_interact":      can_interact,
+            "media_state":       initial_media_state,
+            "hand_raised":       False,
+            "is_screen_sharing": False,
+            "connection_mode":   "full",
+            "client_ip":         client_ip,
         })
         server.serializeAttachment(attachment)
 
@@ -7985,7 +8537,13 @@ class ClassroomDO(DurableObject):
             "direction":      initial_direction,
             "is_moving":      False,
             "seat_id":        initial_seat_id,
+            "role":           "instructor" if is_instructor else "student",
+            "is_instructor":  is_instructor,
             "can_interact":   can_interact,
+            "media_state":    initial_media_state,
+            "hand_raised":    False,
+            "connection_mode": "full",
+            "client_ip":      client_ip,
         }
 
         try:
@@ -7994,7 +8552,13 @@ class ClassroomDO(DurableObject):
                 "session_id":     session_id,
                 "participant_id": participant_id,
                 "display_name":   display_name,
+                "role":           "instructor" if is_instructor else "student",
+                "is_instructor":  is_instructor,
+                "seat_id":        initial_seat_id,
                 "can_interact":   can_interact,
+                "connection_mode": "full",
+                "is_breakout":    is_breakout,
+                "parent_room_id": parent_room_id,
             }))
             whiteboard_events = await self._load_whiteboard_events()
             server.send(json.dumps({
@@ -8011,120 +8575,148 @@ class ClassroomDO(DurableObject):
                 "type":           "participant_joined",
                 "participant_id": participant_id,
                 "display_name":   display_name,
+                "position":       initial_position,
+                "direction":      initial_direction,
+                "seat_id":        initial_seat_id,
+                "role":           "instructor" if is_instructor else "student",
+                "is_instructor":  is_instructor,
+                "media_state":    initial_media_state,
             }), exclude_session_id=session_id)
 
         return Response(None, status=101, web_socket=client)
 
     async def on_webSocketMessage(self, ws, message):
-        try:
-            raw_message = message if isinstance(message, str) else message.decode("utf-8")
-            if len(raw_message) > 8192:
-                return
-            data = json.loads(raw_message)
-        except Exception as exc:
-            await capture_exception(exc, None, self.env, "classroom_on_webSocketMessage.parse")
-            return
-        if not isinstance(data, dict):
-            return
-
-        msg_type = data.get("type", "")
-        session  = self._session_for_ws(ws)
+        """Handle incoming WebSocket messages for classroom coordination."""
+        session = self._session_for_ws(ws)
         if not session:
             return
 
         sid, info = session
         if not info.get("can_interact", True):
-            if msg_type == "join":
-                self._broadcast_room_state()
             return
 
-        def _valid_norm_position(value):
-            """Accept normalized (0-1) position dicts; reject anything else."""
-            if not isinstance(value, dict):
+        if len(message) > 65536:
+            return
+
+        try:
+            data = json.loads(message)
+        except Exception:
+            return
+
+        if not isinstance(data, dict):
+            return
+
+        msg_type = data.get("type")
+
+        _ROOM_DEPENDENT_TYPES = {
+            "join",
+            "update_seat",
+            "media_state",
+            "start_screen_share",
+            "stop_screen_share",
+            "hand_raised",
+            "mute_all",
+            "mute_participant",
+            "spotlight",
+            "lower_hand",
+            "lower_all_hands",
+            "live_caption",
+            "create_breakouts",
+            "close_breakouts",
+            "broadcast_to_breakouts",
+            "connection_mode",
+        }
+        if msg_type in _ROOM_DEPENDENT_TYPES and not getattr(self, "room_id", None):
+            try:
+                ws.send(json.dumps({
+                    "type": "error",
+                    "code": "room_uninitialized",
+                    "message": "Room state unavailable; please reconnect.",
+                }))
+            except Exception:
+                pass
+            return
+
+        def _valid_norm_position(raw_pos):
+            if not isinstance(raw_pos, dict):
                 return None
             try:
-                x = float(value.get("x", 0.5))
-                y = float(value.get("y", 0.5))
+                x = float(raw_pos.get("x", 0.0))
+                y = float(raw_pos.get("y", 0.0))
+                if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+                    return None
+                return {"x": round(x, 4), "y": round(y, 4)}
             except (TypeError, ValueError):
                 return None
-            # Clamp to [0, 1] — normalized coordinate space
-            return {"x": max(0.0, min(1.0, x)), "y": max(0.0, min(1.0, y))}
 
-        if msg_type == "position_update":
-            position = _valid_norm_position(data.get("position"))
-            if position is None:
-                return
-            direction = data.get("direction", info["direction"])
-            if not isinstance(direction, str) or direction not in {"up", "down", "left", "right"}:
-                direction = info["direction"]
-            is_moving = data.get("isMoving", False)
-            if not isinstance(is_moving, bool):
-                is_moving = False
-            info["position"]  = position
+        if msg_type == "join":
+            self._broadcast_room_state()
+
+        elif msg_type == "position_update":
+            raw_pos = data.get("position")
+            pos = _valid_norm_position(raw_pos) if isinstance(raw_pos, dict) else None
+            direction = str(data.get("direction", info["direction"]))[:10]
+            is_moving = bool(data.get("is_moving", False))
+
+            if pos is not None:
+                info["position"] = pos
             info["direction"] = direction
             info["is_moving"] = is_moving
-            for s_id, s_info in self.sessions.items():
-                if s_info["participant_id"] == info["participant_id"]:
-                    s_info["position"]  = position
-                    s_info["direction"] = direction
-                    s_info["is_moving"] = info["is_moving"]
-                    self._persist_attachment(s_id, s_info)
+            self._persist_attachment(sid, info)
 
+            out_pos = pos if pos is not None else info["position"]
             self._broadcast(json.dumps({
-                "type":           "position_update",
+                "type":           "participant_moved",
                 "participant_id": info["participant_id"],
                 "display_name":   info["display_name"],
-                "position":       info["position"],
-                "direction":      info["direction"],
-                "isMoving":       info["is_moving"],
+                "position":       out_pos,
+                "direction":      direction,
+                "is_moving":      is_moving,
+                "seat_id":        info.get("seat_id", ""),
             }), exclude_session_id=sid)
 
         elif msg_type == "chat_message":
-            raw_text = data.get("text", "")
-            if not isinstance(raw_text, str):
-                return
-            text = raw_text.strip()[:500]
+            text = str(data.get("text", "")).strip()[:1000]
             if not text:
                 return
-            raw_timestamp = data.get("timestamp", "")
-            timestamp = raw_timestamp[:64] if isinstance(raw_timestamp, str) else ""
+            now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
             self._broadcast(json.dumps({
                 "type":           "chat_message",
-                "participant_id": info["participant_id"],
+                "sender_id":      info["participant_id"],
                 "display_name":   info["display_name"],
                 "text":           text,
-                "timestamp":      timestamp,
+                "timestamp":      now_iso,
             }))
 
         elif msg_type == "whiteboard_event":
-            event = self._sanitize_whiteboard_event(data.get("event") if isinstance(data.get("event"), dict) else data)
+            event = self._sanitize_whiteboard_event(data.get("event"))
             if not event:
                 return
             event["participant_id"] = info["participant_id"]
-            event["display_name"] = info["display_name"]
-            event["timestamp"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
             try:
                 events = await self._load_whiteboard_events()
                 events.append(event)
                 events = events[-1000:]
-                await self._save_whiteboard_events(events)
+                serialized = json.dumps(events)
+                while len(serialized.encode("utf-8")) > 120 * 1024 and len(events) > 10:
+                    events = events[len(events)//4:]
+                    serialized = json.dumps(events)
+                await self.ctx.storage.put("whiteboard_events", serialized)
+                self._broadcast(json.dumps({
+                    "type":  "whiteboard_event",
+                    "event": event,
+                }), exclude_session_id=sid)
             except Exception as exc:
                 await capture_exception(exc, None, self.env, "classroom.whiteboard_event.persist")
-            self._broadcast(json.dumps({
-                "type": "whiteboard_event",
-                "event": event,
-            }))
 
         elif msg_type == "whiteboard_clear":
             try:
                 await self._save_whiteboard_events([])
+                self._broadcast(json.dumps({
+                    "type": "whiteboard_clear",
+                }))
             except Exception as exc:
                 await capture_exception(exc, None, self.env, "classroom.whiteboard_clear.persist")
-            self._broadcast(json.dumps({
-                "type": "whiteboard_clear",
-                "participant_id": info["participant_id"],
-                "display_name": info["display_name"],
-            }))
 
         elif msg_type == "whiteboard_undo":
             try:
@@ -8144,55 +8736,76 @@ class ClassroomDO(DurableObject):
             except Exception as exc:
                 await capture_exception(exc, None, self.env, "classroom.whiteboard_undo")
 
-
         elif msg_type == "update_seat":
-            # Classroom layout, keep in sync with DESK_ROWS/DESK_COLS in classroom_poc.html
-            DESK_ROWS = 3
-            DESK_COLS = 5
-            MAX_SEATS = DESK_ROWS * DESK_COLS
-
             seat_id = data.get("seat_id", "")
-            # Validate seat_id: must be "seat-N" where N is 1..DESK_ROWS*DESK_COLS
-            if not isinstance(seat_id, str) or not re.fullmatch(r"seat-\d+", seat_id):
+            if not isinstance(seat_id, str):
                 return
-            seat_num = int(seat_id.split("-", 1)[1])
-            if not (1 <= seat_num <= MAX_SEATS):
-                return
-
-            for other_info in self.sessions.values():
-                if (other_info.get("can_interact", True)
-                        and other_info["seat_id"] == seat_id
-                        and other_info["participant_id"] != info["participant_id"]):
+            if seat_id == "seat-teacher":
+                if not info.get("is_instructor", False):
                     try:
                         ws.send(json.dumps({
                             "type":    "seat_occupied",
-                            "message": "This seat is already taken by another student.",
+                            "message": "Only the activity creator can sit at the Teacher's Desk.",
                             "seat_id": seat_id,
                         }))
                     except Exception as exc:
                         await capture_exception(exc, None, self.env,
                             f"classroom.seat_occupied_send pid={info['participant_id']} seat={seat_id}")
                     return
+            else:
+                if not re.fullmatch(r"seat-\d{1,2}", seat_id):
+                    return
+                seat_num = int(seat_id.split("-", 1)[1])
+                if not (1 <= seat_num <= 15):
+                    return
+
+            occupied = False
+            for s_id, s_info in self.sessions.items():
+                if (s_info.get("can_interact", True)
+                        and s_info.get("seat_id") == seat_id
+                        and s_info["participant_id"] != info["participant_id"]):
+                    occupied = True
+                    break
+
+            if occupied:
+                try:
+                    ws.send(json.dumps({
+                        "type":    "seat_occupied",
+                        "message": "This desk is already taken.",
+                        "seat_id": seat_id,
+                    }))
+                except Exception as exc:
+                    await capture_exception(exc, None, self.env,
+                        f"classroom.seat_occupied_send pid={info['participant_id']} seat={seat_id}")
+                return
+
+            old_seat = info.get("seat_id", "")
+            info["seat_id"] = seat_id
+            self._persist_attachment(sid, info)
 
             for s_id, s_info in self.sessions.items():
-                if s_info["participant_id"] == info["participant_id"]:
+                if s_info.get("can_interact", True) and s_info["participant_id"] == info["participant_id"]:
                     s_info["seat_id"] = seat_id
                     self._persist_attachment(s_id, s_info)
 
             self._broadcast(json.dumps({
-                "type":           "seat_updated",
+                "type":           "seat_taken",
                 "participant_id": info["participant_id"],
                 "display_name":   info["display_name"],
                 "seat_id":        seat_id,
+                "old_seat_id":    old_seat,
             }))
             self._broadcast_room_state()
 
         elif msg_type == "leave_seat":
-            old_seat = info["seat_id"]
+            old_seat = info.get("seat_id", "")
             if not old_seat:
                 return
+            info["seat_id"] = ""
+            self._persist_attachment(sid, info)
+
             for s_id, s_info in self.sessions.items():
-                if s_info["participant_id"] == info["participant_id"]:
+                if s_info.get("can_interact", True) and s_info["participant_id"] == info["participant_id"]:
                     s_info["seat_id"] = ""
                     self._persist_attachment(s_id, s_info)
 
@@ -8204,7 +8817,373 @@ class ClassroomDO(DurableObject):
             }))
             self._broadcast_room_state()
 
+        elif msg_type in ("signal_offer", "signal_answer", "ice_candidate"):
+            now = time.time()
+            sig_times = [t for t in info.get("_sig_times", []) if now - t < 1.0]
+            if len(sig_times) >= 50:
+                return
+            sig_times.append(now)
+            info["_sig_times"] = sig_times
+
+            target_id = data.get("target_peer_id") or data.get("target_id") or data.get("target")
+            if not target_id or not isinstance(target_id, str):
+                return
+
+            offer_payload = data.get("offer") or data.get("sdp")
+            answer_payload = data.get("answer") or data.get("sdp")
+            candidate_payload = data.get("candidate")
+
+            envelope = {
+                "type":                msg_type,
+                "sender_peer_id":      info["participant_id"],
+                "sender_display_name": info["display_name"],
+                "target_peer_id":      target_id,
+                "from":                info["participant_id"],
+                "target":              target_id,
+            }
+            if msg_type == "signal_offer":
+                envelope["offer"] = offer_payload
+            elif msg_type == "signal_answer":
+                envelope["answer"] = answer_payload
+            elif msg_type == "ice_candidate":
+                envelope["candidate"] = candidate_payload
+
+            for s_id, s_info in self.sessions.items():
+                if s_info.get("can_interact", True) and (s_info["participant_id"] == target_id or s_id == target_id):
+                    try:
+                        s_info["ws"].send(json.dumps(envelope))
+                    except Exception as exc:
+                        print(f"[ClassroomDO.signaling] error routing {msg_type} to {target_id}: {exc!r}")
+
+        elif msg_type == "media_state":
+            audio = bool(data.get("audio", data.get("mic_enabled", False)))
+            video = bool(data.get("video", data.get("cam_enabled", False)))
+            info["media_state"] = {
+                "audio":       audio,
+                "video":       video,
+                "mic_enabled": audio,
+                "cam_enabled": video,
+            }
+            self._persist_attachment(sid, info)
+            pid = info["participant_id"]
+            merged_audio = any(
+                s.get("media_state", {}).get("audio", False) or s.get("media_state", {}).get("mic_enabled", False)
+                for s in self.sessions.values()
+                if s.get("participant_id") == pid
+            )
+            merged_video = any(
+                s.get("media_state", {}).get("video", False) or s.get("media_state", {}).get("cam_enabled", False)
+                for s in self.sessions.values()
+                if s.get("participant_id") == pid
+            )
+            self._broadcast(json.dumps({
+                "type":           "media_state",
+                "participant_id": pid,
+                "audio":          merged_audio,
+                "video":          merged_video,
+                "mic_enabled":    merged_audio,
+                "cam_enabled":    merged_video,
+            }))
+
+        elif msg_type == "start_screen_share":
+            stream_id = data.get("stream_id")
+            if not isinstance(stream_id, str) or not stream_id.strip() or len(stream_id) > 256:
+                return
+
+            current_sharer = getattr(self, "screen_sharer", None)
+            sharer_sid = getattr(self, "screen_sharer_session_id", None)
+            if current_sharer and (not sharer_sid or sharer_sid not in self.sessions):
+                current_sharer = None
+                self.screen_sharer = None
+                self.screen_sharer_session_id = None
+
+            if current_sharer and current_sharer.get("participant_id") != info["participant_id"]:
+                if not info.get("is_instructor", False):
+                    try:
+                        ws.send(json.dumps({
+                            "type": "screen_share_rejected",
+                            "message": f"{current_sharer.get('display_name', 'Another participant')} is already sharing their screen."
+                        }))
+                    except Exception as exc:
+                        await capture_exception(exc, None, self.env, f"classroom.screen_share_rejected pid={info['participant_id']}")
+                    return
+
+            old_sharer_sid = getattr(self, "screen_sharer_session_id", None)
+            self.screen_sharer = {
+                "participant_id": info["participant_id"],
+                "display_name":   info["display_name"],
+                "stream_id":      stream_id,
+            }
+            self.screen_sharer_session_id = sid
+            if old_sharer_sid and old_sharer_sid != sid and old_sharer_sid in self.sessions:
+                self._persist_attachment(old_sharer_sid, self.sessions[old_sharer_sid])
+            self._persist_attachment(sid, info)
+            self._broadcast(json.dumps({
+                "type":           "screen_share_started",
+                "participant_id": info["participant_id"],
+                "display_name":   info["display_name"],
+                "stream_id":      stream_id,
+            }))
+            self._broadcast_room_state()
+
+        elif msg_type == "stop_screen_share":
+            current_sharer = getattr(self, "screen_sharer", None)
+            sharer_sid = getattr(self, "screen_sharer_session_id", None)
+            if current_sharer and current_sharer.get("participant_id") == info["participant_id"] and sharer_sid == sid:
+                self.screen_sharer = None
+                self.screen_sharer_session_id = None
+                for s_id, s_info in self.sessions.items():
+                    if s_info.get("participant_id") == info["participant_id"]:
+                        self._persist_attachment(s_id, s_info)
+                self._broadcast(json.dumps({
+                    "type":           "screen_share_stopped",
+                    "participant_id": info["participant_id"],
+                }))
+                self._broadcast_room_state()
+
+        elif msg_type == "hand_raised":
+            hand_state = bool(data.get("hand_raised", False))
+            pid = info["participant_id"]
+            if not hasattr(self, "hand_raise_queue"):
+                self.hand_raise_queue = []
+            if hand_state:
+                if pid not in self.hand_raise_queue:
+                    self.hand_raise_queue.append(pid)
+            else:
+                if pid in self.hand_raise_queue:
+                    self.hand_raise_queue.remove(pid)
+            for other_sid, other_info in self.sessions.items():
+                if other_info.get("participant_id") == pid:
+                    other_info["hand_raised"] = hand_state
+                    self._persist_attachment(other_sid, other_info)
+
+            self._broadcast(json.dumps({
+                "type":              "hand_raised",
+                "participant_id":    pid,
+                "display_name":      info["display_name"],
+                "hand_raised":       hand_state,
+                "hand_raise_queue":  list(self.hand_raise_queue),
+            }))
+            self._broadcast_room_state()
+
+        elif msg_type == "reaction":
+            emoji = str(data.get("emoji", ""))[:16]
+            self._broadcast(json.dumps({
+                "type":           "reaction",
+                "participant_id": info["participant_id"],
+                "display_name":   info["display_name"],
+                "emoji":          emoji,
+            }))
+
+        elif msg_type == "mute_participant":
+            if await self._is_authorized_instructor(info):
+                target_id = str(data.get("target_participant_id") or data.get("target_peer_id") or "")
+                if target_id:
+                    for other_sid, other_info in self.sessions.items():
+                        if str(other_info.get("participant_id")) == target_id:
+                            if "media_state" in other_info:
+                                other_info["media_state"]["audio"] = False
+                                other_info["media_state"]["mic_enabled"] = False
+                            self._persist_attachment(other_sid, other_info)
+                    self._broadcast(json.dumps({
+                        "type": "force_mute",
+                        "target_participant_id": target_id,
+                        "target_peer_id": target_id,
+                        "by": info["participant_id"],
+                    }))
+                    self._broadcast_room_state()
+
+        elif msg_type == "mute_all":
+            if await self._is_authorized_instructor(info):
+                for other_sid, other_info in self.sessions.items():
+                    if not other_info.get("is_instructor") and other_info.get("participant_id") != info["participant_id"]:
+                        if "media_state" in other_info:
+                            other_info["media_state"]["audio"] = False
+                            other_info["media_state"]["mic_enabled"] = False
+                        self._persist_attachment(other_sid, other_info)
+                self._broadcast(json.dumps({
+                    "type": "force_mute",
+                    "by":   info["participant_id"],
+                }))
+                self._broadcast_room_state()
+
+        elif msg_type == "spotlight":
+            if await self._is_authorized_instructor(info):
+                target_id = str(data.get("target_peer_id") or data.get("target_participant_id") or "")
+                if getattr(self, "spotlight_peer_id", None) == target_id and target_id:
+                    self.spotlight_peer_id = None
+                else:
+                    self.spotlight_peer_id = target_id if target_id else None
+                self._broadcast(json.dumps({
+                    "type":              "spotlight_changed",
+                    "spotlight_peer_id": self.spotlight_peer_id,
+                    "by":                info["participant_id"],
+                }))
+                self._broadcast_room_state()
+
+        elif msg_type == "lower_hand":
+            target_id = str(data.get("target_participant_id") or data.get("target_peer_id") or "")
+            is_inst = await self._is_authorized_instructor(info)
+            if is_inst or target_id == info["participant_id"]:
+                pid = target_id or info["participant_id"]
+                if not hasattr(self, "hand_raise_queue"):
+                    self.hand_raise_queue = []
+                if pid in self.hand_raise_queue:
+                    self.hand_raise_queue.remove(pid)
+                for other_sid, other_info in self.sessions.items():
+                    if other_info.get("participant_id") == pid:
+                        other_info["hand_raised"] = False
+                        self._persist_attachment(other_sid, other_info)
+                self._broadcast(json.dumps({
+                    "type":              "hand_raised",
+                    "participant_id":    pid,
+                    "display_name":      "",
+                    "hand_raised":       False,
+                    "hand_raise_queue":  list(self.hand_raise_queue),
+                    "by":                info["participant_id"],
+                }))
+                self._broadcast_room_state()
+
+        elif msg_type == "lower_all_hands":
+            if await self._is_authorized_instructor(info):
+                self.hand_raise_queue = []
+                for other_sid, other_info in self.sessions.items():
+                    other_info["hand_raised"] = False
+                    self._persist_attachment(other_sid, other_info)
+                self._broadcast(json.dumps({
+                    "type":              "all_hands_lowered",
+                    "hand_raise_queue":  [],
+                    "by":                info["participant_id"],
+                }))
+                self._broadcast_room_state()
+
+        elif msg_type == "live_caption":
+            text = str(data.get("text", "")).strip()[:500]
+            if text:
+                is_final = bool(data.get("is_final", False))
+                self._broadcast(json.dumps({
+                    "type":           "live_caption",
+                    "participant_id": info["participant_id"],
+                    "display_name":   info["display_name"],
+                    "text":           text,
+                    "is_final":       is_final,
+                }))
+                if is_final:
+                    await self._persist_transcript(sid, info, text, "live")
+
+        elif msg_type == "create_breakouts":
+            if await self._is_authorized_instructor(info):
+                rooms_data = data.get("rooms")
+                count = data.get("count")
+                created = []
+                if isinstance(rooms_data, list) and rooms_data:
+                    for i, r in enumerate(rooms_data[:10]):
+                        if not isinstance(r, dict):
+                            continue
+                        r_title = str(r.get("title") or f"Breakout Room {i+1}").strip()[:64]
+                        sub_id = f"{self.room_id}:breakout:{i+1}"
+                        raw_participants = r.get("participants")
+                        participants_list = raw_participants if isinstance(raw_participants, list) else []
+                        assigned = [str(p)[:64] for p in participants_list if isinstance(p, str)]
+                        created.append({
+                            "id": sub_id,
+                            "breakout_room_id": sub_id,
+                            "title": r_title,
+                            "participants": assigned,
+                        })
+                elif isinstance(count, int) and 1 <= count <= 10:
+                    for i in range(count):
+                        sub_id = f"{self.room_id}:breakout:{i+1}"
+                        created.append({
+                            "id": sub_id,
+                            "breakout_room_id": sub_id,
+                            "title": f"Breakout Room {i+1}",
+                            "participants": [],
+                        })
+                if created:
+                    self.breakout_rooms = created
+                    try:
+                        await self.ctx.storage.put("breakout_rooms", json.dumps(created))
+                    except Exception as exc:
+                        await capture_exception(exc, None, self.env, "classroom.create_breakouts.persist")
+                    if hasattr(self.env, "DB") and self.env.DB:
+                        for r in created:
+                            try:
+                                bid = str(uuid.uuid4())
+                                await self.env.DB.prepare(
+                                    "INSERT INTO classroom_breakouts (id, parent_room_id, breakout_room_id, title) "
+                                    "VALUES (?, ?, ?, ?)"
+                                ).bind(bid, self.room_id, r["breakout_room_id"], r["title"]).run()
+                            except Exception as exc:
+                                await capture_exception(exc, None, self.env, "classroom.create_breakouts.db")
+                    self._broadcast(json.dumps({
+                        "type": "breakout_rooms_created",
+                        "parent_room_id": self.room_id,
+                        "rooms": created,
+                        "by": info["participant_id"],
+                    }))
+                    self._broadcast_room_state()
+
+        elif msg_type == "close_breakouts":
+            if await self._is_authorized_instructor(info):
+                self.breakout_rooms = []
+                try:
+                    await self.ctx.storage.delete("breakout_rooms")
+                except Exception as exc:
+                    await capture_exception(exc, None, self.env, "classroom.close_breakouts.storage")
+                self._broadcast(json.dumps({
+                    "type": "breakout_rooms_closed",
+                    "parent_room_id": self.room_id,
+                    "by": info["participant_id"],
+                }))
+                self._broadcast_room_state()
+
+        elif msg_type == "broadcast_to_breakouts":
+            if await self._is_authorized_instructor(info):
+                if not getattr(self, "breakout_rooms", None):
+                    try:
+                        stored = await self.ctx.storage.get("breakout_rooms")
+                        if stored:
+                            self.breakout_rooms = json.loads(stored) if isinstance(stored, str) else stored
+                    except Exception as exc:
+                        await capture_exception(exc, None, self.env, "classroom.broadcast_to_breakouts.storage")
+                announcement = str(data.get("message", "")).strip()[:500]
+                if announcement:
+                    payload = json.dumps({
+                        "type": "breakout_announcement",
+                        "message": announcement,
+                        "from": info["display_name"],
+                    })
+                    self._broadcast(payload)
+                    if hasattr(self.env, "CLASSROOM_DO") and self.env.CLASSROOM_DO and getattr(self, "breakout_rooms", None):
+                        for b_room in self.breakout_rooms:
+                            try:
+                                b_id = b_room.get("breakout_room_id")
+                                if b_id:
+                                    stub = self.env.CLASSROOM_DO.get(self.env.CLASSROOM_DO.idFromName(b_id))
+                                    await stub.fetch(f"http://internal/api/classroom/{b_id}/broadcast_internal", {
+                                        "method": "POST",
+                                        "headers": {"Content-Type": "application/json"},
+                                        "body": payload,
+                                    })
+                            except Exception as exc:
+                                await capture_exception(exc, None, self.env, "classroom.broadcast_to_breakouts")
+
+        elif msg_type == "connection_mode":
+            mode = str(data.get("mode", "full")).strip().lower()
+            if mode not in ("full", "audio_only", "captions_only"):
+                mode = "full"
+            info["connection_mode"] = mode
+            self._persist_attachment(sid, info)
+            self._broadcast(json.dumps({
+                "type": "connection_mode_changed",
+                "participant_id": info["participant_id"],
+                "mode": mode,
+            }))
+            self._broadcast_room_state()
+
     async def on_webSocketClose(self, ws, code, reason, wasClean):
+        """Handle WebSocket close event and clean up associated participant state."""
         session = self._session_for_ws(ws)
         if not session:
             return
@@ -8216,6 +9195,32 @@ class ClassroomDO(DurableObject):
         self.sessions.pop(sid, None)
         if not info.get("can_interact", True):
             return
+
+        if getattr(self, "screen_sharer_session_id", None) == sid:
+            self.screen_sharer = None
+            self.screen_sharer_session_id = None
+            self._broadcast(json.dumps({
+                "type":           "screen_share_stopped",
+                "participant_id": pid,
+            }))
+
+        if hasattr(self, "hand_raise_queue") and pid in self.hand_raise_queue:
+            other_tabs = [s for s in self.sessions.values() if s.get("participant_id") == pid]
+            if not other_tabs:
+                try:
+                    self.hand_raise_queue.remove(pid)
+                except ValueError:
+                    pass
+
+        if getattr(self, "spotlight_peer_id", None) == pid:
+            other_tabs = [s for s in self.sessions.values() if s.get("participant_id") == pid]
+            if not other_tabs:
+                self.spotlight_peer_id = None
+                self._broadcast(json.dumps({
+                    "type":              "spotlight_changed",
+                    "spotlight_peer_id": None,
+                    "by":                "system",
+                }))
 
         still_connected = any(
             s.get("can_interact", True) and s["participant_id"] == pid for s in self.sessions.values()
@@ -8231,13 +9236,13 @@ class ClassroomDO(DurableObject):
         self._broadcast_room_state()
 
     async def on_webSocketError(self, ws, error):
-        # Log for visibility; the runtime will invoke on_webSocketClose separately
-        # which performs the actual session cleanup and broadcasts.
+        """Handle WebSocket error logs."""
         print(f"[ClassroomDO.on_webSocketError] error={error!r}")
 
     # HELPERS:
 
     def _session_for_ws(self, ws):
+        """Lookup session (session_id, session_dict) by WebSocket instance."""
         try:
             raw = ws.deserializeAttachment()
             if raw:
@@ -8252,22 +9257,38 @@ class ClassroomDO(DurableObject):
             try:
                 if info["ws"] == ws:
                     return (sid, info)
-            except Exception as exc:
-                print(f"[ClassroomDO._session_for_ws.fallback] sid={sid} error={exc!r}")
+            except Exception:
+                pass
         return None
 
+    def _valid_norm_position(self, raw_pos):
+        """Validate and round normalized 0-1 coordinates."""
+        if not isinstance(raw_pos, dict):
+            return None
+        try:
+            x = float(raw_pos.get("x", 0.0))
+            y = float(raw_pos.get("y", 0.0))
+            if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+                return None
+            return {"x": round(x, 4), "y": round(y, 4)}
+        except (TypeError, ValueError):
+            return None
+
     def _whiteboard_point(self, value):
+        """Validate point coordinates for whiteboard strokes."""
         if not isinstance(value, dict):
             return None
         try:
-            x = float(value.get("x", 0))
-            y = float(value.get("y", 0))
+            x = float(value.get("x", 0.0))
+            y = float(value.get("y", 0.0))
+            if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+                return None
+            return {"x": round(x, 4), "y": round(y, 4)}
         except (TypeError, ValueError):
             return None
-        return {"x": max(0.0, min(1.0, x)), "y": max(0.0, min(1.0, y))}
 
     async def _load_whiteboard_events(self):
-        # Stored as a JSON string: Python lists can't be structured-cloned into DO storage.
+        """Load persisted whiteboard events list from storage."""
         stored = await self.ctx.storage.get("whiteboard_events")
         if isinstance(stored, str):
             try:
@@ -8281,53 +9302,136 @@ class ClassroomDO(DurableObject):
         return events if isinstance(events, list) else []
 
     async def _save_whiteboard_events(self, events):
+        """Save serialized whiteboard events list to storage."""
         await self.ctx.storage.put("whiteboard_events", json.dumps(events[-1000:]))
 
     def _sanitize_whiteboard_event(self, value):
+        """Sanitize incoming whiteboard event object supporting shape and stroke schemas."""
         if not isinstance(value, dict):
             return None
-        start = self._whiteboard_point(value.get("from"))
-        end = self._whiteboard_point(value.get("to")) or start
-        if not start:
-            return None
-        kind = value.get("kind") or value.get("tool") or "stroke"
-        if kind not in {"stroke", "line", "rectangle", "circle", "arrow", "text"}:
-            kind = "stroke"
-        if kind != "text" and not end:
-            return None
-        color = value.get("color", "#7a6418")
-        if not isinstance(color, str) or not re.fullmatch(r"#[0-9A-Fa-f]{6}", color):
+
+        event_id = str(value.get("event_id") or value.get("id") or uuid.uuid4())[:64]
+        color = str(value.get("color", "#7a6418"))[:32]
+        if not re.fullmatch(r"^#[0-9a-fA-F]{3,8}$", color):
             color = "#7a6418"
-        mode = value.get("mode") or ("text" if kind == "text" else "pen")
-        if mode not in {"pen", "highlighter", "eraser", "shape", "text"}:
-            mode = "pen"
+
         try:
-            size = int(value.get("size", 4))
+            size = max(1, min(int(value.get("size") or value.get("width") or 2), 64))
         except (TypeError, ValueError):
-            size = 4
-        try:
-            alpha = float(value.get("alpha", 0.3 if mode == "highlighter" else 1))
-        except (TypeError, ValueError):
-            alpha = 1
-        text = value.get("text", "")
-        if not isinstance(text, str):
-            text = ""
-        event_id = value.get("event_id", "")
-        if not isinstance(event_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", event_id):
-            event_id = str(uuid.uuid4())
-        return {
+            size = 2
+
+        clean = {
             "event_id": event_id,
-            "kind": kind,
-            "from": start,
-            "to": end,
+            "id": event_id,
             "color": color,
-            "size": max(1, min(32, size)),
-            "mode": mode,
-            "alpha": max(0.05, min(1.0, alpha)),
-            "text": text[:240],
+            "size": size,
+            "width": size,
         }
 
+        # Handle whiteboard client (from / to / kind / mode) format
+        if "from" in value:
+            from_pt = self._whiteboard_point(value.get("from"))
+            to_pt = self._whiteboard_point(value.get("to")) or from_pt
+            if not from_pt:
+                return None
+            clean["from"] = from_pt
+            clean["to"] = to_pt
+            clean["kind"] = str(value.get("kind", "stroke"))[:32]
+            clean["mode"] = str(value.get("mode", "pen"))[:32]
+            try:
+                alpha = float(value.get("alpha", 1.0))
+                clean["alpha"] = min(1.0, max(0.0, alpha)) if math.isfinite(alpha) else 1.0
+            except (TypeError, ValueError):
+                clean["alpha"] = 1.0
+            if "text" in value and value.get("text"):
+                clean["text"] = str(value.get("text", ""))[:200]
+            if "participant_id" in value:
+                clean["participant_id"] = str(value.get("participant_id", ""))[:64]
+            return clean
+
+        # Handle legacy points/tool format
+        tool = str(value.get("tool", "pen"))
+        if tool not in {"pen", "line", "rect", "circle", "eraser", "text"}:
+            tool = "pen"
+        clean["tool"] = tool
+
+        points_raw = value.get("points")
+        if not isinstance(points_raw, list):
+            points_raw = []
+        points = []
+        for p in points_raw[:500]:
+            pt = self._whiteboard_point(p)
+            if pt is not None:
+                points.append(pt)
+        if not points:
+            return None
+        clean["points"] = points
+        if tool == "text":
+            text = str(value.get("text", "")).strip()[:100]
+            if not text:
+                return None
+            clean["text"] = text
+        return clean
+
+    async def _persist_transcript(self, sid: str, info: dict, text: str, source: str = "live") -> None:
+        """Persist final transcript entry in memory, storage, and database."""
+        room_id = getattr(self, "room_id", None)
+        if not isinstance(room_id, str) or not room_id:
+            return
+        clean_text = str(text).strip()[:500]
+        if not clean_text:
+            return
+        now = datetime.datetime.now(datetime.timezone.utc)
+        # Deduplicate consecutive identical transcript from same participant within a short window (5s)
+        if hasattr(self, "transcripts") and self.transcripts:
+            last = self.transcripts[-1]
+            if (last.get("participant_id") == info.get("participant_id")
+                    and last.get("text") == clean_text):
+                last_ts_str = last.get("timestamp")
+                if last_ts_str:
+                    try:
+                        last_ts = datetime.datetime.fromisoformat(last_ts_str)
+                        if (now - last_ts).total_seconds() < 5:
+                            return
+                    except Exception:
+                        pass
+        entry = {
+            "id": str(uuid.uuid4()),
+            "room_id": room_id,
+            "session_id": sid,
+            "participant_id": info.get("participant_id", "unknown"),
+            "display_name": info.get("display_name", "Anonymous"),
+            "text": clean_text,
+            "timestamp": now.isoformat(),
+            "source": source,
+        }
+        if not hasattr(self, "transcripts"):
+            self.transcripts = []
+        self.transcripts.append(entry)
+        self.transcripts = self.transcripts[-1000:]
+        try:
+            await self.ctx.storage.put("classroom_transcripts", json.dumps(self.transcripts))
+        except Exception as exc:
+            await capture_exception(exc, None, self.env, "classroom.persist_transcript.storage")
+        if source != "voxbridge" and hasattr(self.env, "DB") and self.env.DB:
+            try:
+                await self.env.DB.prepare(
+                    "INSERT INTO classroom_transcripts (id, room_id, session_id, participant_id, display_name, text, timestamp, source) "
+                    "VALUES (?, ?, ?, ?, ?, ?, datetime('now'), ?)"
+                ).bind(
+                    entry["id"],
+                    entry["room_id"],
+                    sid,
+                    entry["participant_id"],
+                    entry["display_name"],
+                    clean_text,
+                    source,
+                ).run()
+            except Exception as exc:
+                await capture_exception(exc, None, self.env, "classroom.persist_transcript.db")
+
     def _broadcast(self, msg, exclude_session_id=None):
+        """Broadcast message string to all active sessions without evicting on error."""
         for sid, info in self.sessions.items():
             if sid == exclude_session_id:
                 continue
@@ -8335,45 +9439,81 @@ class ClassroomDO(DurableObject):
                 info["ws"].send(msg)
             except Exception as exc:
                 print(f"[ClassroomDO._broadcast] sid={sid} pid={info.get('participant_id')} error={exc!r}")
-                # Do not pop here - rely on on_webSocketClose to run the full
-                # cleanup + participant_left broadcast. Transient send errors
-                # shouldn't silently evict a session.
 
     def _broadcast_room_state(self):
-        seen = {}
-        for info in self.sessions.values():
+        """Broadcast aggregated room state including media state and hand-raise queue."""
+        participants_by_pid = {}
+        for sid, info in self.sessions.items():
             if not info.get("can_interact", True):
                 continue
             pid = info["participant_id"]
-            if pid not in seen:
-                seen[pid] = {
+            if pid not in participants_by_pid:
+                participants_by_pid[pid] = {
                     "participant_id": pid,
                     "display_name":   info["display_name"],
                     "position":       info["position"],
                     "direction":      info["direction"],
                     "is_moving":      info.get("is_moving", False),
                     "seat_id":        info.get("seat_id", ""),
+                    "role":           info.get("role", "student"),
+                    "is_instructor":  info.get("is_instructor", False),
+                    "media_state":    dict(info.get("media_state", {"audio": False, "video": False, "mic_enabled": False, "cam_enabled": False})),
+                    "hand_raised":    pid in getattr(self, "hand_raise_queue", []),
+                    "connection_mode": info.get("connection_mode", "full"),
                 }
+            else:
+                cur_media = participants_by_pid[pid]["media_state"]
+                sess_media = info.get("media_state", {})
+                if sess_media.get("audio") or sess_media.get("mic_enabled"):
+                    cur_media["audio"] = True
+                    cur_media["mic_enabled"] = True
+                if sess_media.get("video") or sess_media.get("cam_enabled"):
+                    cur_media["video"] = True
+                    cur_media["cam_enabled"] = True
+                if info.get("seat_id"):
+                    participants_by_pid[pid]["seat_id"] = info["seat_id"]
+
+        room_id = getattr(self, "room_id", None) or ""
+        is_breakout = ":breakout:" in room_id
+        parent_room_id = room_id.split(":breakout:")[0] if is_breakout else None
 
         self._broadcast(json.dumps({
-            "type":         "room_state",
-            "participants": list(seen.values()),
-            "count":        len(seen),
+            "type":              "room_state",
+            "participants":      list(participants_by_pid.values()),
+            "count":             len(participants_by_pid),
+            "screen_sharer":     getattr(self, "screen_sharer", None),
+            "spotlight_peer_id": getattr(self, "spotlight_peer_id", None),
+            "hand_raise_queue":  list(getattr(self, "hand_raise_queue", [])),
+            "breakout_rooms":    list(getattr(self, "breakout_rooms", [])),
+            "is_breakout":       is_breakout,
+            "parent_room_id":    parent_room_id,
         }))
 
     def _persist_attachment(self, session_id, info):
+        """Serialize session attachment to WebSocket for hibernation durability."""
         ws = self.sessions.get(session_id, {}).get("ws")
         if not ws:
             return
         try:
+            is_sharing = (getattr(self, "screen_sharer_session_id", None) == session_id)
+            stream_id = getattr(self, "screen_sharer", {}).get("stream_id") if (is_sharing and getattr(self, "screen_sharer", None)) else None
             ws.serializeAttachment(json.dumps({
-                "session_id":     session_id,
-                "participant_id": info["participant_id"],
-                "display_name":   info["display_name"],
-                "position":       info["position"],
-                "direction":      info["direction"],
-                "seat_id":        info.get("seat_id", ""),
-                "can_interact":   info.get("can_interact", True),
+                "session_id":        session_id,
+                "room_id":           getattr(self, "room_id", None),
+                "participant_id":    info["participant_id"],
+                "display_name":      info["display_name"],
+                "position":          info["position"],
+                "direction":         info["direction"],
+                "seat_id":           info.get("seat_id", ""),
+                "role":              info.get("role", "student"),
+                "is_instructor":     info.get("is_instructor", False),
+                "can_interact":      info.get("can_interact", True),
+                "media_state":       info.get("media_state", {"audio": False, "video": False, "mic_enabled": False, "cam_enabled": False}),
+                "hand_raised":       info.get("hand_raised", False),
+                "is_screen_sharing": is_sharing,
+                "screen_stream_id":  stream_id,
+                "connection_mode":   info.get("connection_mode", "full"),
+                "client_ip":         info.get("client_ip", ""),
             }))
         except Exception as exc:
             print(f"[ClassroomDO._persist_attachment] sid={session_id} pid={info.get('participant_id')} error={exc!r}")
@@ -8383,6 +9523,7 @@ class PresenceDO(DurableObject):
     """Room-scoped real-time user presence Durable Object."""
 
     def __init__(self, ctx, env):
+        """Initialize PresenceDO instance and restore hibernated WebSockets."""
         super().__init__(ctx, env)
         # session_id -> {ws, user_id, display_name}
         self.sessions = {}
@@ -8406,6 +9547,7 @@ class PresenceDO(DurableObject):
                     "user_id": user_id,
                     "display_name": display_name,
                     "can_interact": bool(data.get("can_interact", True)),
+                    "is_authenticated": bool(data.get("is_authenticated", False)),
                 }
                 if self.sessions[session_id]["can_interact"] and user_id not in self.presence:
                     self.presence[user_id] = {
@@ -8414,6 +9556,7 @@ class PresenceDO(DurableObject):
                         "emoji": data.get("emoji", "") if isinstance(data.get("emoji", ""), str) else "",
                         "hand_raised": data.get("hand_raised", False) is True,
                         "display_name": display_name,
+                        "is_authenticated": bool(data.get("is_authenticated", False)),
                     }
             except Exception as exc:
                 print(f"[PresenceDO.__init__.restore] error={exc!r}")
@@ -8423,6 +9566,7 @@ class PresenceDO(DurableObject):
         )
 
     async def on_fetch(self, request):
+        """Handle WebSocket upgrade requests for presence coordination."""
         upgrade = request.headers.get("Upgrade") or ""
         if upgrade.lower() != "websocket":
             return Response(
@@ -8437,14 +9581,19 @@ class PresenceDO(DurableObject):
         user_param = (qs.get("user_id") or [None])[0]
         display_param = (qs.get("display_name") or [None])[0]
 
+        allow_presence_setting = getattr(self.env, "ALLOW_ANON_PRESENCE", None)
+        if allow_presence_setting is None:
+            allow_presence_setting = getattr(self.env, "ALLOW_ANON_CLASSROOM_POC", "true")
+        allow_anonymous = str(allow_presence_setting).lower() in {"1", "true", "yes"}
         authenticated_user = verify_token(token_param or "", self.env.JWT_SECRET) if token_param else None
-        can_interact = authenticated_user is not None
 
         if authenticated_user:
             user_id = str(authenticated_user.get("id", ""))
             display_name = str(authenticated_user.get("username") or user_id)
+            can_interact = True
+            is_authenticated = True
         else:
-            if token_param or not user_param:
+            if not allow_anonymous or not user_param:
                 return Response(
                     json.dumps({"error": "Authentication required"}),
                     status=401,
@@ -8452,6 +9601,13 @@ class PresenceDO(DurableObject):
                 )
             user_id = str(user_param)
             display_name = str(display_param or user_id)
+            is_authenticated = False
+            # Prevent anonymous sockets from hijacking existing authenticated users
+            existing_auth = any(
+                s.get("user_id") == user_id and s.get("is_authenticated", False)
+                for s in self.sessions.values()
+            )
+            can_interact = not existing_auth
 
         user_id = user_id[:64]
         display_name = display_name[:64]
@@ -8482,10 +9638,18 @@ class PresenceDO(DurableObject):
                 "emoji": "",
                 "hand_raised": False,
                 "display_name": display_name,
+                "is_authenticated": is_authenticated,
             }
             self.presence[user_id] = dict(existing)
         else:
-            existing["display_name"] = display_name
+            if is_authenticated or not existing.get("is_authenticated", False):
+                existing["display_name"] = display_name
+            if is_authenticated:
+                existing["is_authenticated"] = True
+                for s_info in self.sessions.values():
+                    if s_info.get("user_id") == user_id and not s_info.get("is_authenticated", False):
+                        s_info["can_interact"] = False
+                self._persist_user_attachments(user_id)
             self.presence[user_id] = existing
 
         attachment = json.dumps({
@@ -8497,6 +9661,7 @@ class PresenceDO(DurableObject):
             "emoji": existing["emoji"],
             "hand_raised": existing["hand_raised"],
             "can_interact": can_interact,
+            "is_authenticated": is_authenticated,
         })
         server.serializeAttachment(attachment)
 
@@ -8505,6 +9670,7 @@ class PresenceDO(DurableObject):
             "user_id": user_id,
             "display_name": display_name,
             "can_interact": can_interact,
+            "is_authenticated": is_authenticated,
         }
 
         self._send_welcome(server, session_id, user_id)
@@ -8693,6 +9859,7 @@ class PresenceDO(DurableObject):
                     "emoji": state["emoji"],
                     "hand_raised": state["hand_raised"],
                     "can_interact": info.get("can_interact", True),
+                    "is_authenticated": info.get("is_authenticated", False),
                 }))
             except Exception as exc:
                 print(f"[PresenceDO._persist_user_attachments] sid={sid} user_id={user_id} error={exc!r}")
@@ -9306,6 +10473,163 @@ async def api_list_users(req, env):
     return ok({"users": users_list, "total": len(users_list)})
 
 
+async def api_classroom_transcripts(req, env, room_id: str):
+    """Retrieve searchable transcripts for a classroom session."""
+    if not hasattr(env, "DB") or not env.DB:
+        return err("Database unavailable", 503)
+    parsed = urlparse(req.url)
+    qs = parse_qs(parsed.query)
+    q = (qs.get("q") or [""])[0].strip()[:100]
+    limit_str = (qs.get("limit") or ["100"])[0]
+    try:
+        limit = max(1, min(int(limit_str), 500))
+    except (TypeError, ValueError):
+        limit = 100
+    try:
+        if q:
+            rows = await env.DB.prepare(
+                "SELECT id, room_id, session_id, participant_id, display_name, text, timestamp, source "
+                "FROM classroom_transcripts "
+                "WHERE room_id = ? AND text LIKE ? "
+                "ORDER BY timestamp ASC LIMIT ?"
+            ).bind(room_id, f"%{q}%", limit).all()
+        else:
+            rows = await env.DB.prepare(
+                "SELECT id, room_id, session_id, participant_id, display_name, text, timestamp, source "
+                "FROM classroom_transcripts "
+                "WHERE room_id = ? "
+                "ORDER BY timestamp ASC LIMIT ?"
+            ).bind(room_id, limit).all()
+        results = [
+            {
+                "id": r.id,
+                "room_id": r.room_id,
+                "session_id": r.session_id,
+                "participant_id": r.participant_id,
+                "display_name": r.display_name,
+                "text": r.text,
+                "timestamp": r.timestamp,
+                "source": r.source,
+            }
+            for r in (rows.results or [])
+        ]
+        return ok({"transcripts": results, "count": len(results)})
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_classroom_transcripts")
+        return err("Failed to retrieve transcripts", 500)
+
+
+async def api_classroom_caption(req, env, room_id: str):
+    """Process audio snippet using VoxBridge / Whisper AI, save transcript, and return."""
+    try:
+        raw_body = await req.text()
+        body = json.loads(raw_body) if raw_body else {}
+    except Exception:
+        return err("Invalid JSON body", 400)
+    if not isinstance(body, dict):
+        return err("Payload must be an object", 400)
+    audio_b64 = body.get("audio", "")
+    if not audio_b64 or not isinstance(audio_b64, str):
+        return err("Missing required field: audio", 400)
+    if len(audio_b64) > 10 * 1024 * 1024:
+        return err("Audio payload too large (max 10MB)", 413)
+
+    if "," in audio_b64:
+        audio_b64 = audio_b64.split(",", 1)[1]
+
+    participant_id = str(body.get("participant_id") or "anonymous")[:64]
+    display_name = str(body.get("display_name") or participant_id)[:64]
+    session_id = str(body.get("session_id") or uuid.uuid4())[:64]
+
+    transcript = ""
+    try:
+        audio_bytes = base64.b64decode(audio_b64)
+    except Exception:
+        return err("Invalid base64 audio payload", 400)
+    if len(audio_bytes) > 1024 * 1024:
+        return err("Audio payload too large (max 1MB decoded)", 413)
+    try:
+        if hasattr(env, "AI") and env.AI:
+            try:
+                ai_input = to_js({"audio": list(audio_bytes)}, dict_converter=js.Object.fromEntries)
+            except Exception:
+                ai_input = {"audio": list(audio_bytes)}
+            ai_res = await env.AI.run("@cf/openai/whisper", ai_input)
+            transcript = (
+                ai_res.get("text", "")
+                if isinstance(ai_res, dict)
+                else getattr(ai_res, "text", str(ai_res))
+            )
+        elif hasattr(env, "VOXBRIDGE") and env.VOXBRIDGE:
+            v_res = await env.VOXBRIDGE.fetch("http://voxbridge/api/caption", {
+                "method": "POST",
+                "headers": {"Content-Type": "application/json"},
+                "body": json.dumps({"audio": audio_b64}),
+            })
+            v_data = await v_res.json()
+            transcript = v_data.get("text", "") if isinstance(v_data, dict) else ""
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_classroom_caption.transcribe")
+
+    clean_text = str(transcript).strip()[:500]
+    if clean_text and hasattr(env, "DB") and env.DB:
+        try:
+            tid = str(uuid.uuid4())
+            await env.DB.prepare(
+                "INSERT INTO classroom_transcripts (id, room_id, session_id, participant_id, display_name, text, timestamp, source) "
+                "VALUES (?, ?, ?, ?, ?, ?, datetime('now'), 'voxbridge')"
+            ).bind(tid, room_id, session_id, participant_id, display_name, clean_text).run()
+        except Exception as exc:
+            await capture_exception(exc, req, env, "api_classroom_caption.db")
+            return err("Failed to persist transcript", 500)
+
+    if clean_text and hasattr(env, "CLASSROOM_DO") and env.CLASSROOM_DO:
+        try:
+            stub = env.CLASSROOM_DO.get(env.CLASSROOM_DO.idFromName(room_id))
+            await stub.fetch(f"http://internal/api/classroom/{room_id}/broadcast_internal", {
+                "method": "POST",
+                "headers": {"Content-Type": "application/json"},
+                "body": json.dumps({
+                    "type": "live_caption",
+                    "participant_id": participant_id,
+                    "display_name": display_name,
+                    "text": clean_text,
+                    "is_final": True,
+                }),
+            })
+        except Exception as exc:
+            await capture_exception(exc, req, env, "api_classroom_caption.broadcast")
+
+    return ok({"text": clean_text, "room_id": room_id, "participant_id": participant_id})
+
+
+async def api_classroom_breakouts(req, env, room_id: str):
+    """List active or saved breakout rooms for this parent classroom."""
+    if not hasattr(env, "DB") or not env.DB:
+        return err("Database unavailable", 503)
+    try:
+        rows = await env.DB.prepare(
+            "SELECT id, parent_room_id, breakout_room_id, title, created_at "
+            "FROM classroom_breakouts "
+            "WHERE parent_room_id = ? "
+            "ORDER BY created_at ASC"
+        ).bind(room_id).all()
+        results = [
+            {
+                "id": r.id,
+                "parent_room_id": r.parent_room_id,
+                "breakout_room_id": r.breakout_room_id,
+                "title": r.title,
+                "created_at": r.created_at,
+            }
+            for r in (rows.results or [])
+        ]
+        return ok({"breakouts": results})
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_classroom_breakouts")
+        return err("Failed to retrieve breakouts", 500)
+
+
 # ---------------------------------------------------------------------------
 # Main dispatcher
 # ---------------------------------------------------------------------------
@@ -9384,7 +10708,19 @@ async def _dispatch(request, env):
     if path.startswith("/media/") and method == "GET":
         return await serve_r2_media(path, env)
 
-    m_classroom = re.fullmatch(r"/api/classroom/([A-Za-z0-9_-]+)", path)
+    m_classroom_transcripts = re.fullmatch(r"/api/classroom/([A-Za-z0-9_:-]+)/transcripts", path)
+    if m_classroom_transcripts and method == "GET":
+        return await api_classroom_transcripts(request, env, m_classroom_transcripts.group(1))
+
+    m_classroom_caption = re.fullmatch(r"/api/classroom/([A-Za-z0-9_:-]+)/caption", path)
+    if m_classroom_caption and method == "POST":
+        return await api_classroom_caption(request, env, m_classroom_caption.group(1))
+
+    m_classroom_breakouts = re.fullmatch(r"/api/classroom/([A-Za-z0-9_:-]+)/breakouts", path)
+    if m_classroom_breakouts and method == "GET":
+        return await api_classroom_breakouts(request, env, m_classroom_breakouts.group(1))
+
+    m_classroom = re.fullmatch(r"/api/classroom/([A-Za-z0-9_:-]+)", path)
     if m_classroom:
         room_id = m_classroom.group(1)
         try:
@@ -9407,6 +10743,11 @@ async def _dispatch(request, env):
             return err("Failed to connect to presence channel", 500)
 
     if path.startswith("/api/"):
+        if re.match(r"/api/(mentors|mentorship|admin/mentors)(/|$)", path):
+            worker_context = SimpleNamespace(**globals())
+            return await mentorship.handle(
+                worker_context, request, env, path, method
+            )
         if path == "/api/init" and method == "POST":
             try:
                 await init_db(env)
@@ -9565,6 +10906,8 @@ async def _dispatch(request, env):
             return await api_create_checkout(request, env)
         if path == "/api/checkout/complete" and method == "POST":
             return await api_complete_checkout(request, env)
+        if path == "/api/stripe/webhook" and method == "POST":
+            return await api_stripe_webhook(request, env)
         if path == "/api/intents" and method == "GET":
             return await api_list_learning_intents(request, env)
         if path == "/api/intents" and method == "POST":
@@ -9575,6 +10918,8 @@ async def _dispatch(request, env):
 
         if path == "/api/donations/checkout" and method == "POST":
             return await api_create_donation_checkout(request, env)
+        if path == "/api/donations/complete" and method == "POST":
+            return await api_complete_donation(request, env)
 
         if path == "/api/admin/table-counts" and method == "GET":
             return await api_admin_table_counts(request, env)

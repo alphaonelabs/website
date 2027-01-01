@@ -504,10 +504,10 @@ class TestAuthRateLimiting:
         assert any(k.startswith("rl:") for k in storage)
 
     async def test_username_hash_rate_limiting_across_different_ips(self):
-        env = make_env(db=MockDB([make_stmt(first=None) for _ in range(12)]))
+        env = make_env(db=MockDB([make_stmt(first=None) for _ in range(60)]))
         username = "target_victim"
 
-        for i in range(5):
+        for i in range(25):
             req = json_request(
                 "/api/login",
                 {"username": username, "password": "WrongPassword1!"},
@@ -516,7 +516,7 @@ class TestAuthRateLimiting:
             r = await worker._dispatch(req, env)
             assert r.status == 401
 
-        # 6th attempt from a fresh new IP targeting same user is blocked by username_hash
+        # 26th attempt from a fresh new IP targeting same user is blocked by username_hash
         blocked_req = json_request(
             "/api/login",
             {"username": username, "password": "WrongPassword1!"},
@@ -591,7 +591,8 @@ class TestAuthRateLimiting:
 
     async def test_missing_cf_connecting_ip_returns_429(self):
         env = make_env()
-        req = MockRequest(method="POST", url="http://localhost/api/login", body=json.dumps({"username": "a", "password": "b"}))
+        req = MockRequest(method="POST", url="http://localhost/api/login", body=json.dumps({"username": "a", "password": "b"}),
+                          headers={"CF-Connecting-IP": ""})
         r = await worker._dispatch(req, env)
         assert r.status == 429
         assert "Retry-After" in r.headers
