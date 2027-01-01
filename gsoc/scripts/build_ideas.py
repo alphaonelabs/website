@@ -107,7 +107,7 @@ TEMPLATE = """<!DOCTYPE html>
         <div class="tips">
           <div class="a1-card"><h2>Merge 5 PRs first</h2><p>Priority goes to applicants with at least five merged pull requests in the <a href="https://github.com/alphaonelabs/website">monorepo</a>.</p></div>
           <div class="a1-card"><h2>Your own idea is welcome</h2><p>These are starting points. A focused proposal of your own, grounded in our code, is just as strong.</p></div>
-          <div class="a1-card"><h2>Talk to us early</h2><p>Open a thread in <a href="https://github.com/orgs/alphaonelabs/discussions">Discussions</a> to shape your proposal with a mentor.</p></div>
+          <div class="a1-card"><h2>Talk to us early</h2><p>Discuss your proposal with the community on <a href="https://discord.gg/HJtuzTJN3h">Discord</a>.</p></div>
         </div>
       </div>
     </section>

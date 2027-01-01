@@ -6,7 +6,7 @@
 
 **Open-source education for everyone.** Every Alpha One Labs project lives in this repository, built on one [design system](https://design.alphaonelabs.com).
 
-[learn.alphaonelabs.com](https://learn.alphaonelabs.com) · [GSoC](https://gsoc.alphaonelabs.com) · [Contributing](CONTRIBUTING.md) · [Discussions](https://github.com/orgs/alphaonelabs/discussions)
+[learn.alphaonelabs.com](https://learn.alphaonelabs.com) · [GSoC](https://gsoc.alphaonelabs.com) · [Contributing](CONTRIBUTING.md) · [Discord](https://discord.gg/HJtuzTJN3h)
 
 </div>
 

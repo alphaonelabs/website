@@ -215,7 +215,7 @@
           </div>
           ${col("Learn", NAV.concat([["Study groups", `${LEARN}/study-groups`]]))}
           ${col("Sites", SITES.slice(1, 9).map(([t, h]) => [t, h]))}
-          ${col("Community", [["GitHub", REPO], ["Contribute", `${REPO}/blob/main/CONTRIBUTING.md`], ["Discussions", "https://github.com/orgs/alphaonelabs/discussions"], ["Google Summer of Code", "https://gsoc.alphaonelabs.com"], ["Design system", "https://design.alphaonelabs.com"], ["Code of conduct", `${REPO}/blob/main/CODE_OF_CONDUCT.md`]])}
+          ${col("Community", [["GitHub", REPO], ["Contribute", `${REPO}/blob/main/CONTRIBUTING.md`], ["Discord", "https://discord.gg/HJtuzTJN3h"], ["Google Summer of Code", "https://gsoc.alphaonelabs.com"], ["Design system", "https://design.alphaonelabs.com"], ["Code of conduct", `${REPO}/blob/main/CODE_OF_CONDUCT.md`]])}
         </div>
         <div class="bottom">
           <span>© ${new Date().getFullYear()} Alpha One Labs · Open source, built by its community</span>
