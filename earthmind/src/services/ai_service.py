@@ -6,6 +6,9 @@ and trend narratives from environmental sensor data.
 """
 
 import json
+import logging
+
+logger = logging.getLogger(__name__)
 
 try:  # Workers AI needs plain JS objects; a bare Python dict arrives as a JS Map.
     from js import Object
@@ -169,4 +172,5 @@ async def _run_chat(env, user_message: str) -> str:
                 return data.get("response", str(data))
         return str(result)
     except Exception as exc:  # noqa: BLE001
-        return f"AI analysis unavailable: {exc}"
+        logger.exception("AI analysis failed: %s", exc)
+        return "AI analysis unavailable"
