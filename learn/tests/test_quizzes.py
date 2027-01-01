@@ -11,7 +11,10 @@ Covers:
 """
 
 import json
+from unittest.mock import Mock
+
 import pytest
+
 from tests.helpers import (
     load_worker,
     MockRequest,
@@ -101,6 +104,23 @@ class TestQuizAuthorization:
         req = json_request("/api/quizzes/q-1/questions", {"prompt": "What is 2+2?"})
         r = await worker.api_add_quiz_questions(req, make_env(), "q-1")
         assert r.status == 401
+
+    async def test_add_questions_rejects_invalid_order_before_writing(self):
+        req = json_request(
+            "/api/quizzes/q-1/questions",
+            {"questions": [
+                {"prompt": "What is 2+2?"},
+                {"prompt": "What is 3+3?", "display_order": "second"},
+            ]},
+            headers=_auth(_token()),
+        )
+        # The only allowed database operation is the quiz ownership lookup.
+        db = MockDB([make_stmt(first=MockRow(id="q-1", host_id="host-1"))])
+        db.prepare = Mock(wraps=db.prepare)
+        result = await worker.api_add_quiz_questions(req, make_env(db=db), "q-1")
+        assert result.status == 400
+        assert "display_order" in _parse(result)["error"]
+        db.prepare.assert_called_once()
 
     async def test_add_questions_quiz_not_found_returns_404(self):
         tok = _token(uid="host-1")
