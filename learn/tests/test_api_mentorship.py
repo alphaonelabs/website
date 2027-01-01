@@ -591,9 +591,24 @@ async def test_review_edit_and_delete_permissions(env):
     for method in ("PUT", "DELETE"):
         assert (await call(env, method, f"{base}/review", "ben", good))[0] == 404
         assert (await call(env, method, f"{base}/review", "mentor", good))[0] == 403
-    assert (await call(env, "PUT", f"{base}/review", "amy", good))[0] == 200
+    changed = {"rating": 2, "comment": "Changed"}
+    assert (await call(env, "PUT", f"{base}/review", "amy", changed))[0] == 200
+    review = (await call(env, "GET", "/api/mentors/mentor/reviews"))[1]["data"]["reviews"][0]
+    assert (review["rating"], review["review"], review["edited"]) == (2, "Changed", True)
     assert (await call(env, "DELETE", f"{base}/review", "amy"))[0] == 200
     assert (await call(env, "DELETE", f"{base}/review", "amy"))[0] == 404
     env.DB.db.execute("UPDATE users SET password_hash='deleted:x' WHERE id='amy'")
     assert env.DB.db.execute(
         "SELECT COUNT(*) FROM mentorship_learner_feedback").fetchone()[0] == 0
+
+async def test_booking_fails_if_start_passes_before_insert(env, monkeypatch):
+    import mentorship
+    await make_mentor(env)
+
+    async def stale_offer(*args):
+        return {1000: 60}  # already in the past for the database clock
+
+    monkeypatch.setattr(mentorship, "offered", stale_offer)
+    monkeypatch.setattr(mentorship, "time", SimpleNamespace(time=lambda: 0))
+    assert (await book(env, "amy", 1000))[0] == 409
+    assert count(env, "mentorship_bookings") == 0

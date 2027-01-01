@@ -325,10 +325,11 @@ async def book(w, env, uid, body):
         " (id,mentor_id,learner_id,start_ts,end_ts,topic,objectives,price_cents)"
         f" SELECT ?,?,?,?,?,?,?,? WHERE NOT EXISTS ({OVERLAP} AND {HOLDS}"
         " AND (x.mentor_id IN (?,?) OR x.learner_id IN (?,?)))"
-        f" AND {LIVE} AND {LIVE} RETURNING id",
+        f" AND {LIVE} AND {LIVE}"
+        " AND ?>CAST(strftime('%s','now') AS INTEGER) RETURNING id",
         bid, mentor.user_id, uid, start, end, await enc(w, env, topic),
         await enc(w, env, goals), price, end, start, int(time.time()),
-        mentor.user_id, uid, mentor.user_id, uid, uid, mentor.user_id
+        mentor.user_id, uid, mentor.user_id, uid, uid, mentor.user_id,start
     )
 
     if not row:
