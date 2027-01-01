@@ -6665,6 +6665,79 @@ async def api_complete_checkout(req, env):
         return err(str(exc), 500)
 
 
+def _stripe_signature_valid(payload: str, header: str, secret: str, tolerance: int = 300) -> bool:
+    """Check a Stripe-Signature header: https://docs.stripe.com/webhooks#verify-manually"""
+    timestamp = ""
+    signatures = []
+    for part in header.split(","):
+        key, _, value = part.strip().partition("=")
+        if key == "t":
+            timestamp = value
+        elif key == "v1":
+            signatures.append(value)
+    if not re.fullmatch(r"[0-9]{1,12}", timestamp) or abs(time.time() - int(timestamp)) > tolerance:
+        return False
+    expected = _hmac.new(secret.encode(), f"{timestamp}.{payload}".encode(), hashlib.sha256).hexdigest()
+    # Stripe sends one v1 signature per active secret while a secret is being rotated.
+    return any(_hmac.compare_digest(expected.encode(), s.encode()) for s in signatures)
+
+
+async def api_stripe_webhook(req, env):
+    """POST /api/stripe/webhook: enroll signed-in buyers who never return to the success page.
+
+    Safe to run more than once, and alongside api_complete_checkout.
+    """
+    secret = getattr(env, "STRIPE_WEBHOOK_SECRET", "") or ""
+    if not secret:
+        return err("Stripe webhook is not configured", 503)
+    payload = await req.text()
+    if not _stripe_signature_valid(payload, req.headers.get("Stripe-Signature") or "", secret):
+        return err("Invalid signature", 400)
+
+    try:
+        event = json.loads(payload)
+        session = event["data"]["object"]
+        metadata = session.get("metadata") or {}
+        # Delayed payment methods complete as "unpaid" and send async_payment_succeeded later.
+        if (
+            event.get("type") not in ("checkout.session.completed", "checkout.session.async_payment_succeeded")
+            or session.get("payment_status") != "paid"
+            or metadata.get("owner_kind") != "user"
+        ):
+            return ok(None, "Ignored")
+
+        session_id, user_id, cart_id = session["id"], metadata["user_id"], metadata["cart_id"]
+        line_items = await _stripe_get_request(
+            env,
+            "/checkout/sessions/" + quote(session_id, safe="") + "/line_items?limit=100&expand[]=data.price.product",
+        )
+        activity_ids = [li["price"]["product"]["metadata"]["activity_id"] for li in line_items.get("data") or []]
+        free = await env.DB.prepare(
+            "SELECT activity_id FROM activity_cart_items WHERE cart_id=? AND unit_price_cents<=0"
+        ).bind(cart_id).all()
+        activity_ids += [row.activity_id for row in free.results or []]
+
+        statements = [
+            env.DB.prepare(
+                "INSERT OR IGNORE INTO enrollments (id,activity_id,user_id,role,status) VALUES (?,?,?,?,?)"
+            ).bind(new_id(), activity_id, user_id, "participant", "active")
+            for activity_id in activity_ids
+        ]
+        statements.append(env.DB.prepare(
+            "UPDATE activity_carts SET status='checked_out', updated_at=datetime('now')"
+            " WHERE id=? AND user_id=? AND owner_kind='user'"
+        ).bind(cart_id, user_id))
+        statements.append(env.DB.prepare(
+            "UPDATE activity_checkout_sessions SET status='paid', completed_at=datetime('now'), amount_total=?"
+            " WHERE stripe_session_id=? AND user_id=? AND owner_kind='user' AND status<>'paid'"
+        ).bind(int(session.get("amount_total") or 0), session_id, user_id))
+        await env.DB.batch(statements)
+        return ok(None, "Checkout fulfilled")
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_stripe_webhook")
+        return err("Could not fulfill checkout", 500)  # Stripe retries failed deliveries
+
+
 async def api_list_learning_intents(req, env):
     parsed = urlparse(req.url)
     params = parse_qs(parsed.query)
@@ -10289,6 +10362,8 @@ async def _dispatch(request, env):
             return await api_create_checkout(request, env)
         if path == "/api/checkout/complete" and method == "POST":
             return await api_complete_checkout(request, env)
+        if path == "/api/stripe/webhook" and method == "POST":
+            return await api_stripe_webhook(request, env)
         if path == "/api/intents" and method == "GET":
             return await api_list_learning_intents(request, env)
         if path == "/api/intents" and method == "POST":
