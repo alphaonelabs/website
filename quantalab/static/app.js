@@ -281,10 +281,10 @@ function drawPlaceholder(id) {
 function simPendulum() {
   const W = canvas.width, H = canvas.height;
   const pivotX = W / 2, pivotY = 60;
-  const bobR = 18;
+  const maxBobRadius = 18;
   const maxLength = state.experiment.parameters.find((param) => param.id === 'length').max;
   const edgePadding = 8;
-  const drawingRadius = Math.min(pivotX, H - pivotY) - bobR - edgePadding;
+  const drawingRadius = Math.min(pivotX, H - pivotY) - maxBobRadius - edgePadding;
   const pixelsPerMeter = Math.min(130, drawingRadius / maxLength);
   let angle, angularVel = 0, t = 0;
 
@@ -292,6 +292,9 @@ function simPendulum() {
     const L = state.params.length || 1.0;
     const g = state.params.gravity || 9.81;
     const initAngle = ((state.params.angle || 15) * Math.PI) / 180;
+    // Keep the bob below the bracket even at the highest point of a short swing.
+    const bobR = Math.min(maxBobRadius, L * pixelsPerMeter * Math.cos(initAngle) - 2);
+    const highlightScale = bobR / maxBobRadius;
 
     // Simple pendulum approximation (small angle)
     const omega = Math.sqrt(g / L);
@@ -318,7 +321,9 @@ function simPendulum() {
     ctx.stroke();
 
     // Bob
-    const grad = ctx.createRadialGradient(bobX - 4, bobY - 4, 2, bobX, bobY, bobR);
+    const grad = ctx.createRadialGradient(
+      bobX - 4 * highlightScale, bobY - 4 * highlightScale, 2 * highlightScale, bobX, bobY, bobR,
+    );
     grad.addColorStop(0, C.accentHi);
     grad.addColorStop(1, C.accentDeep);
     ctx.beginPath();
