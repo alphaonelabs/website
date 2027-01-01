@@ -100,17 +100,17 @@ class TestScheduledReminders:
         assert "s.status<>'cancelled'" in db.sql[0]
 
         # Run the real query against a database upgraded by the real migration.
-        migration = Path(__file__).parent.parent / "migrations" / "0017_session_changes.sql"
+        migration = Path(__file__).parent.parent / "migrations" / "0021_session_changes.sql"
         con = sqlite3.connect(":memory:")
         con.executescript("""
             CREATE TABLE users (id TEXT, email TEXT, username TEXT);
             CREATE TABLE activities (id TEXT, slug TEXT, title TEXT);
             CREATE TABLE enrollments (activity_id TEXT, user_id TEXT, status TEXT);
-            CREATE TABLE sessions (id TEXT, activity_id TEXT, title TEXT, start_time TEXT);
+            CREATE TABLE sessions (id TEXT, activity_id TEXT, title TEXT, start_time TEXT, end_time TEXT);
             INSERT INTO users VALUES ('user-1', '', '');
             INSERT INTO activities VALUES ('act-1', 'act', 'Activity');
             INSERT INTO enrollments VALUES ('act-1', 'user-1', 'active');
-            INSERT INTO sessions SELECT value, 'act-1', value, datetime('now', '+2 hours')
+            INSERT INTO sessions SELECT value, 'act-1', value, datetime('now', '+2 hours'), NULL
               FROM (SELECT 'scheduled' AS value UNION SELECT 'rescheduled' UNION SELECT 'cancelled');
         """)
         con.executescript(migration.read_text(encoding="utf-8"))

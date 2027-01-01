@@ -40,6 +40,7 @@ def _enc(val):
 def _session_row(**overrides):
     row = {
         "id": "ses-1",
+        "sequence": 3,
         "title": "Intro",
         "description": _enc("Welcome"),
         "start_time": "2030-01-01 10:00",
@@ -55,7 +56,7 @@ def _session_row(**overrides):
     return MockRow(**row)
 
 
-REMINDER_RESET = "DELETE FROM notifications WHERE type='session_reminder' AND related_id=?"
+REMINDER_RESET = "DELETE FROM notifications WHERE type='session_reminder' AND related_id=? AND changes()=1"
 
 
 def _session_env(row, changes=1):
@@ -257,7 +258,7 @@ class TestApiUpdateSession:
         env, _, update = _session_env(_session_row())
         r = await self._patch({"start_time": value}, env)
         assert r.status == 200
-        assert update.bind.call_args[0] == (value, "ses-1")
+        assert update.bind.call_args[0] == (value, "ses-1", 3)
 
     @pytest.mark.parametrize("payload", [
         {"end_time": "2030-01-01 09:00"},                                    # before the stored start
@@ -276,7 +277,7 @@ class TestApiUpdateSession:
         env, _, update = _session_env(_session_row())
         r = await self._patch({"start_time": "2030-01-02 10:00", "end_time": "2030-01-02 11:00"}, env)
         assert r.status == 200
-        assert update.bind.call_args[0] == ("2030-01-02 10:00", "2030-01-02 11:00", "ses-1")
+        assert update.bind.call_args[0] == ("2030-01-02 10:00", "2030-01-02 11:00", "ses-1", 3)
 
     async def test_empty_string_clears_a_time(self):
         env, db, update = _session_env(_session_row())
@@ -284,7 +285,7 @@ class TestApiUpdateSession:
         assert r.status == 200
         assert _parse(r)["data"] == {"id": "ses-1", "status": "rescheduled", "changed": ["end_time"]}
         assert "end_time=?" in db.sql[1]
-        assert update.bind.call_args[0] == ("", "ses-1")
+        assert update.bind.call_args[0] == ("", "ses-1", 3)
 
     @pytest.mark.parametrize("payload", [
         {"title": "Intro", "description": "Welcome", "location": "Room 1",
@@ -312,9 +313,9 @@ class TestApiUpdateSession:
         assert _parse(r)["data"] == {"id": "ses-1", "status": status, "changed": ["location"]}
         assert db.sql[1] == (
             "UPDATE sessions SET location=?, sequence=sequence+1, updated_at=datetime('now')"
-            " WHERE id=? AND status<>'cancelled'"
+            " WHERE id=? AND status<>'cancelled' AND sequence=?"
         )
-        assert update.bind.call_args[0] == (_enc("Room 2"), "ses-1")
+        assert update.bind.call_args[0] == (_enc("Room 2"), "ses-1", 3)
         update.bind.return_value.run.assert_awaited_once()
         assert sum("UPDATE" in sql for sql in db.sql) == 1
         assert REMINDER_RESET not in db.sql
@@ -324,7 +325,7 @@ class TestApiUpdateSession:
         r = await self._patch({"description": "Bring a laptop"}, env)
         assert r.status == 200
         assert "description=?" in db.sql[1]
-        assert update.bind.call_args[0] == (_enc("Bring a laptop"), "ses-1")
+        assert update.bind.call_args[0] == (_enc("Bring a laptop"), "ses-1", 3)
 
     async def test_time_change_sets_rescheduled(self):
         env, db, update = _session_env(_session_row())
@@ -336,9 +337,9 @@ class TestApiUpdateSession:
         assert db.sql[1] == (
             "UPDATE sessions SET title=?, start_time=?, status='rescheduled',"
             " sequence=sequence+1, updated_at=datetime('now')"
-            " WHERE id=? AND status<>'cancelled'"
+            " WHERE id=? AND status<>'cancelled' AND sequence=?"
         )
-        assert update.bind.call_args[0] == ("Intro 2", "2030-01-01 10:30", "ses-1")
+        assert update.bind.call_args[0] == ("Intro 2", "2030-01-01 10:30", "ses-1", 3)
         assert sum("UPDATE" in sql for sql in db.sql) == 1
         assert db.sql[2] == REMINDER_RESET
 
@@ -361,7 +362,7 @@ class TestApiUpdateSession:
         r = await worker._dispatch(self._req({"title": "New"}), env)
         assert r.status == 200
         assert db.sql[1].startswith("UPDATE sessions SET title=?")
-        assert update.bind.call_args[0] == ("New", "ses-1")
+        assert update.bind.call_args[0] == ("New", "ses-1", 3)
 
     @pytest.mark.parametrize("method,path", [
         ("PATCH", "/api/sessions/ses-1/other"),

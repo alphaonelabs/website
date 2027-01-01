@@ -239,6 +239,45 @@ class TestSessionChangeEmails:
 
 
 class TestSessionChangeReminders:
+    async def test_stale_edit_preserves_reminder(self, db, emails, monkeypatch):
+        await self._setup(db)
+        batch = db.batch
+
+        async def concurrent_edit(stmts):
+            db.con.execute("UPDATE sessions SET sequence=sequence+1")
+            return await batch(stmts)
+
+        monkeypatch.setattr(db, "batch", concurrent_edit)
+        assert (await _patch(db, {"start_time": self._soon(db, "+5 hours")})).status == 409
+        assert await self._remind(db) == 0
+
+    @pytest.mark.parametrize("cancel", [True, False])
+    async def test_schedule_changed_after_scan(self, db, emails, monkeypatch, cancel):
+        await self._setup(db)
+        prepare = db.prepare
+        moved = self._soon(db, "+4 hours")
+
+        def change_before_claim(sql):
+            if "INSERT INTO notifications" in sql:
+                db.con.execute("DELETE FROM notifications WHERE related_id='ses-1'")
+                if cancel:
+                    db.con.execute("UPDATE sessions SET status='cancelled'")
+                else:
+                    db.con.execute("UPDATE sessions SET start_time=?", (moved,))
+            return prepare(sql)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(db, "prepare", change_before_claim)
+            assert await self._remind(db) == 0
+        assert await self._remind(db) == (0 if cancel else 1)
+
+    async def test_equivalent_utc_times_keep_reminders(self, db, emails):
+        await self._setup(db)
+        start = db.rows("SELECT start_time FROM sessions")[0][0]
+        assert (await _patch(db, {"start_time": start.replace(" ", "T") + "Z"})).status == 200
+        assert db.rows("SELECT sequence FROM sessions")[0][0] == 0
+        assert await self._remind(db) == 0
+
     def _soon(self, db, offset):
         return db.rows("SELECT strftime('%Y-%m-%d %H:%M', 'now', ?)", offset)[0][0]
 

@@ -485,6 +485,8 @@
 
   function activeSessions(data) {
     return data.sessions.filter(s => s.status !== 'cancelled');
+  }
+
   async function downloadActivityIcs(button, url, slug) {
     if (button.getAttribute('aria-disabled') === 'true') return;
     const error = document.getElementById('export-ics-error');
@@ -511,7 +513,6 @@
   }
 
   function renderSessions(data) {
-    const activity = data.activity;
     const active = activeSessions(data);
     const sessCard = document.getElementById('sessions-card');
     const ul = document.getElementById('sessions-list');
@@ -522,7 +523,6 @@
     }
     sessCard.classList.remove('hidden');
 
-    const icsUrl = `/api/activities/${encodeURIComponent(activity.slug || activity.id)}/calendar.ics` + (token ? `?token=${encodeURIComponent(token)}` : '');
     const activityRef = data.activity.slug || data.activity.id;
     const icsUrl = `/api/activities/${encodeURIComponent(activityRef)}/calendar.ics`;
     const icsBtn = document.getElementById('btn-export-ics');
@@ -536,15 +536,10 @@
     }
 
     const firstSession = active[0];
-    const gcalBtn = document.getElementById('btn-google-calendar');
-    gcalBtn.classList.toggle('hidden', !firstSession);
-    if (firstSession) {
-      const gcalTitle = `${activity.title || 'Activity'} - ${firstSession.title || 'Session'}`;
-      const gcalDetails = `${activity.description ? activity.description.slice(0, 300) : ''}\n\nView on Alpha One Labs: ${window.location.origin}/activity/${encodeURIComponent(activity.slug || activity.id)}`;
-    const firstSession = data.sessions[0];
     const { title, description } = data.activity;
     const activityUrl = `${window.location.origin}/activity/${encodeURIComponent(activityRef)}`;
     const gcalBtn = document.getElementById('btn-google-calendar');
+    gcalBtn?.classList.toggle('hidden', !firstSession);
     if (gcalBtn && firstSession) {
       const gcalTitle = `${title || 'Activity'} - ${firstSession.title || 'Session'}`;
       const gcalDetails = `${description ? description.slice(0, 300) : ''}\n\nView on Alpha One Labs: ${activityUrl}`;
@@ -556,11 +551,6 @@
       const locked = !data.is_enrolled && !data.is_host;
       const cancelled = s.status === 'cancelled';
       const sessionGcalUrl = s.start_time && !cancelled ? formatGoogleCalendarUrl(
-        `${activity.title || 'Activity'} - ${s.title || 'Session'}`,
-        s.start_time,
-        s.end_time,
-        `${s.description || (activity.description ? activity.description.slice(0, 200) : '')}\n\n${window.location.origin}/activity/${encodeURIComponent(activity.slug || activity.id)}`,
-      const sessionGcalUrl = s.start_time ? formatGoogleCalendarUrl(
         `${title || 'Activity'} - ${s.title || 'Session'}`,
         s.start_time,
         s.end_time,
@@ -606,8 +596,8 @@
 
   // "2030-01-31 18:30Z" -> value for a datetime-local input, plus the offset the input cannot hold.
   function splitSessionTime(value) {
-    const match = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?)(?:\.\d+)?(Z|[+-]\d{2}:\d{2})?$/.exec(value || '');
-    return match ? { local: match[1] + 'T' + match[2], offset: match[3] || '' } : { local: '', offset: '' };
+    const match = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?)(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?$/.exec(value || '');
+    return match ? { local: match[1] + 'T' + match[2], offset: (match[3] || '').replace(/^([+-]\d{2})(\d{2})$/, '$1:$2') } : { local: '', offset: '' };
   }
 
   function showDialogError(dialog, message) {
@@ -666,11 +656,7 @@
       const body = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(body.error || 'Could not save the session. Please try again.');
       dialog.close();
-      await loadActivityDetail();
-      const status = document.getElementById('sessions-status');
-      status.textContent = doneMessage;
-      status.classList.add('pt-4');
-      status.focus();
+      await refreshSessions(doneMessage);
     } catch (err) {
       if (!dialog.open) dialog.showModal(); // Chrome lets a second Escape close it while saving
       showDialogError(dialog, err instanceof TypeError ? 'Could not reach the server. Please try again.' : err.message);
@@ -1011,6 +997,34 @@
     }
   }
 
+  async function fetchActivityDetail(ref) {
+    const headers = token ? { Authorization: 'Bearer ' + token } : {};
+    const res = await fetch('/api/activities/' + encodeURIComponent(ref), { headers, cache: 'no-store' });
+    const body = await res.json();
+    if (!res.ok) throw new Error(body.error || 'Activity not found');
+    const data = normalizeActivityDetailPayload(body);
+    if (!data) throw new Error('Invalid activity data');
+    return data;
+  }
+
+  async function refreshSessions(doneMessage) {
+    const status = document.getElementById('sessions-status');
+    status.textContent = doneMessage;
+    status.classList.add('pt-4');
+    try {
+      renderActivity(await fetchActivityDetail(activityRefFromLocation()));
+    } catch {
+      status.append(' Could not refresh the schedule. Displayed times may be outdated. ');
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.className = 'a1-btn a1-btn--sm';
+      retry.textContent = 'Retry refresh';
+      retry.onclick = () => refreshSessions(doneMessage);
+      status.append(retry);
+    }
+    status.focus();
+  }
+
   async function loadActivityDetail() {
     const ref = activityRefFromLocation();
     if (!ref) {
@@ -1019,15 +1033,8 @@
     }
     try {
       const embedded = readServerActivityDetail(ref);
-      let data = embedded ? normalizeActivityDetailPayload(embedded) : null;
-      if (!data) {
-        const headers = token ? { Authorization: 'Bearer ' + token } : {};
-        const res = await fetch('/api/activities/' + encodeURIComponent(ref), { headers });
-        const body = await res.json();
-        if (!res.ok) throw new Error(body.error || 'Activity not found');
-        data = normalizeActivityDetailPayload(body);
-      }
-      renderActivity(data);
+      const data = embedded ? normalizeActivityDetailPayload(embedded) : null;
+      renderActivity(data || await fetchActivityDetail(ref));
     } catch (err) {
       document.getElementById('activity-shell').classList.add('hidden');
       document.getElementById('not-found').classList.remove('hidden');

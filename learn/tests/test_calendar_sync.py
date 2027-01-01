@@ -412,9 +412,9 @@ class TestChangedSessionsInCalendars:
         env = make_env(db=db, enc_key=SECRET, jwt_secret=JWT)
         token = _make_user_token(uid=uid)
         activity = await worker.api_activity_calendar_ics("python", MockRequest(
-            url=f"http://localhost/api/activities/python/calendar.ics?token={token}"), env)
+            url="http://localhost/api/activities/python/calendar.ics", headers={"Authorization": f"Bearer {token}"}), env)
         feed = await worker.api_user_calendar_ics(MockRequest(
-            url=f"http://localhost/api/calendar/user.ics?token={token}"), env)
+            url="http://localhost/api/calendar/user.ics", headers={"Authorization": f"Bearer {token}"}), env)
         assert (activity.status, feed.status) == (200, 200)
         return _events(activity.body), _events(feed.body)
 
@@ -466,7 +466,10 @@ class TestChangedSessionsInCalendars:
             "LOCATION:Room 1", "URL:https://example.com/a", "STATUS:CONFIRMED", "SEQUENCE:0", "END:VEVENT",
             "END:VCALENDAR", "",
         ])
-# 5. Calendar Feed Token Tests (real SQL on in-memory SQLite)
+
+
+# ===========================================================================
+# 6. Calendar Feed Token Tests (real SQL on in-memory SQLite)
 # ===========================================================================
 
 FEED = "/api/calendar/feed"
