@@ -1,7 +1,7 @@
 import datetime as dt
 import re
 import time
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, quote
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 LIVE = "EXISTS (SELECT 1 FROM users WHERE id=? AND password_hash NOT LIKE 'deleted:%')"
@@ -212,6 +212,8 @@ async def apply(w, env, uid, body):
 async def update_profile(w, env, uid, body):
     await approved(env, uid)
     values = await fields(w, env, body)
+    if 0 < integer(body, "price_cents", 0, 100000) < 50:
+        raise Bad("Paid sessions must cost at least $0.50")
     await run(env, "UPDATE mentor_profiles SET bio=?,expertise=?,skills=?,years=?,links=?,"
                    "languages=?,price_cents=? WHERE user_id=?",
               *values, languages(body), integer(body, "price_cents", 0, 100000), uid)
@@ -269,12 +271,12 @@ async def book(w, env, uid, body):
         # One statement, so the slot and both accounts are checked at write time.
     row = await one(env,
         "INSERT INTO mentorship_bookings"
-        " (id,mentor_id,learner_id,start_ts,end_ts,topic,objectives,price_cents)"
-        f" SELECT ?,?,?,?,?,?,?,? WHERE NOT EXISTS ({OVERLAP} AND {HOLDS}"
+        " (id,mentor_id,learner_id,start_ts,end_ts,topic,objectives,price_cents,payment_status)"
+        f" SELECT ?,?,?,?,?,?,?,?,? WHERE NOT EXISTS ({OVERLAP} AND {HOLDS}"
         " AND (x.mentor_id IN (?,?) OR x.learner_id IN (?,?)))"
         f" AND {LIVE} AND {LIVE} RETURNING id",
         bid, mentor.user_id, uid, start, end, await enc(w, env, topic),
-        await enc(w, env, goals), price, end, start, int(time.time()),
+        await enc(w, env, goals), price, "unpaid" if price else "none", end, start, int(time.time()),
         mentor.user_id, uid, mentor.user_id, uid, uid, mentor.user_id)
     if not row:
         await require_live(env, uid)
@@ -293,19 +295,130 @@ async def view(w, env, b, uid):
     status = b.status
     if status == "pending" and b.start_ts <= time.time():
         status = "expired"
+    if status == "confirmed" and b.payment_status == "unpaid" and b.start_ts <= time.time():
+        status = "expired"
     out = {"id": b.id, "role": "mentor" if uid == b.mentor_id else "learner",
            "other_name": await dec(w, env, other.name), "status": status,
            "start_ts": b.start_ts, "end_ts": b.end_ts, "reviewed": bool(reviewed),
            "topic": await dec(w, env, b.topic), "objectives": await dec(w, env, b.objectives),
            "meeting_link": ""}
     out["price_cents"] = b.price_cents
-    if s and b.status in ("confirmed", "completed"):
+    out["payment_status"] = b.payment_status
+    # Learners get the meeting link once they have paid.
+    if s and b.status in ("confirmed", "completed") and (
+            uid == b.mentor_id or b.payment_status != "unpaid"):
         out["meeting_link"] = await dec(w, env, s.meeting_link)
     if uid == b.mentor_id:
         out["private_notes"] = await dec(w, env, s.private_notes) if s else ""
     return out
 
-async def act(w, env, uid, b, action, body):
+
+
+async def pay(w, req, env, uid, b):
+    """Return a Stripe checkout for an accepted booking, reusing one that is still open."""
+    if uid != b.learner_id:
+        raise Bad("Only the learner can pay", 403)
+    if b.payment_status != "unpaid" or b.status != "confirmed" or b.start_ts <= time.time():
+        raise Bad("There is nothing to pay for this booking now", 409)
+    try:
+        if b.stripe_session_id:
+            old = await stripe_session(w, env, b.stripe_session_id)
+            if old.get("payment_status") == "paid":
+                await settle(w, env, old)
+                return {"paid": True}
+            if old.get("status") == "open":
+                return {"checkout_url": old["url"]}
+        url = urlparse(req.url)
+        page = f"{url.scheme}://{url.netloc}/mentorship"
+        new = await w._stripe_form_request(env, "/checkout/sessions", {
+            "mode": "payment",
+            # Cards settle at once, so a booking is never left waiting on a slow payment.
+            "payment_method_types[0]": "card",
+            "expires_at": int(time.time()) + 31 * 60,  # Stripe's minimum is 30 minutes
+            "success_url": f"{page}?paid={b.id}",
+            "cancel_url": page,
+            "client_reference_id": uid,
+            "metadata[kind]": "mentorship",
+            "metadata[booking_id]": b.id,
+            "line_items[0][quantity]": 1,
+            "line_items[0][price_data][currency]": "usd",
+            "line_items[0][price_data][unit_amount]": b.price_cents,
+            "line_items[0][price_data][product_data][name]": "Mentorship session",
+        })
+        # Only the recorded checkout is ever shown, so two clicks cannot pay twice.
+        if await one(env, "UPDATE mentorship_bookings SET stripe_session_id=? WHERE id=?"
+                          " AND stripe_session_id=? AND status='confirmed'"
+                          " AND payment_status='unpaid' RETURNING id",
+                     new["id"], b.id, b.stripe_session_id):
+            return {"checkout_url": new["url"]}
+    except Exception as exc:
+        await w.capture_exception(exc, req, env, "mentorship.pay")
+        raise Bad("Could not open the payment page. Please try again.", 502)
+    raise Bad("The booking changed, please refresh", 409)
+
+
+async def stripe_session(w, env, session_id):
+    return await w._stripe_get_request(env, "/checkout/sessions/" + quote(session_id, safe=""))
+
+
+async def settle(w, env, session):
+    """Record a paid checkout. Safe to repeat; called by the success page and the webhook."""
+    if session.get("payment_status") != "paid":
+        return
+    bid = session["metadata"]["booking_id"]
+    row = await one(env, "UPDATE mentorship_bookings SET payment_status='paid',payment_intent=?"
+                         " WHERE id=? AND stripe_session_id=? AND payment_status='unpaid' RETURNING *",
+                    session["payment_intent"], bid, session["id"])
+    if row and row.status == "confirmed":
+        await notify(w, env, row.mentor_id, "Session paid",
+                     "A learner paid for their mentorship session.", bid)
+    b = row or await one(env, "SELECT * FROM mentorship_bookings WHERE id=?", bid)
+    if not b or b.stripe_session_id != session["id"]:
+        raise RuntimeError("Paid mentorship checkout does not match its booking")
+    if b.status == "cancelled" and b.payment_status == "paid":
+        await refund(w, env, b)  # cancelled while the learner was paying
+
+
+async def refund(w, env, b):
+    try:
+        await w._stripe_form_request(env, "/refunds", {"payment_intent": b.payment_intent})
+    except RuntimeError as exc:
+        if "already been refunded" not in str(exc):
+            raise
+    if await one(env, "UPDATE mentorship_bookings SET payment_status='refunded'"
+                      " WHERE id=? AND payment_status='paid' RETURNING id", b.id):
+        await notify(w, env, b.learner_id, "Session refunded",
+                     "Your payment for a cancelled mentorship session was refunded.", b.id)
+
+
+async def unwind(w, env, b):
+    """Give back the money for a cancelled booking, or stop an open checkout."""
+    if b.payment_status == "paid":
+        await refund(w, env, b)
+    elif b.payment_status == "unpaid" and b.stripe_session_id:
+        try:
+            await w._stripe_form_request(
+                env, f"/checkout/sessions/{quote(b.stripe_session_id, safe='')}/expire", {})
+        except RuntimeError:  # already paid or already expired
+            await settle(w, env, await stripe_session(w, env, b.stripe_session_id))
+
+
+async def release(w, req, env, uid):
+    """Cancel a departing user's bookings and refund sessions that have not started."""
+    now = int(time.time())
+    rows = await many(env, "UPDATE mentorship_bookings SET status="
+                           "CASE WHEN payment_status='paid' AND start_ts<=? THEN 'completed' ELSE 'cancelled' END"
+                           " WHERE (mentor_id=? OR learner_id=?)"
+                           " AND status IN ('pending','confirmed') RETURNING *", now, uid, uid)
+    for b in rows:
+        if b.status == "cancelled":
+            try:
+                await unwind(w, env, b)
+            except Exception as exc:
+                await w.capture_exception(exc, req, env, "mentorship.release")
+
+
+async def act(w, req, env, uid, b, action, body):
     mentor, now = uid == b.mentor_id, int(time.time())
     if action in ("accept", "reject", "complete", "session") and not mentor:
         raise Bad("Only the mentor can do this", 403)
@@ -351,6 +464,19 @@ async def act(w, env, uid, b, action, body):
             raise Bad("Already reviewed", 409)
         return
 
+    if action == "verify":
+        if b.payment_status == "unpaid" and b.stripe_session_id:
+            await settle(w, env, await stripe_session(w, env, b.stripe_session_id))
+        return
+
+    if action == "refund":  # retry after a failed refund
+        if b.status != "cancelled" or b.payment_status != "paid":
+            raise Bad("There is nothing to refund", 409)
+        return await give_back(w, req, env, b)
+
+    if action == "complete" and b.payment_status == "unpaid":
+        raise Bad("The learner has not paid for this session", 409)
+
     # action: (allowed current statuses, new status)
     rules = {"accept": (("pending",), "confirmed"), "reject": (("pending",), "rejected"),
              "cancel": (("confirmed",) if mentor else ("pending", "confirmed"), "cancelled"),
@@ -372,10 +498,27 @@ async def act(w, env, uid, b, action, body):
                 " AND (x.mentor_id IN (?,?) OR x.learner_id IN (?,?)))")
         args += [b.end_ts, b.start_ts, b.id, b.mentor_id, b.learner_id,
                  b.mentor_id, b.learner_id]
-    if not await one(env, sql + " RETURNING id", *args):
+    row = await one(env, sql + " RETURNING *", *args)
+    if not row:
         raise Bad("The booking changed, please refresh", 409)
+    pay_note = " Pay on your mentorship page to get the meeting link." \
+        if action == "accept" and row.payment_status == "unpaid" else ""
     await notify(w, env, b.learner_id if mentor else b.mentor_id, f"Booking {new}",
-                 f"Your mentorship booking is now {new}.", b.id)
+                 f"Your mentorship booking is now {new}.{pay_note}", b.id)
+    if action == "cancel":
+        await give_back(w, req, env, row)
+
+
+async def give_back(w, req, env, b):
+    try:
+        await unwind(w, env, b)
+    except Exception as exc:
+        await w.capture_exception(exc, req, env, "mentorship.refund")
+        if b.payment_status != "paid":
+            return  # no money taken yet; the webhook refunds a late payment
+        raise Bad("The booking is cancelled, but the refund did not go through."
+                  " Use Retry refund on the booking.", 502)
+
 
 async def route(w, req, env, path, method):
     body = {}
@@ -475,7 +618,7 @@ async def route(w, req, env, path, method):
                                    " OR learner_id=? ORDER BY start_ts DESC LIMIT 100", uid, uid)
             return w.ok([await view(w, env, b, uid) for b in rows])
     m = re.fullmatch(r"/api/mentorship/bookings/([\w-]+)"
-                     r"(?:/(accept|reject|cancel|complete|session|review))?", path)
+                     r"(?:/(accept|reject|cancel|complete|session|review|pay|verify|refund))?", path)
     if m:
         b = await one(env, "SELECT * FROM mentorship_bookings WHERE id=?"
                            " AND (mentor_id=? OR learner_id=?)", m[1], uid, uid)
@@ -484,7 +627,9 @@ async def route(w, req, env, path, method):
         if not m[2] and method == "GET":
             return w.ok(await view(w, env, b, uid))
         if m[2] and method == ("PATCH" if m[2] == "session" else "POST"):
-            await act(w, env, uid, b, m[2], body)
+            if m[2] == "pay":
+                return w.ok(await pay(w, req, env, uid, b))
+            await act(w, req, env, uid, b, m[2], body)
             return w.ok(msg="Saved")
     raise Bad("Not found", 404)
 

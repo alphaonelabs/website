@@ -6,11 +6,18 @@ Tests for Calendar Sync (.ics Export & iCal Subscription Feed):
   * _generate_vcalendar()
   * api_activity_calendar_ics()
   * api_user_calendar_ics()
+  * api_get_calendar_feed() / api_reset_calendar_feed()
   * _dispatch routing for calendar endpoints
 """
 
 import base64
 import datetime
+import json
+import sqlite3
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import parse_qs, urlparse
+
 import pytest
 from tests.helpers import load_worker, MockRequest, MockRow, MockDB, make_env, make_stmt
 
@@ -210,7 +217,8 @@ class TestActivityCalendarIcs:
         env = make_env(db=db, enc_key=SECRET, jwt_secret=JWT)
         req = MockRequest(
             method="GET",
-            url=f"http://localhost/api/activities/python-workshop/calendar.ics?token={user_tok}",
+            url="http://localhost/api/activities/python-workshop/calendar.ics",
+            headers={"Authorization": f"Bearer {user_tok}"},
         )
         resp = await worker.api_activity_calendar_ics("python-workshop", req, env)
 
@@ -263,7 +271,6 @@ class TestUserCalendarFeed:
         assert resp.status == 401
 
     async def test_authorized_enrolled_schedule_query_param(self):
-        user_tok = _make_user_token(uid="student-42")
         rows = [
             MockRow(
                 session_id="ses-1",
@@ -294,9 +301,12 @@ class TestUserCalendarFeed:
                 user_role="host",
             ),
         ]
-        db = MockDB([make_stmt(all_results=rows)])
+        db = MockDB([
+            make_stmt(first=MockRow(user_id="student-42")),  # feed token lookup
+            make_stmt(all_results=rows),
+        ])
         env = make_env(db=db, enc_key=SECRET, jwt_secret=JWT)
-        req = MockRequest(method="GET", url=f"http://localhost/api/calendar/user.ics?token={user_tok}")
+        req = MockRequest(method="GET", url="http://localhost/api/calendar/user.ics?token=feed-token")
         resp = await worker.api_user_calendar_ics(req, env)
 
         assert resp.status == 200
@@ -352,10 +362,12 @@ class TestCalendarDispatcherRouting:
         assert "BEGIN:VCALENDAR" in resp.body
 
     async def test_route_user_calendar_ics(self):
-        user_tok = _make_user_token()
-        db = MockDB([make_stmt(all_results=[])])
+        db = MockDB([
+            make_stmt(first=MockRow(user_id="user-1")),  # feed token lookup
+            make_stmt(all_results=[]),
+        ])
         env = make_env(db=db, enc_key=SECRET, jwt_secret=JWT)
-        req = MockRequest(method="GET", url=f"http://localhost/api/calendar/user.ics?token={user_tok}")
+        req = MockRequest(method="GET", url="http://localhost/api/calendar/user.ics?token=feed-token")
         resp = await worker._dispatch(req, env)
         assert resp.status == 200
         assert "text/calendar" in resp.headers.get("Content-Type", "")
@@ -366,3 +378,291 @@ class TestCalendarDispatcherRouting:
         resp = await worker._dispatch(req, env)
         assert resp.status == 204
         assert "Access-Control-Allow-Origin" in resp.headers
+
+
+# ===========================================================================
+# 5. Calendar Feed Token Tests (real SQL on in-memory SQLite)
+# ===========================================================================
+
+FEED = "/api/calendar/feed"
+RESET = "/api/calendar/feed/reset"
+USER_ICS = "/api/calendar/user.ics"
+ACTIVITY_ICS = "/api/activities/python-101/calendar.ics"
+MIGRATIONS = Path(__file__).parent.parent / "migrations"
+
+
+class SqliteStatement:
+    """D1 prepared statement backed by sqlite3."""
+
+    def __init__(self, conn, sql, params=()):
+        self._conn = conn
+        self._sql = sql
+        self._params = params
+
+    def bind(self, *params):
+        return SqliteStatement(self._conn, self._sql, params)
+
+    def _rows(self):
+        cur = self._conn.execute(self._sql, self._params)
+        names = [col[0] for col in cur.description or []]
+        return [MockRow(**dict(zip(names, row))) for row in cur.fetchall()]
+
+    async def run(self):
+        self._rows()
+
+    async def first(self):
+        rows = self._rows()
+        return rows[0] if rows else None
+
+    async def all(self):
+        return SimpleNamespace(results=self._rows())
+
+
+class SqliteD1:
+    """Small D1 adapter: unlike MockDB it runs the SQL, with foreign keys on as in D1."""
+
+    def __init__(self):
+        self.conn = sqlite3.connect(":memory:", isolation_level=None)
+        self.conn.execute("PRAGMA foreign_keys = ON")
+
+    def prepare(self, sql):
+        return SqliteStatement(self.conn, sql)
+
+
+@pytest.fixture
+async def feed_env():
+    """Env with two students, each enrolled in one activity that has one session."""
+    db = SqliteD1()
+    env = make_env(db=db, enc_key=SECRET, jwt_secret=JWT)
+    await worker.init_db(env)
+    for uid in ("host-1", "user-a", "user-b"):
+        db.conn.execute(
+            "INSERT INTO users (id, username_hash, email_hash, name, username, email, password_hash, role)"
+            " VALUES (?, ?, ?, ?, ?, ?, 'x', ?)",
+            (uid, f"u-{uid}", f"e-{uid}", _enc(uid), _enc(uid), _enc(uid), _enc("member")),
+        )
+    for uid, slug, title in (("user-a", "python-101", "Alpha Session"), ("user-b", "rust-101", "Bravo Session")):
+        db.conn.execute(
+            "INSERT INTO activities (id, title, host_id, slug) VALUES (?, ?, 'host-1', ?)",
+            (f"act-{uid}", slug, slug),
+        )
+        db.conn.execute(
+            "INSERT INTO sessions (id, activity_id, title, start_time, end_time, location)"
+            " VALUES (?, ?, ?, '2026-10-20 18:00:00', '2026-10-20 19:00:00', ?)",
+            (f"ses-{uid}", f"act-{uid}", title, _enc(f"Room {uid}")),
+        )
+        db.conn.execute(
+            "INSERT INTO enrollments (id, activity_id, user_id) VALUES (?, ?, ?)",
+            (f"enr-{uid}", f"act-{uid}", uid),
+        )
+    return env
+
+
+async def _call(env, method, url, bearer=None, body=None):
+    """Send a request through _dispatch; url may be a path or an absolute feed URL."""
+    if url.startswith("/"):
+        url = f"http://localhost{url}"
+    headers = {"Authorization": f"Bearer {bearer}"} if bearer else {}
+    return await worker._dispatch(MockRequest(method=method, url=url, headers=headers, body=body), env)
+
+
+async def _feed_url(env, uid, method="GET", path=FEED):
+    resp = await _call(env, method, path, bearer=_make_user_token(uid=uid))
+    assert resp.status == 200
+    return resp.json()["feed_url"]
+
+
+def _token_of(feed_url):
+    return parse_qs(urlparse(feed_url).query)["token"][0]
+
+
+def _token_rows(env):
+    return env.DB.conn.execute("SELECT * FROM calendar_feed_tokens ORDER BY user_id").fetchall()
+
+
+class TestCalendarFeedToken:
+    async def test_get_creates_token_once(self, feed_env):
+        assert _token_rows(feed_env) == []
+        first = await _feed_url(feed_env, "user-a")
+        assert first.startswith("http://localhost/api/calendar/user.ics?token=")
+        assert await _feed_url(feed_env, "user-a") == first
+        assert len(_token_rows(feed_env)) == 1
+
+    async def test_token_is_not_stored_in_plaintext(self, feed_env):
+        token = _token_of(await _feed_url(feed_env, "user-a"))
+        dump = "\n".join(feed_env.DB.conn.iterdump())
+        assert worker.hash_token(token) in dump
+        assert token not in dump
+
+    async def test_feed_url_returns_sessions(self, feed_env):
+        resp = await _call(feed_env, "GET", await _feed_url(feed_env, "user-a"))
+        assert resp.status == 200
+        assert "text/calendar" in resp.headers["Content-Type"]
+        assert "Alpha Session" in resp.body
+        assert "LOCATION:Room user-a" in resp.body
+
+    async def test_feed_url_outlives_login_jwt(self, feed_env, monkeypatch):
+        login = _make_user_token(uid="user-a")
+        feed_url = await _feed_url(feed_env, "user-a")
+        later = worker.time.time() + worker.DEFAULT_JWT_TTL_SECONDS + 3600
+        monkeypatch.setattr(worker.time, "time", lambda: later)
+        assert (await _call(feed_env, "GET", USER_ICS, bearer=login)).status == 401
+        resp = await _call(feed_env, "GET", feed_url)
+        assert resp.status == 200
+        assert "Alpha Session" in resp.body
+
+    async def test_login_jwt_in_query_is_rejected(self, feed_env):
+        login = _make_user_token(uid="user-a")
+        assert (await _call(feed_env, "GET", USER_ICS, bearer=login)).status == 200
+        assert (await _call(feed_env, "GET", f"{USER_ICS}?token={login}")).status == 401
+
+    @pytest.mark.parametrize("bad", ["wrong", ""])
+    async def test_invalid_query_token_does_not_fall_back_to_header(self, feed_env, bad):
+        login = _make_user_token(uid="user-a")
+        resp = await _call(feed_env, "GET", f"{USER_ICS}?token={bad}", bearer=login)
+        assert resp.status == 401
+
+    async def test_feed_token_is_not_a_login(self, feed_env):
+        token = _token_of(await _feed_url(feed_env, "user-a"))
+        before = _token_rows(feed_env)
+        body = json.dumps({"confirmation": "DELETE"})
+        for method, path in (("GET", "/api/profile"), ("DELETE", "/api/profile"), ("GET", FEED), ("POST", RESET)):
+            resp = await _call(feed_env, method, path, bearer=token, body=body)
+            assert resp.status == 401, (method, path)
+        assert _token_rows(feed_env) == before
+
+    async def test_reset_revokes_old_url(self, feed_env):
+        old = await _feed_url(feed_env, "user-a")
+        new = await _feed_url(feed_env, "user-a", method="POST", path=RESET)
+        assert new != old
+        assert (await _call(feed_env, "GET", old)).status == 401
+        assert (await _call(feed_env, "GET", new)).status == 200
+        assert await _feed_url(feed_env, "user-a") == new
+
+    async def test_reset_without_existing_token(self, feed_env):
+        new = await _feed_url(feed_env, "user-a", method="POST", path=RESET)
+        assert (await _call(feed_env, "GET", new)).status == 200
+
+    async def test_feeds_are_isolated_between_users(self, feed_env):
+        url_a = await _feed_url(feed_env, "user-a")
+        url_b = await _feed_url(feed_env, "user-b")
+        body_a = (await _call(feed_env, "GET", url_a)).body
+        body_b = (await _call(feed_env, "GET", url_b)).body
+        assert "Alpha Session" in body_a and "Bravo Session" not in body_a
+        assert "Bravo Session" in body_b and "Alpha Session" not in body_b
+
+    async def test_losing_a_create_race_returns_the_stored_token(self, feed_env, monkeypatch):
+        original = worker._new_calendar_feed_token
+        raced = []
+
+        async def other_request_wins(enc):
+            mine = await original(enc)
+            if not raced:
+                raced.append(await original(enc))
+                feed_env.DB.conn.execute(
+                    "INSERT INTO calendar_feed_tokens (user_id, token_enc, token_hash) VALUES ('user-a', ?, ?)",
+                    raced[0][1:],
+                )
+            return mine
+
+        monkeypatch.setattr(worker, "_new_calendar_feed_token", other_request_wins)
+        assert _token_of(await _feed_url(feed_env, "user-a")) == raced[0][0]
+
+    @pytest.mark.parametrize("broken", ["v1:!!!", "v1:" + base64.b64encode(b"\xff" * 20).decode()])
+    async def test_unreadable_token_is_replaced(self, feed_env, broken):
+        old = await _feed_url(feed_env, "user-a")
+        feed_env.DB.conn.execute("UPDATE calendar_feed_tokens SET token_enc=?", (broken,))
+        new = await _feed_url(feed_env, "user-a")
+        assert new != old
+        assert (await _call(feed_env, "GET", old)).status == 401
+        assert (await _call(feed_env, "GET", new)).status == 200
+        assert await _feed_url(feed_env, "user-a") == new
+
+    @pytest.mark.parametrize("method,path", [("GET", FEED), ("POST", RESET)])
+    async def test_routes_require_login_and_are_not_cached(self, feed_env, method, path):
+        denied = await _call(feed_env, method, path)
+        assert denied.status == 401
+        assert denied.headers["Cache-Control"] == "no-store"
+        allowed = await _call(feed_env, method, path, bearer=_make_user_token(uid="user-a"))
+        assert allowed.status == 200
+        assert allowed.headers["Cache-Control"] == "no-store"
+        assert "Access-Control-Allow-Origin" in allowed.headers
+
+    @pytest.mark.parametrize("method,path", [("GET", FEED), ("POST", RESET)])
+    async def test_missing_table_is_created(self, feed_env, method, path):
+        feed_env.DB.conn.execute("DROP TABLE calendar_feed_tokens")
+        assert (await _call(feed_env, "GET", f"{USER_ICS}?token=anything")).status == 401
+        url = await _feed_url(feed_env, "user-a", method=method, path=path)
+        assert (await _call(feed_env, "GET", url)).status == 200
+
+    @pytest.mark.parametrize("method,path", [("GET", FEED), ("POST", RESET)])
+    async def test_other_failures_return_generic_500(self, feed_env, monkeypatch, method, path):
+        async def broken(_enc_key):
+            raise RuntimeError("internal detail")
+
+        monkeypatch.setattr(worker, "_new_calendar_feed_token", broken)
+        resp = await _call(feed_env, method, path, bearer=_make_user_token(uid="user-a"))
+        assert resp.status == 500
+        assert "internal detail" not in resp.body
+        assert resp.headers["Cache-Control"] == "no-store"
+
+    @pytest.mark.parametrize("method,path", [("GET", FEED), ("POST", RESET)])
+    async def test_inactive_account_cannot_get_feed(self, feed_env, method, path):
+        url = await _feed_url(feed_env, "user-a")
+        feed_env.DB.conn.execute("UPDATE users SET role='deleted' WHERE id='user-a'")
+        for uid in ("user-a", "missing"):
+            resp = await _call(feed_env, method, path, bearer=_make_user_token(uid=uid))
+            assert resp.status == 401
+        assert (await _call(feed_env, "GET", url)).status == 401
+
+    async def test_revocation_failure_stops_deletion(self, feed_env):
+        url = await _feed_url(feed_env, "user-a")
+        feed_env.DB.conn.execute(
+            "CREATE TRIGGER fail_revoke BEFORE DELETE ON calendar_feed_tokens "
+            "BEGIN SELECT RAISE(ABORT, 'failed'); END"
+        )
+        resp = await _call(
+            feed_env, "DELETE", "/api/profile",
+            bearer=_make_user_token(uid="user-a"), body=json.dumps({"confirmation": "DELETE"}),
+        )
+        assert resp.status == 500
+        assert (await _call(feed_env, "GET", url)).status == 200
+
+    async def test_account_deletion_revokes_feed(self, feed_env):
+        url = await _feed_url(feed_env, "user-a")
+        await _feed_url(feed_env, "user-b")
+        resp = await _call(
+            feed_env, "DELETE", "/api/profile",
+            bearer=_make_user_token(uid="user-a"), body=json.dumps({"confirmation": "DELETE"}),
+        )
+        assert resp.status == 200
+        assert [row[0] for row in _token_rows(feed_env)] == ["user-b"]
+        assert (await _call(feed_env, "GET", url)).status == 401
+
+
+class TestActivityCalendarAuth:
+    async def test_query_token_is_ignored(self, feed_env):
+        login = _make_user_token(uid="user-a")
+        resp = await _call(feed_env, "GET", f"{ACTIVITY_ICS}?token={login}")
+        assert resp.status == 200
+        assert "Join activity to unlock meeting location/link" in resp.body
+        assert "Room user-a" not in resp.body
+        assert resp.headers["Cache-Control"] == "public, max-age=60"
+        assert resp.headers["Vary"] == "Authorization"
+
+    async def test_header_unlocks_and_is_not_shared(self, feed_env):
+        resp = await _call(feed_env, "GET", ACTIVITY_ICS, bearer=_make_user_token(uid="user-a"))
+        assert resp.status == 200
+        assert "LOCATION:Room user-a" in resp.body
+        assert resp.headers["Cache-Control"] == "private, no-store"
+        assert resp.headers["Vary"] == "Authorization"
+
+
+def test_calendar_feed_migration_runs_twice():
+    sql = next(MIGRATIONS.glob("*_calendar_feed_tokens.sql")).read_text()
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE users (id TEXT PRIMARY KEY)")
+    conn.executescript(sql)
+    conn.executescript(sql)
+    columns = [row[1] for row in conn.execute("PRAGMA table_info(calendar_feed_tokens)")]
+    assert columns == ["user_id", "token_enc", "token_hash", "created_at"]
