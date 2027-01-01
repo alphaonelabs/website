@@ -301,3 +301,15 @@ BEGIN
     (SELECT id FROM mentorship_bookings WHERE mentor_id=NEW.id);
   DELETE FROM mentor_profiles WHERE user_id=NEW.id;
 END;
+
+-- Encrypted session changes survive a failed recipient lookup or delivery.
+CREATE TABLE IF NOT EXISTS session_notification_jobs (
+    id TEXT PRIMARY KEY,
+    payload TEXT NOT NULL,
+    available_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS session_notification_deliveries (
+    job_id TEXT NOT NULL REFERENCES session_notification_jobs(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL,
+    PRIMARY KEY (job_id, user_id)
+);

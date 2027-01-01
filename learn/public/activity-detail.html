@@ -633,8 +633,9 @@
       const value = editForm.elements[name].value;
       if (value === editInitial[name]) return;
       const isTime = name === 'start_time' || name === 'end_time';
+      const paired = name === 'start_time' ? 'end_time' : 'start_time';
       changes[name] = isTime && value
-        ? value.replace('T', ' ') + splitSessionTime(dialogSession[name]).offset
+        ? value.replace('T', ' ') + splitSessionTime(dialogSession[name] || dialogSession[paired]).offset
         : value.trim();
     });
     return changes;
@@ -1007,13 +1008,18 @@
     return data;
   }
 
+  let refreshVersion = 0;
   async function refreshSessions(doneMessage) {
+    const version = ++refreshVersion;
     const status = document.getElementById('sessions-status');
     status.textContent = doneMessage;
     status.classList.add('pt-4');
     try {
-      renderActivity(await fetchActivityDetail(activityRefFromLocation()));
+      const data = await fetchActivityDetail(activityRefFromLocation());
+      if (version !== refreshVersion) return;
+      renderActivity(data);
     } catch {
+      if (version !== refreshVersion) return;
       status.append(' Could not refresh the schedule. Displayed times may be outdated. ');
       const retry = document.createElement('button');
       retry.type = 'button';

@@ -317,7 +317,7 @@ class TestApiUpdateSession:
         )
         assert update.bind.call_args[0] == (_enc("Room 2"), "ses-1", 3)
         update.bind.return_value.run.assert_awaited_once()
-        assert sum("UPDATE" in sql for sql in db.sql) == 1
+        assert sum("UPDATE sessions" in sql for sql in db.sql) == 1
         assert REMINDER_RESET not in db.sql
 
     async def test_description_is_encrypted(self):
@@ -340,8 +340,8 @@ class TestApiUpdateSession:
             " WHERE id=? AND status<>'cancelled' AND sequence=?"
         )
         assert update.bind.call_args[0] == ("Intro 2", "2030-01-01 10:30", "ses-1", 3)
-        assert sum("UPDATE" in sql for sql in db.sql) == 1
-        assert db.sql[2] == REMINDER_RESET
+        assert sum("UPDATE sessions" in sql for sql in db.sql) == 1
+        assert db.sql[3] == REMINDER_RESET
 
     @pytest.mark.parametrize("failing", ["lookup", "update"])
     async def test_db_error_returns_generic_500(self, failing, monkeypatch):
@@ -426,8 +426,8 @@ class TestApiCancelSession:
         )
         assert update.bind.call_args[0] == binds
         update.bind.return_value.run.assert_awaited_once()
-        assert sum("UPDATE" in sql for sql in db.sql) == 1
-        assert db.sql[2] == REMINDER_RESET
+        assert sum("UPDATE sessions" in sql for sql in db.sql) == 1
+        assert db.sql[3] == REMINDER_RESET
 
     @pytest.mark.parametrize("payload", [
         {"reason": 5},

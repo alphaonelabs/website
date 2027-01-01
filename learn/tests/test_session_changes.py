@@ -179,6 +179,28 @@ class TestSessionChangeNotifications:
 
 
 class TestSessionChangeEmails:
+    @pytest.mark.parametrize("cancel", [False, True])
+    async def test_retry_after_recipient_lookup_failure(self, db, emails, monkeypatch, cancel):
+        _add_learner(db, "learner")
+        prepare = db.prepare
+
+        def unavailable(sql):
+            if "SELECT u.id AS user_id,u.email,u.username" in sql:
+                raise RuntimeError("temporary failure")
+            return prepare(sql)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(db, "prepare", unavailable)
+            response = await _cancel(db) if cancel else await _patch(db, {"location": "Room 3"})
+            assert response.status == 200
+        assert not emails and not _notes(db)
+        assert len(db.rows("SELECT id FROM session_notification_jobs")) == 1
+        db.con.execute("UPDATE session_notification_jobs SET available_at=datetime('now')")
+        await worker._retry_session_jobs(make_env(db=db))
+        await worker._retry_session_jobs(make_env(db=db))
+        assert len(emails) == len(_notes(db)) == 1
+        assert not db.rows("SELECT id FROM session_notification_jobs")
+
     async def test_user_text_is_escaped(self, db, emails):
         _add_learner(db, "user-1", username="<b>bob</b>")
         db.con.execute("UPDATE activities SET title='<script>a</script>'")
@@ -210,6 +232,10 @@ class TestSessionChangeEmails:
         out = capsys.readouterr().out
         assert "RuntimeError" in out
         assert "@example.com" not in out
+        db.con.execute("UPDATE session_notification_jobs SET available_at=datetime('now')")
+        await worker._retry_session_jobs(make_env(db=db))
+        assert tried[25:] == ["user-03@example.com"]
+        assert len(_notes(db)) == 25
 
     async def test_invalid_addresses_are_skipped(self, db, emails):
         _add_learner(db, "bad", email="not-an-address")

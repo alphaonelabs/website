@@ -4350,18 +4350,54 @@ async def _load_hosted_session(session_id: str, user, env):
     return session, None
 
 
-async def _save_session_change(env, update, session_id: str, reset_reminders: bool) -> bool:
-    """Run the UPDATE; False when it matched no rows. Optionally clear sent reminders in the same batch."""
+async def _save_session_change(env, update, session_id: str, reset_reminders: bool, event=None) -> bool:
+    """Commit the change, notification job and optional reminder reset together."""
     stmts = [update]
+    if event:
+        job_id = new_id()
+        payload = await encrypt_aes(json.dumps(event), env.ENCRYPTION_KEY)
+        stmts.append(env.DB.prepare(
+            "INSERT INTO session_notification_jobs (id,payload) SELECT ?,? WHERE changes()=1"
+        ).bind(job_id, payload))
     if reset_reminders:
-        # SQLite changes() refers to the preceding UPDATE in this D1 batch.
+        # Both the UPDATE and conditional job INSERT change one row only on success.
         stmts.append(
             env.DB.prepare(
                 "DELETE FROM notifications WHERE type='session_reminder' AND related_id=? AND changes()=1"
             ).bind(session_id)
         )
     results = await env.DB.batch(stmts)
-    return not _update_matched_no_rows(results[0])
+    if _update_matched_no_rows(results[0]):
+        return False
+    if event:
+        await _deliver_session_job(env, job_id)
+    return True
+
+
+async def _deliver_session_job(env, job_id):
+    """Lease a job. Failed attempts become eligible again on the next cron run."""
+    try:
+        job = await env.DB.prepare(
+            "UPDATE session_notification_jobs SET available_at=datetime('now','+15 minutes')"
+            " WHERE id=? AND available_at<=datetime('now') RETURNING payload"
+        ).bind(job_id).first()
+        if not job:
+            return
+        event, payload = json.loads(await decrypt_aes(job.payload, env.ENCRYPTION_KEY))
+        payload["job_id"] = job_id
+        await _EVENT_HANDLERS[event](env, payload)
+        await env.DB.prepare("DELETE FROM session_notification_jobs WHERE id=?").bind(job_id).run()
+    except Exception as exc:
+        print(json.dumps({"where": "_deliver_session_job", "error": type(exc).__name__}))
+
+
+async def _retry_session_jobs(env):
+    jobs = await env.DB.prepare(
+        "SELECT id FROM session_notification_jobs WHERE available_at<=datetime('now')"
+        " ORDER BY available_at LIMIT 20"
+    ).all()
+    for job in jobs.results or []:
+        await _deliver_session_job(env, job.id)
 
 
 def _session_event_payload(session, env, req) -> dict:
@@ -4450,21 +4486,21 @@ async def api_update_session(session_id: str, req, env):
         update = env.DB.prepare(
             "UPDATE sessions SET " + ", ".join(sets) + " WHERE id=? AND status<>'cancelled' AND sequence=?"
         ).bind(*binds, session.id, session.sequence)
-        if not await _save_session_change(env, update, session.id, reset_reminders=time_changed):
+        event = None
+        if time_changed or "location" in changed:
+            event = ("SESSION_UPDATED", {
+                **_session_event_payload(session, env, req),
+                "session_title":    values.get("title", session.title),
+                "start_time":       values.get("start_time", session.start_time),
+                "end_time":         values.get("end_time", session.end_time),
+                "time_changed":     time_changed,
+                "location_changed": "location" in changed,
+            })
+        if not await _save_session_change(env, update, session.id, reset_reminders=time_changed, event=event):
             return err("Session changed. Refresh the page and try again.", 409)
     except Exception as exc:
         await capture_exception(exc, req, env, "api_update_session")
         return err("Could not update session — please try again", 500)
-
-    if time_changed or "location" in changed:
-        await emit_event(env, "SESSION_UPDATED", {
-            **_session_event_payload(session, env, req),
-            "session_title":    values.get("title", session.title),
-            "start_time":       values.get("start_time", session.start_time),
-            "end_time":         values.get("end_time", session.end_time),
-            "time_changed":     time_changed,
-            "location_changed": "location" in changed,
-        })
 
     return ok({"id": session.id, "status": status, "changed": changed}, "Session updated")
 
@@ -4502,16 +4538,12 @@ async def api_cancel_session(session_id: str, req, env):
             " sequence=sequence+1, updated_at=datetime('now')"
             " WHERE id=? AND status<>'cancelled'"
         ).bind(await encrypt_aes(reason, env.ENCRYPTION_KEY), 1 if hide else 0, session.id)
-        if not await _save_session_change(env, update, session.id, reset_reminders=True):
+        event = ("SESSION_CANCELLED", {**_session_event_payload(session, env, req), "reason": reason})
+        if not await _save_session_change(env, update, session.id, reset_reminders=True, event=event):
             return ok(data, "Session is already cancelled")  # another request cancelled it first
     except Exception as exc:
         await capture_exception(exc, req, env, "api_cancel_session")
         return err("Could not cancel session — please try again", 500)
-
-    await emit_event(env, "SESSION_CANCELLED", {
-        **_session_event_payload(session, env, req),
-        "reason": reason,
-    })
 
     return ok(data, "Session cancelled")
 
@@ -11423,22 +11455,26 @@ async def _notify_session_learners(env, p: dict, type_: str, title: str, message
 
     `message` is plain text and reads on from "Hi <name>, "; it is escaped here for the email.
     """
+    job_id = p["job_id"]
     rows = await env.DB.prepare(
         "SELECT u.id AS user_id,u.email,u.username"
         " FROM enrollments e JOIN users u ON u.id=e.user_id"
         " LEFT JOIN notification_preferences p ON p.user_id=e.user_id"
         " WHERE e.activity_id=? AND e.status='active' AND e.user_id<>?"
         " AND COALESCE(p.session_notify,1)<>0"
-    ).bind(p["activity_id"], p["host_id"]).all()
+        " AND NOT EXISTS (SELECT 1 FROM session_notification_deliveries d"
+        " WHERE d.job_id=? AND d.user_id=e.user_id)"
+    ).bind(p["activity_id"], p["host_id"], job_id).all()
     learners = list(rows.results or [])
-
-    for learner in learners:
-        await _create_notification(
-            env, learner.user_id, type_, title, message[:1].upper() + message[1:],
-            related_id=p["session_id"], category="session", skip_pref_check=True,
-        )
-
     enc = env.ENCRYPTION_KEY
+    for learner in learners:
+        # A stable ID makes the in-app write idempotent if email needs retrying.
+        await env.DB.prepare(
+            "INSERT INTO notifications (id,user_id,type,title,message,related_id)"
+            " VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING"
+        ).bind(f"{job_id}:{learner.user_id}", learner.user_id, type_, await encrypt_aes(title, enc),
+               await encrypt_aes(message[:1].upper() + message[1:], enc), p["session_id"]).run()
+
     link = p["frontend_url"] + "/activity/" + quote(str(p["activity_ref"]), safe="")
 
     async def send(learner):
@@ -11454,15 +11490,25 @@ async def _notify_session_learners(env, p: dict, type_: str, title: str, message
             link,
             "You can manage notification preferences from your Alpha One Labs account.",
         )
-        await _send_email(email, subject, html, env)
+        if not await _send_email(email, subject, html, env):
+            raise RuntimeError("Email delivery failed")
 
+    async def deliver(learner):
+        await send(learner)
+        await env.DB.prepare(
+            "INSERT OR IGNORE INTO session_notification_deliveries (job_id,user_id) VALUES (?,?)"
+        ).bind(job_id, learner.user_id).run()
+
+    failed = False
     for i in range(0, len(learners), _SESSION_EMAIL_GROUP_SIZE):
         group = learners[i:i + _SESSION_EMAIL_GROUP_SIZE]
-        for result in await asyncio.gather(*(send(row) for row in group), return_exceptions=True):
+        for result in await asyncio.gather(*(deliver(row) for row in group), return_exceptions=True):
             if isinstance(result, Exception):
-                # Only the type: the exception text could contain the address.
+                failed = True
                 print(json.dumps({"level": "error", "where": "_notify_session_learners.email",
                                   "error": type(result).__name__}))
+    if failed:
+        raise RuntimeError("Incomplete session notifications")
 
 
 @_event_handler("SESSION_UPDATED")
@@ -11849,6 +11895,7 @@ async def on_scheduled(event, env, ctx):
     try:
         init_sentry(env)
         result = await run_scheduled_reminders(env)
+        await _retry_session_jobs(env)
         print(json.dumps({"level": "info", "where": "on_scheduled", "result": result}))
     except Exception as exc:
         await capture_exception(exc, None, env, "on_scheduled")
