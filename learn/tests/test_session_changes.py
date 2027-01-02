@@ -449,3 +449,17 @@ async def test_large_activity_batches_notifications_and_delivery_records(db, ema
     assert len(emails) == len(_notes(db)) == 53
     # Skip the initial transaction that cancels the session and queues the job.
     assert [len(call.args[0]) for call in batch.await_args_list[1:]] == [50, 3, 10, 10, 10, 10, 10, 3]
+
+
+async def test_expired_job_is_removed_after_failed_final_retry(db, monkeypatch):
+    _add_learner(db, "learner")
+    send = AsyncMock(return_value=False)
+    monkeypatch.setattr(worker, "_send_email", send)
+    assert (await _cancel(db)).status == 200
+    send.assert_awaited_once()
+    db.con.execute(
+        "UPDATE session_notification_jobs SET created_at=datetime('now','-8 days'), available_at=datetime('now')"
+    )
+    await worker._retry_session_jobs(make_env(db=db))
+    assert send.await_count == 2
+    assert db.con.execute("SELECT count(*) FROM session_notification_jobs").fetchone()[0] == 0
