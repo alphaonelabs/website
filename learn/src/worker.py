@@ -3186,7 +3186,7 @@ async def api_reset_password(req, env):
     return ok(None, "Password reset successfully. You can now sign in with your new password.")
 
 
-_ACTIVITY_LIST_CACHE_SECONDS = 15
+_ACTIVITY_LIST_CACHE_SECONDS = 60
 _PUBLIC_ACTIVITY_STATUSES = frozenset({"published", "waitlist"})
 _HOST_SCOPED_LIST_STATUSES = frozenset({"draft", "archived", "all"})
 
@@ -3208,35 +3208,49 @@ def _empty_activity_list_payload(page: int = 1, page_size=None) -> Dict[str, Any
     }
 
 
+# Building these pages lists every activity, which costs so much that Cloudflare stops the
+# Worker (error 1102) when one copy of it does that a few times in a row. They are the same
+# for every visitor, so visitors get them from the edge cache.
+_EDGE_CACHED_PAGES = ("/", "/activity")
+
+
+async def _edge_cache_get(req):
+    """Return (cached response or None, cache key or None when this request can't be cached)."""
+    cache = getattr(getattr(js, "caches", None), "default", None)
+    if cache is None or req.method.upper() != "GET" or req.headers.get("Authorization"):
+        return None, None
+    try:
+        key = js.Request.new(req.url)
+        return await cache.match(key) or None, key
+    except Exception:
+        return None, None
+
+
+async def _edge_cache_put(key, body: str, headers: Dict[str, str], where: str) -> None:
+    """Keep a response for as long as its Cache-Control header says. Never raises."""
+    if key is None:
+        return
+    try:
+        await js.caches.default.put(
+            key, js.Response.new(body, to_js({"headers": headers}, dict_converter=js.Object.fromEntries))
+        )
+    except Exception as exc:
+        print(json.dumps({"level": "warn", "where": where + ".cache_put", "error": str(exc)}))
+
+
 async def api_list_activities_cached(req, env):
     """Serve the public catalog from the edge cache; it's identical for every visitor."""
-    cache = getattr(getattr(js, "caches", None), "default", None)
-    if req.headers.get("Authorization"):
-        cache = None
-    key = None
-    if cache is not None:
-        try:
-            key = js.Request.new(req.url)
-            hit = await cache.match(key)
-            if hit:
-                return Response(
-                    await hit.text(),
-                    headers={"Content-Type": "application/json", "X-Cache": "HIT", **_CORS},
-                )
-        except Exception:
-            key = None
+    hit, key = await _edge_cache_get(req)
+    if hit is not None:
+        return hit
     body = json.dumps(await _activity_list_payload(req, env))
-    if key is not None:
-        try:
-            await cache.put(key, js.Response.new(body, to_js({
-                "headers": {
-                    "Content-Type": "application/json",
-                    "Cache-Control": f"public, max-age={_ACTIVITY_LIST_CACHE_SECONDS}",
-                },
-            }, dict_converter=js.Object.fromEntries)))
-        except Exception as exc:
-            print(json.dumps({"level": "warn", "where": "api_list_activities_cached.cache_put", "error": str(exc)}))
-    return Response(body, headers={"Content-Type": "application/json", "X-Cache": "MISS", **_CORS})
+    headers = {"Content-Type": "application/json", **_CORS}
+    await _edge_cache_put(
+        key, body,
+        {**headers, "X-Cache": "HIT", "Cache-Control": f"public, max-age={_ACTIVITY_LIST_CACHE_SECONDS}"},
+        "api_list_activities_cached",
+    )
+    return Response(body, headers={**headers, "X-Cache": "MISS"})
 
 
 async def api_list_activities(req, env):
@@ -13137,6 +13151,13 @@ async def serve_static(path: str, env, req=None, status: int = 200):
 
     ext  = key.rsplit(".", 1)[-1] if "." in key else "html"
     mime = _MIME.get(ext, "text/plain")
+
+    edge_key = None
+    url = urlparse(req.url) if req else None
+    if status == 200 and url and url.path in _EDGE_CACHED_PAGES and not url.query:
+        hit, edge_key = await _edge_cache_get(req)
+        if hit is not None:
+            return hit
     content = await _load_static_text(env, key)
 
     if content is None:
@@ -13165,16 +13186,15 @@ async def serve_static(path: str, env, req=None, status: int = 200):
                     )
         except Exception as exc:
             await capture_exception(exc, req, env, "serve_static.template")
-    return Response(
-        content,
-        status=status,
-        headers={
-            "Content-Type": mime,
-            "Cache-Control": _static_cache_control(ext, key) if status == 200 else "no-store",
-            **_SECURITY_HEADERS,
-            **_CORS,
-        },
-    )
+            edge_key = None  # don't keep a page that is missing its data
+    headers = {
+        "Content-Type": mime,
+        "Cache-Control": _static_cache_control(ext, key) if status == 200 else "no-store",
+        **_SECURITY_HEADERS,
+        **_CORS,
+    }
+    await _edge_cache_put(edge_key, content, headers, "serve_static")
+    return Response(content, status=status, headers=headers)
 
 class ClassroomDO(DurableObject):
     """Room-scoped virtual classroom Durable Object managing WebRTC signaling, presence,
