@@ -396,6 +396,18 @@ class TestStudyGroupRedirection:
         r = await worker._dispatch(req, env)
         assert r.status == 200
 
+    @pytest.mark.parametrize("url", ["/activity/py", "/activity?slug=py", "/activity?id=act-1"])
+    @pytest.mark.parametrize("row,status", [
+        (MockRow(status="published"), 200), (MockRow(status="draft"), 404),
+        (MockRow(status="archived"), 404), (None, 404),
+    ])
+    async def test_activity_page_status_follows_visibility(self, url, row, status):
+        env = make_env(db=MockDB([make_stmt(first=row)]))
+        set_static_content(env, "<html>activity page</html>")
+        r = await worker._dispatch(MockRequest(method="GET", url="http://localhost" + url), env)
+        assert r.status == status
+        assert "activity page" in r.body  # the host's script still needs the page
+
     async def test_study_group_slug_redirects_to_activity_slug(self):
         env = make_env()
         req = MockRequest(method="GET", url="http://localhost/study-groups/my-awesome-group")
