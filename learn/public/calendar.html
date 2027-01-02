@@ -43,20 +43,38 @@
               </p>
             </div>
             <div class="flex flex-wrap items-center gap-2">
-              <a id="btn-sync-export-ics" href="/api/calendar/user.ics" download class="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 hover:bg-gray-100 dark:hover:bg-gray-600 text-gray-800 dark:text-gray-200 shadow-sm transition">
+              <a id="btn-sync-export-ics" href="/api/calendar/user.ics" download
+                class="aria-disabled:opacity-50 aria-disabled:cursor-not-allowed inline-flex items-center gap-2 px-3.5
+                  py-2 text-xs font-semibold rounded-lg border border-gray-300 dark:border-gray-600 bg-white
+                  dark:bg-gray-700 hover:bg-gray-100 dark:hover:bg-gray-600 text-gray-800 dark:text-gray-200 shadow-sm
+                  transition">
                 <i class="fa-solid fa-download text-teal-600 dark:text-teal-400"></i>Export .ics
               </a>
-              <a id="btn-sync-google-cal" href="#" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-lg bg-teal-600 hover:bg-teal-700 text-white shadow-sm transition">
+              <a id="btn-sync-google-cal" aria-disabled="true" target="_blank" rel="noopener noreferrer"
+                class="aria-disabled:opacity-50 aria-disabled:cursor-not-allowed inline-flex items-center gap-2 px-3.5
+                  py-2 text-xs font-semibold rounded-lg bg-teal-600 hover:bg-teal-700 text-white shadow-sm transition">
                 <i class="fa-brands fa-google"></i>Add to Google Calendar
               </a>
-              <button id="btn-copy-feed-url" type="button" class="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-lg border border-teal-500/40 text-teal-700 dark:text-teal-300 hover:bg-teal-50 dark:hover:bg-teal-900/30 transition">
+              <button id="btn-copy-feed-url" type="button" disabled
+                class="disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center gap-2 px-3.5 py-2
+                  text-xs font-semibold rounded-lg border border-teal-500/40 text-teal-700 dark:text-teal-300
+                  hover:bg-teal-50 dark:hover:bg-teal-900/30 transition">
                 <i class="fa-solid fa-link"></i><span>Copy Feed URL</span>
+              </button>
+              <button id="btn-reset-feed-url" type="button" disabled
+                class="hidden disabled:opacity-50 disabled:cursor-not-allowed items-center gap-2 px-3.5 py-2 text-xs
+                  font-semibold rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700
+                  hover:bg-gray-100 dark:hover:bg-gray-600 text-gray-800 dark:text-gray-200 shadow-sm transition">
+                <i class="fa-solid fa-rotate" aria-hidden="true"></i><span>Reset feed URL</span>
               </button>
             </div>
           </div>
-          <div id="feed-copy-alert" class="hidden mt-3 px-3 py-2 rounded-lg bg-teal-50 dark:bg-teal-900/30 border border-teal-200 dark:border-teal-700 text-xs text-teal-800 dark:text-teal-200 flex items-center gap-2">
-            <i class="fa-solid fa-check"></i>
-            <span>Calendar feed URL copied to clipboard! Paste it into Apple Calendar, Google Calendar, or Outlook to subscribe.</span>
+          <div class="flex flex-wrap items-center gap-2 text-xs">
+            <p id="feed-status" role="status" aria-live="polite"></p>
+            <button id="btn-feed-retry" type="button"
+              class="hidden mt-3 px-3 py-2 font-semibold rounded-lg border border-gray-300 dark:border-gray-600 bg-white
+                dark:bg-gray-700 hover:bg-gray-100 dark:hover:bg-gray-600 text-gray-800 dark:text-gray-200
+                transition">Reload feed URL</button>
           </div>
         </div>
         <div id="records-status" class="hidden mb-4"></div>
@@ -73,43 +91,151 @@
     const exportBtn = document.getElementById('btn-sync-export-ics');
     const gcalBtn = document.getElementById('btn-sync-google-cal');
     const copyBtn = document.getElementById('btn-copy-feed-url');
-    const alertBox = document.getElementById('feed-copy-alert');
+    const resetBtn = document.getElementById('btn-reset-feed-url');
+    const retryBtn = document.getElementById('btn-feed-retry');
+    const statusEl = document.getElementById('feed-status');
 
     if (!token) {
       const loginUrl = '/login?next=' + encodeURIComponent(window.location.pathname);
-      if (exportBtn) exportBtn.href = loginUrl;
-      if (gcalBtn) gcalBtn.href = loginUrl;
-      if (copyBtn) copyBtn.onclick = () => window.location.href = loginUrl;
+      exportBtn.href = loginUrl;
+      gcalBtn.href = loginUrl;
+      gcalBtn.removeAttribute('aria-disabled');
+      copyBtn.onclick = () => window.location.href = loginUrl;
+      copyBtn.disabled = false;
       return;
     }
 
-    const host = window.location.host;
-    const protocol = window.location.protocol;
-    const icsPath = '/api/calendar/user.ics?token=' + encodeURIComponent(token);
-    const httpsFeedUrl = `${protocol}//${host}${icsPath}`;
+    const STATUS_BASE = 'mt-3 px-3 py-2 rounded-lg border ';
+    const STATUS_OK = STATUS_BASE +
+      'bg-teal-50 dark:bg-teal-900/30 border-teal-200 dark:border-teal-700 text-teal-800 dark:text-teal-200';
+    const STATUS_ERROR = STATUS_BASE +
+      'bg-red-50 dark:bg-red-900/30 border-red-200 dark:border-red-700 text-red-800 dark:text-red-200';
+    let feedUrl = '';
+    let exporting = false;
+    let statusTimer = null;
 
-    if (exportBtn) {
-      exportBtn.href = icsPath;
+    function clearStatus() {
+      clearTimeout(statusTimer);
+      statusEl.textContent = '';
+      statusEl.className = '';
     }
-    if (gcalBtn) {
-      gcalBtn.href = 'https://calendar.google.com/calendar/r?cid=' + encodeURIComponent(httpsFeedUrl);
+
+    function showStatus(message, isError) {
+      clearTimeout(statusTimer);
+      statusEl.textContent = message;
+      statusEl.className = isError ? STATUS_ERROR : STATUS_OK;
+      if (!isError) statusTimer = setTimeout(clearStatus, 8000);
     }
-    if (copyBtn) {
-      copyBtn.onclick = function() {
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(httpsFeedUrl).then(() => {
-            if (alertBox) {
-              alertBox.classList.remove('hidden');
-              setTimeout(() => alertBox.classList.add('hidden'), 5000);
-            }
-          }).catch(() => {
-            prompt('Copy your Calendar Feed URL:', httpsFeedUrl);
-          });
-        } else {
-          prompt('Copy your Calendar Feed URL:', httpsFeedUrl);
-        }
-      };
+
+    // An empty URL makes the controls that depend on it inactive.
+    function setFeedUrl(url) {
+      feedUrl = url;
+      copyBtn.disabled = !url;
+      resetBtn.disabled = !url;
+      if (url) {
+        gcalBtn.href = 'https://calendar.google.com/calendar/r?cid=' + encodeURIComponent(url);
+        gcalBtn.removeAttribute('aria-disabled');
+      } else {
+        gcalBtn.removeAttribute('href');
+        gcalBtn.setAttribute('aria-disabled', 'true');
+      }
     }
+
+    // Resolves to null when the login has expired and the page is leaving for /login.
+    async function authFetch(url, options) {
+      const res = await fetch(url, { ...options, cache: 'no-store', headers: { Authorization: `Bearer ${token}` } });
+      if (res.status === 401) {
+        localStorage.removeItem('edu_token');
+        localStorage.removeItem('edu_user');
+        window.location.href = '/login';
+        return null;
+      }
+      if (!res.ok) throw new Error('Request failed');
+      return res;
+    }
+
+    async function requestFeedUrl(url, options, successMessage, errorMessage) {
+      setFeedUrl('');
+      retryBtn.classList.add('hidden');
+      clearStatus();
+      try {
+        const res = await authFetch(url, options);
+        if (!res) return;
+        const body = await res.json();
+        if (!body.feed_url) throw new Error('Missing feed URL');
+        setFeedUrl(body.feed_url);
+        if (successMessage) showStatus(successMessage, false);
+      } catch (_error) {
+        showStatus(errorMessage, true);
+        retryBtn.classList.remove('hidden');
+      }
+    }
+
+    function loadFeedUrl() {
+      return requestFeedUrl('/api/calendar/feed', {}, '', 'Could not load your calendar feed URL.');
+    }
+
+    async function exportIcs() {
+      if (exporting) return;
+      exporting = true;
+      exportBtn.setAttribute('aria-disabled', 'true');
+      try {
+        const res = await authFetch('/api/calendar/user.ics', {});
+        if (!res) return;
+        const objectUrl = URL.createObjectURL(await res.blob());
+        const link = document.createElement('a');
+        link.href = objectUrl;
+        link.download = 'my_schedule.ics';
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+        showStatus('Calendar exported.', false);
+      } catch (_error) {
+        showStatus('Could not export your calendar. Please try again.', true);
+      } finally {
+        exporting = false;
+        exportBtn.removeAttribute('aria-disabled');
+      }
+    }
+
+    exportBtn.onclick = function(event) {
+      event.preventDefault();
+      exportIcs();
+    };
+
+    copyBtn.onclick = async function() {
+      const url = feedUrl;
+      try {
+        await navigator.clipboard.writeText(url);
+        showStatus(
+          'Calendar feed URL copied to clipboard! ' +
+          'Paste it into Apple Calendar, Google Calendar, or Outlook to subscribe.',
+          false
+        );
+      } catch (_error) {
+        prompt('Copy your Calendar Feed URL:', url);
+      }
+    };
+
+    resetBtn.onclick = function() {
+      const confirmed = confirm(
+        'Reset your calendar feed URL? ' +
+        'Calendars subscribed to the current URL will stop updating until you add the new one.'
+      );
+      if (!confirmed) return;
+      // If the reply is lost the old URL may already be dead, so the user reloads the current one.
+      requestFeedUrl(
+        '/api/calendar/feed/reset',
+        { method: 'POST' },
+        'Feed URL reset. Add the new URL to your calendar apps to keep them updating.',
+        'Could not confirm the reset. Reload your current feed URL, then check your subscriptions.'
+      );
+    };
+
+    retryBtn.onclick = loadFeedUrl;
+    resetBtn.classList.replace('hidden', 'inline-flex');
+    loadFeedUrl();
   });
 </script>
 {% endblock %}
