@@ -3128,6 +3128,17 @@ async def api_forgot_password(req, env):
     return ok(None, _GENERIC_OK)
 
 
+# A link that was still open must not bring a deleted account back.
+_RESET_PASSWORD_SQL = (
+    "UPDATE users SET password_hash=?, email_verified=1"
+    " WHERE id=? AND password_hash NOT LIKE 'deleted:%'"
+)
+_CONFIRM_PASSWORD_SQL = (
+    "UPDATE users SET password_hash=?"
+    " WHERE id=? AND password_hash NOT LIKE 'deleted:%'"
+)
+
+
 async def api_reset_password(req, env):
     """POST /api/reset-password — validate token and apply new password hash."""
     body, bad_resp = await parse_json_object(req)
@@ -3180,8 +3191,7 @@ async def api_reset_password(req, env):
 
     try:
         upd = await env.DB.prepare(
-            "UPDATE users SET password_hash=?, email_verified=1"
-            " WHERE id=? AND password_hash NOT LIKE 'deleted:%'"
+            _RESET_PASSWORD_SQL
         ).bind(new_hash, row.user_id).run()
         await env.DB.prepare(
             "DELETE FROM password_reset_tokens WHERE id=?"
@@ -5406,8 +5416,7 @@ async def api_confirm_password_change(req, env):
     
     try:
         upd = await env.DB.prepare(
-            "UPDATE users SET password_hash=?"
-            " WHERE id=? AND password_hash NOT LIKE 'deleted:%'"
+            _CONFIRM_PASSWORD_SQL
         ).bind(row.new_password_hash, row.user_id).run()
         await env.DB.prepare(
             "DELETE FROM password_change_requests WHERE id=?"
@@ -5462,20 +5471,26 @@ async def api_delete_account(req, env):
         drop_reviews = env.DB.prepare("DELETE FROM activity_reviews WHERE user_id=?").bind(uid)
         revoke_feed = env.DB.prepare("DELETE FROM calendar_feed_tokens WHERE user_id=?").bind(uid)
 
-        # 2. One transaction. Unlink and enrollment removal commit together with
+        release_bookings = mentorship.release_statement(env, uid)
+
+        # 2. One transaction. The bookings go first, because anonymizing cancels what is
+        #    still open. Unlink and enrollment removal commit together with
         #    the anonymization; an issuance that races in later fails the
         #    enrollment guard in _insert_credential.
         try:
-            await env.DB.batch([unlink, drop_enrollments, drop_reviews, revoke_feed, anonymize])
+            done = await env.DB.batch(
+                [release_bookings, unlink, drop_enrollments, drop_reviews, revoke_feed, anonymize])
         except Exception as batch_exc:
             # Only a deployment that never ran /api/init lacks these tables.
             if not _is_no_such_table_error(batch_exc):
                 raise
-            if "activity_reviews" in str(batch_exc):
+            if "activity_reviews" in str(batch_exc) or "mentorship_bookings" in str(batch_exc):
                 await init_db(env)
-                await env.DB.batch([unlink, drop_enrollments, drop_reviews, revoke_feed, anonymize])
+                done = await env.DB.batch(
+                    [release_bookings, unlink, drop_enrollments, drop_reviews, revoke_feed, anonymize])
             elif "credentials" in str(batch_exc):
-                await env.DB.batch([drop_enrollments, drop_reviews, revoke_feed, anonymize])
+                done = await env.DB.batch(
+                    [release_bookings, drop_enrollments, drop_reviews, revoke_feed, anonymize])
             else:
                 raise
 
@@ -5487,7 +5502,8 @@ async def api_delete_account(req, env):
                 await capture_exception(cleanup_exc, req, env, "api_delete_account.cleanup")
 
         try:
-            await mentorship.release(SimpleNamespace(**globals()), req, env, uid)
+            await mentorship.refund_released(
+                SimpleNamespace(**globals()), req, env, done[0].results or [])
         except Exception as cleanup_exc:
             await capture_exception(cleanup_exc, req, env, "api_delete_account.mentorship")
         for cart in cart_rows.results or []:

@@ -71,7 +71,7 @@ class _DB:
             raise RuntimeError("cleanup failed")
         return SimpleNamespace(results=[], meta={"changes": 1})
 
-    async def batch(self, stmts: Sequence[_Bound]) -> None:
+    async def batch(self, stmts: Sequence[_Bound]) -> list[SimpleNamespace]:
         payload = [(s.sql, s.args) for s in stmts]
         self.batch_attempts.append(payload)
         if self.batch_error:
@@ -79,6 +79,7 @@ class _DB:
             if has_unlink or "credentials" not in self.batch_error:
                 raise RuntimeError(self.batch_error)  # whole batch rolls back
         self.events.append(("batch", payload))
+        return [SimpleNamespace(results=[]) for _ in stmts]
 
     def writes(self) -> list[str]:
         out: list[str] = []
@@ -112,7 +113,8 @@ async def test_critical_changes_commit_in_one_batch_before_any_other_write() -> 
     assert resp.status == 200
 
     assert len(db.batch_attempts) == 1
-    unlink, enrollments, reviews, feed, anonymize = db.batch_attempts[0]
+    bookings, unlink, enrollments, reviews, feed, anonymize = db.batch_attempts[0]
+    assert bookings[0].startswith("UPDATE mentorship_bookings")
     assert unlink == (UNLINK_SQL, ("u1",))
     assert enrollments == (ENROLLMENTS_SQL, ("u1",))
     assert feed == ("DELETE FROM calendar_feed_tokens WHERE user_id=?", ("u1",))
@@ -151,11 +153,11 @@ async def test_missing_credentials_table_retries_without_unlink() -> None:
     assert resp.status == 200
     assert len(db.batch_attempts) == 2
     first, second = db.batch_attempts
-    assert [sql for sql, _ in first][:2] == [UNLINK_SQL, ENROLLMENTS_SQL]
-    assert first[0][1] == ("u1",) and first[1][1] == ("u1",)
-    assert len(first) == 5
-    assert [sql for sql, _ in second][0] == ENROLLMENTS_SQL
-    assert len(second) == 4 and second[3][0].startswith("UPDATE users SET username_hash")
+    assert [sql for sql, _ in first][1:3] == [UNLINK_SQL, ENROLLMENTS_SQL]
+    assert first[1][1] == ("u1",) and first[2][1] == ("u1",)
+    assert len(first) == 6
+    assert [sql for sql, _ in second][1] == ENROLLMENTS_SQL
+    assert len(second) == 5 and second[4][0].startswith("UPDATE users SET username_hash")
 
 
 async def test_other_missing_table_is_not_swallowed() -> None:
@@ -205,10 +207,10 @@ def test_checkout_insert_is_skipped_for_a_deleted_account() -> None:
 def test_password_updates_skip_deleted_accounts() -> None:
     conn = sqlite3.connect(":memory:")
     conn.executescript(
-        "CREATE TABLE users (id TEXT PRIMARY KEY, password_hash TEXT);"
-        "INSERT INTO users VALUES ('active','old'), ('gone','deleted:xyz');"
+        "CREATE TABLE users (id TEXT PRIMARY KEY, password_hash TEXT, email_verified INTEGER);"
+        "INSERT INTO users VALUES ('active','old',0), ('gone','deleted:xyz',0);"
     )
-    sql = "UPDATE users SET password_hash=? WHERE id=? AND password_hash NOT LIKE 'deleted:%'"
-    assert conn.execute(sql, ("new", "active")).rowcount == 1
-    assert conn.execute(sql, ("new", "gone")).rowcount == 0
+    for sql in (worker._RESET_PASSWORD_SQL, worker._CONFIRM_PASSWORD_SQL):
+        assert conn.execute(sql, ("new", "active")).rowcount == 1
+        assert conn.execute(sql, ("new", "gone")).rowcount == 0
     assert conn.execute("SELECT password_hash FROM users WHERE id='gone'").fetchone()[0] == "deleted:xyz"

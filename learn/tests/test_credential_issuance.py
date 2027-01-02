@@ -113,11 +113,11 @@ async def test_hook_issues_signed_credential_with_consented_name():
     assert subject["id"] == args[4]  # stored subject_id
     assert subject["id"].startswith("urn:uuid:")
     assert subject["identifier"] == [{
-    "type": "IdentityObject",
-    "identityType": "name",
-    "hashed": False,
-    "identityHash": "Jane Doe",
-}]
+        "type": "IdentityObject",
+        "identityType": "name",
+        "hashed": False,
+        "identityHash": "Jane Doe",
+    }]
 
 
 async def test_hook_without_consent_signs_no_name():

@@ -62,12 +62,15 @@ class FakeD1:
     async def batch(self, statements):
         """All or nothing, like D1."""
         try:
-            for stmt in statements:
-                self.conn.execute(stmt.sql, stmt.args)
+            results = [
+                SimpleNamespace(results=self.conn.execute(stmt.sql, stmt.args).fetchall())
+                for stmt in statements
+            ]
         except Exception:
             self.conn.rollback()
             raise
         self.conn.commit()
+        return results
 
 
 class FakeReq:

@@ -459,19 +459,27 @@ async def unwind(w, env, b):
             await settle(w, env, await stripe_session(w, env, b.stripe_session_id))
 
 
-async def release(w, req, env, uid):
-    """Cancel a departing user's bookings and refund sessions that have not started."""
-    now = int(time.time())
-    rows = await many(env, "UPDATE mentorship_bookings SET status="
-                           "CASE WHEN payment_status='paid' AND start_ts<=? THEN 'completed' ELSE 'cancelled' END"
-                           " WHERE (mentor_id=? OR learner_id=?)"
-                           " AND status IN ('pending','confirmed') RETURNING *", now, uid, uid)
+def release_statement(env, uid):
+    """Close a departing user's bookings. Pass the returned rows to refund_released.
+
+    It must run before the account is anonymized: trg_mentorship_account_deleted cancels
+    whatever is still open then, and nobody would know which sessions to refund."""
+    return env.DB.prepare(
+        "UPDATE mentorship_bookings SET status="
+        "CASE WHEN payment_status='paid' AND start_ts<=? THEN 'completed' ELSE 'cancelled' END"
+        " WHERE (mentor_id=? OR learner_id=?)"
+        " AND status IN ('pending','confirmed') RETURNING *"
+    ).bind(int(time.time()), uid, uid)
+
+
+async def refund_released(w, req, env, rows):
+    """Refund the released sessions that had not started."""
     for b in rows:
         if b.status == "cancelled":
             try:
                 await unwind(w, env, b)
             except Exception as exc:
-                await w.capture_exception(exc, req, env, "mentorship.release")
+                await w.capture_exception(exc, req, env, "mentorship.refund_released")
 
 
 async def act(w, req, env, uid, b, action, body):
