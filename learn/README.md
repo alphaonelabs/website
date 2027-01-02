@@ -145,6 +145,12 @@ To get `STRIPE_WEBHOOK_SECRET`, add a webhook endpoint in the Stripe Dashboard:
 
 The endpoint returns 503 until the secret is set.
 
+Mentors are paid for paid mentorship sessions through
+[Stripe Connect](https://dashboard.stripe.com/connect), so turn Connect on, finish its platform
+profile and allow Express accounts in the countries your mentors live in. `MENTOR_CUT_PERCENT` in
+`wrangler.toml` is the share Alpha One Labs keeps. The daily cron sends the rest to the mentor three
+days after they mark a session completed. To stop a payout, refund the payment in Stripe before then.
+
 Optional Sentry tuning secrets:
 
 ```bash

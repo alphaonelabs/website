@@ -1666,10 +1666,18 @@ _MENTORSHIP_DDL = [
         CHECK (payment_status IN ('none','unpaid','paid','refunded')),
       stripe_session_id TEXT NOT NULL DEFAULT '',
       payment_intent TEXT NOT NULL DEFAULT '',
+      payout_cents INTEGER NOT NULL DEFAULT 0,
+      payout_status TEXT NOT NULL DEFAULT '' CHECK (payout_status IN ('','sent','held')),
+      transfer_id TEXT NOT NULL DEFAULT '',
+      completed_at INTEGER NOT NULL DEFAULT 0,
       CHECK (end_ts > start_ts AND mentor_id <> learner_id)
     )""",
     "CREATE INDEX IF NOT EXISTS idx_booking_mentor ON mentorship_bookings(mentor_id, start_ts)",
     "CREATE INDEX IF NOT EXISTS idx_booking_learner ON mentorship_bookings(learner_id, start_ts)",
+    """CREATE TABLE IF NOT EXISTS mentor_payout_accounts (
+      user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      stripe_account_id TEXT NOT NULL
+    )""",
     """CREATE TABLE IF NOT EXISTS mentorship_sessions (
       booking_id TEXT PRIMARY KEY REFERENCES mentorship_bookings(id) ON DELETE CASCADE,
       meeting_link TEXT NOT NULL DEFAULT '',
@@ -1721,6 +1729,11 @@ async def init_db(env):
         " CHECK (payment_status IN ('none','unpaid','paid','refunded'))",
         "ALTER TABLE mentorship_bookings ADD COLUMN stripe_session_id TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE mentorship_bookings ADD COLUMN payment_intent TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE mentorship_bookings ADD COLUMN payout_cents INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE mentorship_bookings ADD COLUMN payout_status TEXT NOT NULL DEFAULT ''"
+        " CHECK (payout_status IN ('','sent','held'))",
+        "ALTER TABLE mentorship_bookings ADD COLUMN transfer_id TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE mentorship_bookings ADD COLUMN completed_at INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1",
         "ALTER TABLE users ADD COLUMN is_staff INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE users ADD COLUMN last_login TEXT",
@@ -7533,7 +7546,7 @@ async def api_clear_cart(req, env):
     return json_resp(await _cart_payload(env, owner))
 
 
-async def _stripe_form_request(env, path: str, fields: Dict[str, Any]):
+async def _stripe_form_request(env, path: str, fields: Dict[str, Any], idempotency_key: str = ""):
     secret = getattr(env, "STRIPE_SECRET_KEY", "") or ""
     if not secret:
         raise RuntimeError("STRIPE_SECRET_KEY is not configured")
@@ -7544,6 +7557,7 @@ async def _stripe_form_request(env, path: str, fields: Dict[str, Any]):
             "headers": {
                 "Authorization": "Bearer " + secret,
                 "Content-Type": "application/x-www-form-urlencoded",
+                **({"Idempotency-Key": idempotency_key} if idempotency_key else {}),
             },
             "body": body,
         },
@@ -14064,3 +14078,9 @@ async def on_scheduled(event, env, ctx):
         print(json.dumps({"level": "info", "where": "on_scheduled", "result": result}))
     except Exception as exc:
         await capture_exception(exc, None, env, "on_scheduled")
+    try:
+        import mentorship_payouts
+        result = await mentorship_payouts.pay_due(SimpleNamespace(**globals()), env)
+        print(json.dumps({"level": "info", "where": "mentor_payouts", "result": result}))
+    except Exception as exc:
+        await capture_exception(exc, None, env, "mentor_payouts")
