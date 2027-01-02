@@ -8483,6 +8483,24 @@ def _server_activity_card_html(activity: Dict[str, Any], *, home: bool = False) 
     )
 
 
+async def _serve_activity_detail(env, req, activity_ref: str):
+    """Serve the activity page, with status 404 when the activity is missing or not public.
+
+    The body stays the same: page requests carry no token, so the host of a draft
+    relies on the page's own script to load it.
+    """
+    status = 200
+    try:
+        act = await env.DB.prepare(
+            "SELECT status FROM activities WHERE slug=? OR id=? LIMIT 1"
+        ).bind(activity_ref, activity_ref).first()
+        if not act or not _activity_status_is_public(getattr(act, "status", "published")):
+            status = 404
+    except Exception as exc:
+        await capture_exception(exc, req, env, "_serve_activity_detail")
+    return await serve_static("/activity-detail.html", env, req, status=status)
+
+
 async def _server_activity_detail_payload(env, activity_ref: str) -> Optional[Dict[str, Any]]:
     if not activity_ref:
         return None
@@ -10726,7 +10744,7 @@ async def _render_template_source(source: str, env, req=None, context: Optional[
     return var_re.sub(replace_var, html)
 
 
-async def serve_static(path: str, env, req=None):
+async def serve_static(path: str, env, req=None, status: int = 200):
     if path in ("/", ""):
         key = "index.html"
     else:
@@ -10766,9 +10784,10 @@ async def serve_static(path: str, env, req=None):
             await capture_exception(exc, req, env, "serve_static.template")
     return Response(
         content,
+        status=status,
         headers={
             "Content-Type": mime,
-            "Cache-Control": _static_cache_control(ext, key),
+            "Cache-Control": _static_cache_control(ext, key) if status == 200 else "no-store",
             **_SECURITY_HEADERS,
             **_CORS,
         },
@@ -13212,15 +13231,17 @@ async def _dispatch(request, env):
         return _redirect_to_current_route(request, f"/activity/{m_study_group.group(1)}")
     if method == "GET" and route_path in ("/activity", "/activity.html"):
         activity_query = parse_qs(urlparse(request.url).query)
-        if activity_query.get("slug") or activity_query.get("id"):
-            return await serve_static("/activity-detail.html", env, request)
+        activity_ref = (activity_query.get("slug") or activity_query.get("id") or [""])[0]
+        if activity_ref:
+            return await _serve_activity_detail(env, request, activity_ref)
     m_activity_og = re.fullmatch(r"/activity/([^/]+)/og-image\.(svg|png)", route_path)
     if method in ("GET", "HEAD") and m_activity_og:
         return await render_activity_og_image(
             request, env, unquote(m_activity_og.group(1)), fmt=m_activity_og.group(2)
         )
-    if method == "GET" and re.fullmatch(r"/activity/[^/]+", route_path):
-        return await serve_static("/activity-detail.html", env, request)
+    m_activity_page = re.fullmatch(r"/activity/([^/]+)", route_path)
+    if method == "GET" and m_activity_page:
+        return await _serve_activity_detail(env, request, unquote(m_activity_page.group(1)))
     m_blog_detail = re.fullmatch(r"/blog/([^/]+)", route_path)
     if method == "GET" and m_blog_detail:
         return await render_blog_detail(request, env, unquote(m_blog_detail.group(1)))
