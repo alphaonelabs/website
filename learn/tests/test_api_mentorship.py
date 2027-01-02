@@ -54,7 +54,8 @@ class SqliteD1:
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(BASE_SCHEMA)
         for name in ("0017_mentorship.sql", "0018_mentorship_cleanup.sql",
-                     "0019_mentor_pricing.sql", "0020_mentorship_payments.sql"):
+                     "0019_mentor_pricing.sql", "0020_mentorship_payments.sql", "0020_mentorship_progress.sql",
+                     "0021_mentorship_feedback.sql", "0022_mentorship_date_slots.sql"):
             self.db.executescript((ROOT / "migrations" / name).read_text(encoding="utf-8"))
     def prepare(self, sql):
         return Stmt(self.db, sql)
@@ -633,3 +634,180 @@ async def test_free_and_earlier_bookings_need_no_payment(env):
 async def test_price_below_stripe_minimum_is_refused(env):
     await make_mentor(env)
     assert (await call(env, "PUT", "/api/mentors/me", "mentor", {**EDIT, "price_cents": 49}))[0] == 400
+
+
+async def test_goals_progress_ownership_and_deletion(env):
+    start = (await make_mentor(env))[0]
+    goals = "/api/mentorship/goals"
+    new = {"learner_id": "amy", "title": "Learn SQL"}
+    assert (await call(env, "POST", goals, "mentor", new))[0] == 403
+    bid = (await book(env, "amy", start))[1]["data"]["id"]
+    await action(env, bid, "accept", "mentor")
+    gid = (await call(env, "POST", goals, "mentor", new))[1]["data"]["id"]
+    step = (await call(env, "POST", f"{goals}/{gid}/milestones", "mentor",
+                       {"title": "Joins"}))[1]["data"]["id"]
+    one_step = f"/api/mentorship/milestones/{step}"
+    assert (await call(env, "PATCH", one_step, "amy", {"title": "x"}))[0] == 403
+    assert (await call(env, "PATCH", one_step, "ben", {"status": "completed"}))[0] == 404
+    assert (await call(env, "PATCH", one_step, "amy", {"status": "completed"}))[0] == 200
+    assert (await call(env, "GET", goals, "amy"))[1]["data"][0]["percent"] == 100
+    env.DB.db.execute("UPDATE users SET password_hash='deleted:x' WHERE id='amy'")
+    assert env.DB.db.execute("SELECT COUNT(*) FROM mentorship_milestones").fetchone()[0] == 0
+
+
+async def test_verification_is_admin_only(env):
+    await make_mentor(env)
+    path = "/api/admin/mentors/mentor/verification"
+    body = {"status": "verified"}
+    assert (await call(env, "POST", path, "mentor", body))[0] == 401
+    assert (await call(env, "POST", path, body=body, admin=True))[0] == 200
+    seen = (await call(env, "GET", "/api/mentors/mentor"))[1]["data"]
+    assert (seen["verification"], seen["completed_sessions"]) == ("verified", 0)
+
+
+async def test_dashboard_summary(env):
+    await finished_booking(env)
+
+    data = (
+        await call(env, "GET", "/api/mentorship/summary/learner", "amy")
+    )[1]["data"]
+
+    assert data["counts"] == {"completed": 1}
+    assert data["people"][0]["completed"] == 1
+
+    other = (
+        await call(env, "GET", "/api/mentorship/summary/mentor", "ben")
+    )[1]["data"]
+
+    assert other["people"] == []
+
+async def test_calendar_slot_with_custom_length(env):
+    import datetime as dt
+
+    await make_mentor(env)
+    day = (dt.date.today() + dt.timedelta(days=30)).isoformat()
+    body = {
+        "role": "mentor",
+        "day": day,
+        "tz": "UTC",
+        "slots": [{"start_min": 600, "minutes": 45}],
+    }
+
+    path = "/api/mentorship/slots"
+    bad = {**body, "slots": [{"start_min": 600, "minutes": 0}]}
+
+    assert (await call(env, "PUT", path, "mentor", bad))[0] == 400
+    assert (await call(env, "PUT", path, "mentor", body))[0] == 200
+
+    start = (await call(env, "GET", path + "?role=mentor", "mentor"))[1]["data"][0]["start_ts"]
+
+    assert (await book(env, "amy", start))[0] == 200
+
+    row = env.DB.db.execute(
+        "SELECT end_ts-start_ts FROM mentorship_bookings"
+    ).fetchone()
+
+    assert row[0] == 2700
+
+
+async def test_booking_is_refused_when_the_length_changed(env):
+    start = (await make_mentor(env))[0]
+    body = {"mentor_id": "mentor", "start_ts": start, "topic": "t", "objectives": "o"}
+    assert (await call(env, "POST", BOOKINGS, "amy", {**body, "end_ts": start + 60}))[0] == 409
+    assert count(env, "mentorship_bookings") == 0
+    slots = (await call(env, "GET", "/api/mentors/mentor/slots"))[1]["data"]
+    end = next(s["end_ts"] for s in slots if s["start_ts"] == start)
+    assert (await call(env, "POST", BOOKINGS, "amy", {**body, "end_ts": end}))[0] == 200
+
+
+async def test_feedback_permissions(env):
+    start = (await make_mentor(env))[0]
+    bid = (await book(env, "amy", start))[1]["data"]["id"]
+    path = f"{BOOKINGS}/{bid}/feedback"
+    good = {"rating": 4, "comment": "Good"}
+    assert (await call(env, "POST", path, "mentor", good))[0] == 409
+    await action(env, bid, "accept", "mentor")
+    env.DB.db.execute("UPDATE mentorship_bookings SET start_ts=1, end_ts=3601")
+    await action(env, bid, "complete", "mentor")
+    assert (await call(env, "POST", path, "mentor", good))[0] == 200
+    for method in ("POST", "PUT", "DELETE"):
+        assert (await call(env, method, path, "ben", good))[0] == 404
+    for method in ("PUT", "DELETE"):
+        assert (await call(env, method, path, "amy", good))[0] == 403
+    seen = (await call(env, "GET", "/api/mentorship/feedback", "amy"))[1]["data"]
+    assert seen[0]["feedback"]["comment"] == "Good"
+    public = (await call(env, "GET", "/api/mentors/mentor/reviews"))[1]["data"]
+    assert public["reviews"] == []
+    env.DB.db.execute("UPDATE users SET password_hash='deleted:x' WHERE id='mentor'")
+    row = env.DB.db.execute("SELECT comment FROM mentorship_learner_feedback").fetchone()
+    assert row[0] == ""
+
+
+async def test_cross_site_admin_post_is_blocked(env):
+    await call(env, "POST", "/api/mentors/apply", "mentor", APPLICATION)
+    req = MockRequest(
+        method="POST", url="http://localhost/api/admin/mentors/mentor/approve",
+        headers={"Authorization": "Basic " + base64.b64encode(b"admin:pw").decode(),
+                 "Sec-Fetch-Site": "cross-site"})
+    assert (await worker._dispatch(req, env)).status == 403
+
+
+async def test_nonexistent_local_time_is_rejected(env, monkeypatch):
+    import mentorship_slots
+    await make_mentor(env)
+    monkeypatch.setattr(mentorship_slots, "time",
+                        SimpleNamespace(time=lambda: 1798761600))  # 1 Jan 2027
+    body = {"role": "mentor", "day": "2027-03-14", "tz": "America/New_York",
+            "slots": [{"start_min": 150, "minutes": 30}]}
+    assert (await call(env, "PUT", "/api/mentorship/slots", "mentor", body))[0] == 400
+
+def test_origin_fallback_compares_scheme():
+    import mentorship
+
+    def req(origin):
+        return SimpleNamespace(url="https://example.com/x", headers={"Origin": origin})
+
+    assert mentorship.cross_site(req("http://example.com"))
+    assert mentorship.cross_site(req("https://other.com"))
+    assert not mentorship.cross_site(req("https://example.com"))
+
+
+async def test_review_edit_and_delete_permissions(env):
+    start = (await make_mentor(env))[0]
+    bid = (await book(env, "amy", start))[1]["data"]["id"]
+    base = f"{BOOKINGS}/{bid}"
+    good = {"rating": 4, "comment": "Good"}
+    assert (await call(env, "PUT", f"{base}/review", "amy", good))[0] == 409
+    await action(env, bid, "accept", "mentor")
+    env.DB.db.execute("UPDATE mentorship_bookings SET start_ts=1, end_ts=3601")
+    await action(env, bid, "complete", "mentor")
+    assert (await call(env, "POST", f"{base}/review", "amy", good))[0] == 200
+    assert (await call(env, "POST", f"{base}/feedback", "mentor", good))[0] == 200
+    for method in ("PUT", "DELETE"):
+        assert (await call(env, method, f"{base}/review", "ben", good))[0] == 404
+        assert (await call(env, method, f"{base}/review", "mentor", good))[0] == 403
+    changed = {"rating": 2, "comment": "Changed"}
+    assert (await call(env, "PUT", f"{base}/review", "amy", changed))[0] == 200
+    review = (await call(env, "GET", "/api/mentors/mentor/reviews"))[1]["data"]["reviews"][0]
+    assert (review["rating"], review["review"], review["edited"]) == (2, "Changed", True)
+    assert (await call(env, "PUT", f"{base}/review", "amy", {"rating": 3, "comment": ""}))[0] == 200
+    assert (await call(env, "PUT", f"{base}/feedback", "mentor", {"rating": 3, "comment": ""}))[0] == 400
+    assert (await call(env, "DELETE", f"{base}/review", "amy"))[0] == 200
+    assert (await call(env, "DELETE", f"{base}/review", "amy"))[0] == 404
+    env.DB.db.execute("UPDATE users SET password_hash='deleted:x' WHERE id='amy'")
+    assert env.DB.db.execute(
+        "SELECT COUNT(*) FROM mentorship_learner_feedback").fetchone()[0] == 0
+
+async def test_booking_fails_if_start_passes_before_insert(env, monkeypatch):
+    import mentorship
+    await make_mentor(env)
+
+    async def stale_offer(*args):
+        return {1000: 60}  # already in the past for the database clock
+
+    monkeypatch.setattr(mentorship, "offered", stale_offer)
+    monkeypatch.setattr(mentorship, "time", SimpleNamespace(time=lambda: 0))
+    status, res = await book(env, "amy", 1000)
+    assert status == 409
+    assert res["error"] == "That time is no longer available. Reload and try again."
+    assert count(env, "mentorship_bookings") == 0

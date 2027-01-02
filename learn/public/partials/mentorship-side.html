@@ -1,0 +1,101 @@
+
+<style>
+  .shell{display:grid;gap:1.5rem}.side a{display:block;padding:.6rem .75rem;border-left:3px solid transparent;font-weight:700;text-decoration:none!important}
+  .side a[aria-current]{border-color:var(--gold);background:#d4af3722}
+  .sec[hidden]{display:none}#menu{margin-bottom:.75rem}
+  .cal{display:grid;grid-template-columns:repeat(7,1fr);gap:.25rem;text-align:center}
+  .cal button{min-height:40px;border:1px solid var(--line);border-radius:4px}
+  .cal button[aria-pressed=true]{background:var(--gold);color:#080808}.cal button.has{border:2px solid var(--gold)}
+  .cal button:disabled{opacity:.35}
+  .slot{display:grid;grid-template-columns:repeat(auto-fit,minmax(5.5rem,1fr));gap:.5rem;align-items:end}
+  @media(min-width:900px){.shell{grid-template-columns:13rem minmax(0,1fr)}#menu{display:none}.side{position:sticky;top:90px;align-self:start}}
+  @media(max-width:899px){.side{position:fixed;inset:77px auto 0 0;width:16rem;z-index:40;background:var(--card);border-right:1px solid var(--line);padding:1rem;overflow:auto;display:none}.side.open{display:block}}
+</style>
+<script>
+let day = '', month = new Date(), saved = [];
+const iso = d => d.toLocaleDateString('sv-SE');
+const opts = (list, now) => list.map(v => `<option ${v == now ? 'selected' : ''}>${v}</option>`).join('');
+
+function slotRow(s = {start_min: 540, minutes: ''}) {
+  const hour = Math.floor(s.start_min / 60);
+  return `<div class="slot"><label>Hour<select class="mi" data-k="h">${opts([...Array(12)].map((_, i) => i + 1), hour % 12 || 12)}</select></label>
+    <label>Minutes<select class="mi" data-k="m">${opts([...Array(60)].map((_, i) => String(i).padStart(2, '0')), String(s.start_min % 60).padStart(2, '0'))}</select></label>
+    <label>AM / PM<select class="mi" data-k="p">${opts(['AM', 'PM'], hour < 12 ? 'AM' : 'PM')}</select></label>
+    <label>Length (min)<input class="mi" data-k="d" type="number" min="5" max="480" step="1" value="${s.minutes}" required></label>
+    <button type="button" class="mb alt" data-remove>Remove</button></div>`;
+}
+const drafts = {};
+function readRows() {
+  return [...$('rows').children].map(row => {
+    const v = k => row.querySelector(`[data-k="${k}"]`).value;
+    return {start_min: (v('h') % 12 + (v('p') === 'PM' ? 12 : 0)) * 60 + Number(v('m')), minutes: v('d')};
+  });
+}
+
+const keep = () => { if ($('day')) drafts[day] = readRows(); };
+function draw() {
+  const dayZone = saved.find(s => s.day === day)?.tz || zone;
+  const y = month.getFullYear(), m = month.getMonth(), today = iso(new Date());
+  const last = iso(new Date(Date.now() + 90 * 864e5));
+  const cells = [...Array((new Date(y, m, 1).getDay() + 6) % 7)].map(() => '<span></span>');
+
+  for (let n = 1; n <= new Date(y, m + 1, 0).getDate(); n++) {
+    const d = iso(new Date(y, m, n));
+    cells.push(`<button type="button" data-day="${d}" aria-pressed="${d === day}" class="${saved.some(s => s.day === d) ? 'has' : ''}" ${d < today || d > last ? 'disabled' : ''}>${n}</button>`);
+  }
+
+  $('calendar').innerHTML = `<div class="mc"><button type="button" class="mb alt" data-move="-1">Previous</button>
+    <b>${month.toLocaleDateString([], {month: 'long', year: 'numeric'})}</b> <button type="button" class="mb alt" data-move="1">Next</button>
+    <div class="cal">${['Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa', 'Su'].map(d => `<b>${d}</b>`).join('')}${cells.join('')}</div></div>
+    ${day ? `<form id="day" class="mc"><h2>${h(day)}</h2><p class="muted">Times are in ${h(dayZone)}.</p>
+      <div id="rows">${(drafts[day] || saved.filter(s => s.day === day)).map(slotRow).join('')}</div>
+      <button type="button" class="mb alt" data-add>Add time slot</button><button class="mb">Save day</button></form>` : empty('Select a date to add times.')}`;
+
+    if (day) onSubmit($('day'), async () => {
+    const saving = day;            // the selection can change while we wait
+    const rows = readRows();
+    const sent = JSON.stringify(rows);
+    const slots = rows.map(s => ({...s, minutes: Number(s.minutes)}));
+    await api('/api/mentorship/slots', 'PUT', {role, day: saving, tz: dayZone, slots});
+    const latest = await api('/api/mentorship/slots?role=' + role);
+    keep();                        // capture the form on screen now
+    if (JSON.stringify(drafts[saving]) === sent) delete drafts[saving];
+    saved = latest;
+    draw();
+    say('Availability saved.');
+  });
+}
+
+async function calendar() {
+  saved = await api('/api/mentorship/slots?role=' + role);
+  draw();
+}
+
+$('calendar').onclick = e => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  if (b.dataset.move) { keep(); month = new Date(month.getFullYear(), month.getMonth() + Number(b.dataset.move), 1); draw(); }
+  else if (b.dataset.day) { keep(); day = b.dataset.day; draw(); }
+  else if ('add' in b.dataset) $('rows').insertAdjacentHTML('beforeend', slotRow());
+  else if ('remove' in b.dataset) b.parentElement.remove();
+};
+
+function show() {
+  const names = ['overview', 'profile', 'availability', 'people-sec', 'sessions', 'feedback-sec'];
+  const now = names.includes(location.hash.slice(1)) ? location.hash.slice(1) : 'overview';
+  document.querySelectorAll('.sec').forEach(s => s.hidden = s.id !== now);
+  document.querySelectorAll('.side a[href^="#"]').forEach(a =>
+    a.hash === '#' + now ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current'));
+  drawer(false);
+}
+
+function drawer(open) {
+  $('side').classList.toggle('open', open);
+  $('menu').setAttribute('aria-expanded', open);
+}
+
+addEventListener('hashchange', show);
+addEventListener('keydown', e => {
+  if (e.key === 'Escape') drawer(false);
+});
+</script>

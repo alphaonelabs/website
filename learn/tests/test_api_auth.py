@@ -7,7 +7,16 @@ import hashlib
 import json
 from unittest.mock import AsyncMock
 import pytest
-from tests.helpers import load_worker, MockRequest, MockRow, MockDB, make_env, make_stmt, json_request
+
+from tests.helpers import (
+    MockDB,
+    MockRequest,
+    MockRow,
+    json_request,
+    load_worker,
+    make_env,
+    make_stmt,
+)
 
 worker = load_worker()
 
@@ -16,8 +25,9 @@ JWT = "test-jwt-secret"
 
 
 @pytest.fixture(autouse=True)
-def clear_auth_rate_limit_state():
+def clear_auth_rate_limit_state(monkeypatch):
     worker._AUTH_RATE_LIMIT_STATE.clear()
+    monkeypatch.setattr(worker, "send_verification_email", AsyncMock(return_value=True))
     yield
     worker._AUTH_RATE_LIMIT_STATE.clear()
 
