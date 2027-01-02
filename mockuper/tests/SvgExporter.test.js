@@ -30,12 +30,27 @@ test('button SVG includes its geometry and text', () => {
         text: 'Save', zIndex: 0
     });
     assert.match(svg, /<rect x="12" y="34" width="120" height="40"/);
-    assert.match(svg, />Save<\/text>/);
+    assert.match(svg, />Save<\/tspan>/);
+});
+
+test('long labels wrap within the current component bounds', () => {
+    const button = { type: 'button', x: 12, y: 34, width: 90, height: 40, text: 'Save project settings' };
+    const narrow = elementToSvg(button);
+    const wide = elementToSvg({ ...button, width: 400 });
+    assert.match(narrow, /<svg x="23" y="45" width="68" height="18" overflow="hidden">/);
+    assert.equal((narrow.match(/<tspan /g) || []).length, 3);
+    assert.equal((wide.match(/<tspan /g) || []).length, 1);
+});
+
+test('input text is centered and image placeholders include their editable label', () => {
+    const element = { x: 0, y: 0, width: 200, height: 80, text: 'Logo & preview' };
+    assert.match(elementToSvg({ ...element, type: 'input' }), /text-anchor="middle"[^>]*><tspan x="90"/);
+    assert.match(elementToSvg({ ...element, type: 'image' }), /Logo &amp; preview/);
 });
 
 test('text SVG escapes XML-sensitive characters', () => {
     const svg = elementToSvg({
-        id: 'text-1', type: 'text', x: 0, y: 0, width: 100, height: 30,
+        id: 'text-1', type: 'text', x: 0, y: 0, width: 250, height: 40,
         text: '<Heading & "notes">', zIndex: 0
     });
     assert.match(svg, /&lt;Heading &amp; &quot;notes&quot;&gt;/);
@@ -71,9 +86,9 @@ test('mobile SVG includes header, footer, and page text', () => {
 
 test('unsupported component types return an SVG comment instead of invalid markup', () => {
     const svg = elementToSvg({
-        id: 'custom-1', type: 'custom', x: 0, y: 0, width: 10, height: 10, text: ''
+        id: 'custom-1', type: 'custom--widget', x: 0, y: 0, width: 10, height: 10, text: ''
     });
-    assert.match(svg, /^<!-- Unsupported Mockuper element type: custom -->$/);
+    assert.equal(svg, '<!-- Unsupported Mockuper element type -->');
 });
 
 test('page SVG is valid, includes a white background, and sorts by z-index', () => {
