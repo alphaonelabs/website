@@ -514,10 +514,10 @@ Owner note: make sure we have this all setup and working
 Next step: Needs validation or deeper parity work before legacy reference can be removed.
 
 47. `web/templates/courses/delete_material_confirm.html`
-Status: Partial replacement
-Current comparable: `public/activity.html`
+Status: First-class replacement
+Current comparable: `public/activity-detail.html`
 Owner note: make sure we have this all setup and working
-Next step: Needs validation or deeper parity work before legacy reference can be removed.
+Next step: Implemented `DELETE /api/activities/:id/materials/:file_id` and host delete action in `public/activity-detail.html`.
 
 48. `web/templates/courses/detail.html`
 Status: First-class replacement
@@ -610,10 +610,10 @@ Owner note: make sure we have this all setup and working
 Next step: Needs validation or deeper parity work before legacy reference can be removed.
 
 63. `web/templates/courses/upload_material.html`
-Status: Partial replacement
-Current comparable: `public/activity.html`
+Status: First-class replacement
+Current comparable: `public/activity-detail.html`
 Owner note: make sure we have this all setup and working
-Next step: Needs validation or deeper parity work before legacy reference can be removed.
+Next step: Implemented `POST /api/activities/:id/materials`, `GET /api/activities/:id/materials/:file_id`, presigned R2 fallback, and materials UI in `public/activity-detail.html`.
 
 64. `web/templates/dashboard/student.html`
 Status: Partial replacement

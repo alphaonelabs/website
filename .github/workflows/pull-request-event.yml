@@ -1,0 +1,20 @@
+name: Pull Request Event
+
+# GitHub blocks pull_request_target on public repositories, and runs for fork PRs
+# only get a read-only token. This workflow does nothing except finish; the
+# workflows listening for it ("Peer Review Reminder", "Check Unresolved PR
+# Conversations") then run from main with a token that can write.
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+  pull_request_review:
+    types: [submitted, dismissed]
+
+permissions: {}
+
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "${{ github.event_name }} ${{ github.event.action }} on PR ${{ github.event.pull_request.number }}"
