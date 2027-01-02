@@ -1,15 +1,22 @@
 name: Enforce Issue-Linked PRs
 
 on:
-  pull_request_target:
-    types: [opened, reopened, edited, synchronize]
+  workflow_run:
+    workflows: [Pull Request Event]
+    types: [completed]
 
 permissions:
   pull-requests: write
   issues: read
 
+concurrency:
+  group: issue-link-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
 jobs:
   check-issue-link:
+    # The relay also runs for reviews, which don't change the linked issues.
+    if: github.event.workflow_run.event == 'pull_request'
     runs-on: ubuntu-latest
     name: Check PR has linked issue
     steps:
@@ -18,9 +25,23 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
-            const pr = context.payload.pull_request;
-            const prNumber = pr.number;
             const repo = context.repo;
+            const run = context.payload.workflow_run;
+            if (!run.head_repository) {
+              console.log('The head repository no longer exists. Nothing to do.');
+              return;
+            }
+            const { data: [pr] } = await github.rest.pulls.list({
+              owner: repo.owner,
+              repo: repo.repo,
+              state: 'open',
+              head: `${run.head_repository.owner.login}:${run.head_branch}`,
+            });
+            if (!pr) {
+              console.log(`No open PR for ${run.head_branch}. Nothing to do.`);
+              return;
+            }
+            const prNumber = pr.number;
 
             console.log(`Checking PR #${prNumber} by ${pr.user.login} for linked issues in Development section`);
 
@@ -96,7 +117,9 @@ jobs:
                 console.log(`No issues linked via the Development section`);
               }
             } catch (error) {
-              console.log(`GraphQL error when checking linked issues: ${error.message}`);
+              // A failed lookup doesn't mean there's no linked issue, so don't close the PR.
+              core.warning(`Could not check linked issues for PR #${prNumber}: ${error.message}`);
+              return;
             }
 
             // If no valid open issues are linked via Development section, comment and close
