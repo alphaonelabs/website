@@ -2027,6 +2027,18 @@ async def init_db(env):
             views INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (day, path)
         )""",
+        # Encrypted session changes survive a failed recipient lookup or delivery.
+        """CREATE TABLE IF NOT EXISTS session_notification_jobs (
+            id           TEXT PRIMARY KEY,
+            payload      TEXT NOT NULL,
+            available_at TEXT NOT NULL DEFAULT (datetime('now')),
+            created_at   TEXT NOT NULL DEFAULT (datetime('now'))
+        )""",
+        """CREATE TABLE IF NOT EXISTS session_notification_deliveries (
+            job_id  TEXT NOT NULL REFERENCES session_notification_jobs(id) ON DELETE CASCADE,
+            user_id TEXT NOT NULL,
+            PRIMARY KEY (job_id, user_id)
+        )""",
     ]
     for sql in legacy_tables:
         await env.DB.prepare(sql).run()
@@ -5080,6 +5092,17 @@ async def _deliver_session_job(env, job_id):
             return
         event, payload = json.loads(await decrypt_aes(job.payload, env.ENCRYPTION_KEY))
         payload["job_id"] = job_id
+        if event == "SESSION_UPDATED":
+            # A retry can run after a later edit, so always announce the current schedule.
+            current = await env.DB.prepare(
+                "SELECT title,start_time,end_time,status FROM sessions WHERE id=?"
+            ).bind(payload["session_id"]).first()
+            if not current or current.status == "cancelled":  # a cancellation has its own job
+                await env.DB.prepare("DELETE FROM session_notification_jobs WHERE id=?").bind(job_id).run()
+                return
+            payload.update(
+                session_title=current.title, start_time=current.start_time, end_time=current.end_time,
+            )
         await _EVENT_HANDLERS[event](env, payload)
         await env.DB.prepare("DELETE FROM session_notification_jobs WHERE id=?").bind(job_id).run()
     except Exception as exc:

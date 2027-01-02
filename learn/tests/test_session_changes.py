@@ -8,6 +8,7 @@ These tests run the real SQL on SQLite, built from the real migrations.
 import base64
 import json
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -199,6 +200,23 @@ class TestSessionChangeEmails:
         await worker._retry_session_jobs(make_env(db=db))
         await worker._retry_session_jobs(make_env(db=db))
         assert len(emails) == len(_notes(db)) == 1
+        assert not db.rows("SELECT id FROM session_notification_jobs")
+
+    @pytest.mark.parametrize("cancel", [False, True])
+    async def test_late_retry_never_announces_an_old_schedule(self, db, emails, monkeypatch, cancel):
+        _add_learner(db, "learner")
+        with monkeypatch.context() as patch:
+            patch.setattr(worker, "_deliver_session_job", AsyncMock())  # the first delivery fails
+            assert (await _patch(db, {"start_time": "2031-03-04 10:00", "end_time": "2031-03-04 11:00"})).status == 200
+        if cancel:
+            await _cancel(db)
+        else:
+            db.con.execute("UPDATE sessions SET start_time='2032-05-06 10:00', end_time='2032-05-06 11:00'")
+        emails.clear()
+        await worker._retry_session_jobs(make_env(db=db))
+        assert len(emails) == (0 if cancel else 1)
+        assert "2031" not in str(emails)
+        assert cancel or "2032" in str(emails)
         assert not db.rows("SELECT id FROM session_notification_jobs")
 
     async def test_user_text_is_escaped(self, db, emails):
