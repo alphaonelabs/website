@@ -3,7 +3,8 @@ name: Pull Request Event
 # GitHub blocks pull_request_target on public repositories, and runs for fork PRs
 # only get a read-only token. This workflow does nothing except finish; the
 # workflows listening for it ("Peer Review Reminder", "Check Unresolved PR
-# Conversations") then run from main with a token that can write.
+# Conversations", "Enforce Issue-Linked PRs") then run from main with a token
+# that can write.
 
 on:
   pull_request:

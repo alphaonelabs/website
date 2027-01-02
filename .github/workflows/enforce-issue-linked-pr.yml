@@ -1,15 +1,22 @@
 name: Enforce Issue-Linked PRs
 
 on:
-  pull_request_target:
-    types: [opened, reopened, edited, synchronize]
+  workflow_run:
+    workflows: [Pull Request Event]
+    types: [completed]
 
 permissions:
   pull-requests: write
   issues: read
 
+concurrency:
+  group: issue-link-${{ github.event.workflow_run.event }}-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
 jobs:
   check-issue-link:
+    # The relay also runs for reviews, which don't change the linked issues.
+    if: github.event.workflow_run.event == 'pull_request'
     runs-on: ubuntu-latest
     name: Check PR has linked issue
     steps:
@@ -18,135 +25,158 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
-            const pr = context.payload.pull_request;
-            const prNumber = pr.number;
             const repo = context.repo;
-
-            console.log(`Checking PR #${prNumber} by ${pr.user.login} for linked issues in Development section`);
-
-            // Check for exempt users (including all GitHub Copilot bot variations)
-            const exemptUsers = ['A1L13N', 'Copilot', 'copilot', 'copilot-swe-agent[bot]', 'copilot[bot]', 'github-copilot[bot]'];
-            if (exemptUsers.includes(pr.user.login)) {
-              console.log(`PR author ${pr.user.login} is exempt from issue link requirement`);
+            const run = context.payload.workflow_run;
+            if (!run.head_repository) {
+              console.log('The head repository no longer exists. Nothing to do.');
               return;
             }
+            const prs = await github.paginate(github.rest.pulls.list, {
+              owner: repo.owner,
+              repo: repo.repo,
+              state: 'open',
+              head: `${run.head_repository.owner.login}:${run.head_branch}`,
+            });
+            console.log(`Found ${prs.length} open PR(s) for ${run.head_branch}`);
 
-            // Check if PR is from a copilot branch
-            const branchName = pr.head.ref;
-            if (branchName.startsWith('copilot/')) {
-              console.log(`PR branch ${branchName} starts with 'copilot/', exempt from issue link requirement`);
-              return;
+            // One branch can have PRs against different bases, so check each of them
+            for (const pr of prs) {
+              await checkIssueLink(pr);
             }
 
-            // Check for exempt labels
-            const exemptLabels = ['dependencies', 'documentation', 'typo', 'ci', 'chore'];
-            const hasExemptLabel = pr.labels?.some(label => exemptLabels.includes(label.name.toLowerCase()));
-            if (hasExemptLabel) {
-              console.log(`PR has exempt label, skipping issue link check`);
-              return;
-            }
+            async function checkIssueLink(pr) {
+              const prNumber = pr.number;
 
-            // Check for exempt title prefixes
-            const exemptPrefixes = ['docs:', 'chore:', 'deps:', 'ci:'];
-            if (exemptPrefixes.some(prefix => pr.title.toLowerCase().startsWith(prefix))) {
-              console.log(`PR has exempt prefix in title, skipping issue link check`);
-              return;
-            }
+              console.log(`Checking PR #${prNumber} by ${pr.user.login} for linked issues in Development section`);
 
-            // Check linked issues in the Development section using GraphQL
-            try {
-              const query = `
-                query($owner:String!, $repo:String!, $pr_number:Int!) {
-                  repository(owner:$owner, name:$repo) {
-                    pullRequest(number:$pr_number) {
-                      closingIssuesReferences(first:10) {
-                        nodes {
-                          number
-                          title
-                          state
+              // Check for exempt users (including all GitHub Copilot bot variations)
+              const exemptUsers = ['A1L13N', 'Copilot', 'copilot', 'copilot-swe-agent[bot]', 'copilot[bot]', 'github-copilot[bot]'];
+              if (exemptUsers.includes(pr.user.login)) {
+                console.log(`PR author ${pr.user.login} is exempt from issue link requirement`);
+                return;
+              }
+
+              // Check if PR is from a copilot branch
+              const branchName = pr.head.ref;
+              if (branchName.startsWith('copilot/')) {
+                console.log(`PR branch ${branchName} starts with 'copilot/', exempt from issue link requirement`);
+                return;
+              }
+
+              // Check for exempt labels
+              const exemptLabels = ['dependencies', 'documentation', 'typo', 'ci', 'chore'];
+              const hasExemptLabel = pr.labels?.some(label => exemptLabels.includes(label.name.toLowerCase()));
+              if (hasExemptLabel) {
+                console.log(`PR has exempt label, skipping issue link check`);
+                return;
+              }
+
+              // Check for exempt title prefixes
+              const exemptPrefixes = ['docs:', 'chore:', 'deps:', 'ci:'];
+              if (exemptPrefixes.some(prefix => pr.title.toLowerCase().startsWith(prefix))) {
+                console.log(`PR has exempt prefix in title, skipping issue link check`);
+                return;
+              }
+
+              // The reminder is posted once and removed when an open issue is linked
+              const heading = '🚨 Missing Open Issue Link';
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner: repo.owner,
+                repo: repo.repo,
+                issue_number: prNumber,
+                per_page: 100,
+              });
+              const previousComment = comments.find(comment =>
+                comment.user?.login === 'github-actions[bot]' && comment.body.includes(heading)
+              );
+
+              // Check linked issues in the Development section using GraphQL
+              try {
+                const query = `
+                  query($owner:String!, $repo:String!, $pr_number:Int!) {
+                    repository(owner:$owner, name:$repo) {
+                      pullRequest(number:$pr_number) {
+                        closingIssuesReferences(first:10) {
+                          nodes {
+                            number
+                            title
+                            state
+                          }
                         }
                       }
                     }
                   }
-                }
-              `;
+                `;
 
-              const variables = {
-                owner: repo.owner,
-                repo: repo.repo,
-                pr_number: prNumber
-              };
+                const variables = {
+                  owner: repo.owner,
+                  repo: repo.repo,
+                  pr_number: prNumber
+                };
 
-              const result = await github.graphql(query, variables);
-              const linkedIssues = result.repository.pullRequest.closingIssuesReferences.nodes;
+                const result = await github.graphql(query, variables);
+                const linkedIssues = result.repository.pullRequest.closingIssuesReferences.nodes;
 
-              if (linkedIssues && linkedIssues.length > 0) {
-                const openIssues = linkedIssues.filter(issue => issue.state === 'OPEN');
+                if (linkedIssues && linkedIssues.length > 0) {
+                  const openIssues = linkedIssues.filter(issue => issue.state === 'OPEN');
 
-                if (openIssues.length > 0) {
-                  console.log(`Found ${openIssues.length} open issue(s) linked via Development section:`);
-                  for (const issue of openIssues) {
-                    console.log(`- #${issue.number}: ${issue.title}`);
+                  if (openIssues.length > 0) {
+                    console.log(`Found ${openIssues.length} open issue(s) linked via Development section:`);
+                    for (const issue of openIssues) {
+                      console.log(`- #${issue.number}: ${issue.title}`);
+                    }
+                    if (previousComment) {
+                      await github.rest.issues.deleteComment({
+                        owner: repo.owner,
+                        repo: repo.repo,
+                        comment_id: previousComment.id,
+                      });
+                      console.log(`Removed the missing link reminder from PR #${prNumber}`);
+                    }
+                    return;
+                  } else {
+                    console.log(`All linked issues are closed. PRs should link to an open issue.`);
                   }
-                  return;
                 } else {
-                  console.log(`All linked issues are closed. PRs must link to an open issue.`);
+                  console.log(`No issues linked via the Development section`);
                 }
-              } else {
-                console.log(`No issues linked via the Development section`);
+              } catch (error) {
+                // A failed lookup doesn't mean there's no linked issue, so don't remind anyone.
+                core.warning(`Could not check or update the issue link reminder for PR #${prNumber}: ${error.message}`);
+                return;
               }
-            } catch (error) {
-              console.log(`GraphQL error when checking linked issues: ${error.message}`);
+
+              // No open issue is linked: remind the author, but leave the PR open
+              const message = [
+                `## ${heading}`,
+                '',
+                `Hi @${pr.user.login}! This pull request isn't linked to an **open issue** yet.`,
+                '',
+                '**How to fix this:** add a line like `Fixes #123` to the description, using the number of the open issue this PR solves. If there is no issue yet, please open one first.',
+                '',
+                'Your PR stays open. This reminder is removed the next time you push after linking an issue.',
+                '',
+                'Thank you!',
+              ].join('\n');
+
+              if (!previousComment) {
+                await github.rest.issues.createComment({
+                  owner: repo.owner,
+                  repo: repo.repo,
+                  issue_number: prNumber,
+                  body: message,
+                });
+                console.log(`Reminded PR #${prNumber} about the missing issue link`);
+              } else if (previousComment.body !== message) {
+                // Older reminders said the PR would be closed
+                await github.rest.issues.updateComment({
+                  owner: repo.owner,
+                  repo: repo.repo,
+                  comment_id: previousComment.id,
+                  body: message,
+                });
+                console.log(`Updated the missing link reminder on PR #${prNumber}`);
+              } else {
+                console.log(`Already reminded PR #${prNumber}, skipping duplicate comment`);
+              }
             }
-
-            // If no valid open issues are linked via Development section, comment and close
-            const { data: comments } = await github.rest.issues.listComments({
-              owner: repo.owner,
-              repo: repo.repo,
-              issue_number: prNumber,
-            });
-
-            const botUserName = 'github-actions[bot]';
-            const previousComment = comments.find(comment =>
-              comment.user.login === botUserName &&
-              comment.body.includes('🚨 Missing Open Issue Link')
-            );
-
-            if (!previousComment) {
-              const message = `
-              ## 🚨 Missing Open Issue Link
-
-              This pull request does not reference any **open GitHub issue via the Development section**.
-
-              PRs must be linked to an open issue using GitHub’s "Development" section (on the right sidebar).
-
-              **How to fix this:**
-              - Go to the PR page.
-              - Use the "Link issue" option in the Development section.
-              - Select an appropriate open issue.
-
-              This PR will be automatically closed. You can reopen it after linking an open issue.
-
-              Thank you!
-              `;
-
-              await github.rest.issues.createComment({
-                owner: repo.owner,
-                repo: repo.repo,
-                issue_number: prNumber,
-                body: message
-              });
-
-              console.log(`Commented on PR #${prNumber} about missing Development section link`);
-            } else {
-              console.log(`Already commented about missing link, skipping duplicate comment`);
-            }
-
-            await github.rest.pulls.update({
-              owner: repo.owner,
-              repo: repo.repo,
-              pull_number: prNumber,
-              state: 'closed'
-            });
-
-            console.log(`Closed PR #${prNumber} due to missing Development section link`);
