@@ -558,7 +558,15 @@ function drawGrid(w, h, dark) {
     if (Math.abs(y) < yStep * 0.01) continue;
     const { py } = toPixel(0, y);
     const label = GraphFormat.formatAxisLabel(y, yStep);
-    if (lx - ctx.measureText(label).width < 0) continue;
+    if (lx - ctx.measureText(label).width < 0) {
+      // The y-axis is off the left edge (or the label is longer than the space
+      // beside it): keep the label visible by drawing it left-aligned instead
+      // of dropping every label on the axis.
+      ctx.textAlign = 'left';
+      ctx.fillText(label, 2, py);
+      ctx.textAlign = 'right';
+      continue;
+    }
     ctx.fillText(label, lx, py);
   }
 }
