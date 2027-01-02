@@ -549,13 +549,14 @@ function tickFormatter(step) {
   return value => {
     if (Math.abs(value) < step / 2 || value === 0) return '0';
     const digits = Math.max(1, Math.floor(Math.log10(Math.abs(value))) - place + 1);
-    return formatCoordinate(value, digits);
+    return formatCoordinate(value, digits, step);
   };
 }
 
-function formatCoordinate(value, digits) {
-  // Use the shortest round-trip representation near the precision limit.
-  const rounded = digits >= 16 ? value : Number(value.toPrecision(digits));
+function formatCoordinate(value, digits, step = 0) {
+  // Only normalize 16-digit ticks when grid spacing safely exceeds rounding noise.
+  const canRound = digits < 16 || (digits === 16 && step > 2 * Number.EPSILON * Math.abs(value));
+  const rounded = canRound ? Number(value.toPrecision(digits)) : value;
   if (!Number.isFinite(rounded)) return String(value);
   return Math.abs(rounded) >= 1e9 ? rounded.toExponential() : String(rounded);
 }

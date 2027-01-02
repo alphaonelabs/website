@@ -9,25 +9,29 @@ const vm = require('node:vm');
 const html = fs.readFileSync(path.join(__dirname, '../public/calculator.html'), 'utf8');
 const script = html.split('<script>')[1].split('</script>')[0];
 const noop = () => {};
-const labels = [];
-const ctx = {
-  beginPath: noop, moveTo: noop, lineTo: noop, stroke: noop, fill: noop, closePath: noop,
-  clearRect: noop, fillRect: noop, measureText: text => ({ width: text.length * 6 }),
-  fillText(text) { if (Number.isFinite(Number(text))) labels.push(text); },
-};
-const canvas = { getContext: () => ctx, addEventListener: noop, clientWidth: 1000, clientHeight: 600 };
-const info = {};
-const page = vm.createContext({
-  document: {
-    getElementById: id => id === 'view-range' ? info : canvas,
-    documentElement: { classList: { contains: () => false } },
-    addEventListener: noop,
-  },
-  window: { addEventListener: noop },
-  MutationObserver: class { observe() {} },
-});
+let page, labels, info;
 const run = code => vm.runInContext(code, page, { timeout: 1000 });
-run(script);
+
+test.beforeEach(() => {
+  labels = [];
+  const ctx = {
+    beginPath: noop, moveTo: noop, lineTo: noop, stroke: noop, fill: noop, closePath: noop,
+    clearRect: noop, fillRect: noop, measureText: text => ({ width: text.length * 6 }),
+    fillText(text) { if (Number.isFinite(Number(text))) labels.push(text); },
+  };
+  const canvas = { getContext: () => ctx, addEventListener: noop, clientWidth: 1000, clientHeight: 600 };
+  info = {};
+  page = vm.createContext({
+    document: {
+      getElementById: id => id === 'view-range' ? info : canvas,
+      documentElement: { classList: { contains: () => false } },
+      addEventListener: noop,
+    },
+    window: { addEventListener: noop },
+    MutationObserver: class { observe() {} },
+  });
+  run(script);
+});
 
 test('pan right and zoom 40 times', () => {
   run('resetView(); panRight(); for (let i = 0; i < 40; i++) zoomIn()');
@@ -118,4 +122,14 @@ test('grid ticks include decimal endpoints without crossing the bounds', () => {
       assert.ok(Math.abs(tick - expected[i]) <= Number.EPSILON * Math.abs(expected[i]));
     });
   }
+});
+
+test('16-digit grid endpoints survive rounding without merging nearby doubles', () => {
+  const ticks = [...page.gridTicks(2.9999999999999787, 3, 2e-15)];
+  assert.equal(ticks.length, 11);
+  assert.equal(ticks.at(-1), 3);
+  assert.equal(new Set(ticks.map(page.tickFormatter(2e-15))).size, ticks.length);
+
+  const adjacent = [4.0000000000000036, 4.000000000000004];
+  assert.deepEqual(adjacent.map(page.tickFormatter(1e-15)).map(Number), adjacent);
 });
