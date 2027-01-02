@@ -544,7 +544,8 @@ class TestActivityVisibilityGates:
         env = make_env(db=MockDB([make_stmt(first=act)]))
         req = MockRequest(
             method="GET",
-            url=f"http://localhost/api/activities/act-1/calendar.ics?token={token}",
+            url="http://localhost/api/activities/act-1/calendar.ics",
+            headers={"Authorization": f"Bearer {token}"},
         )
         r = await worker.api_activity_calendar_ics("act-1", req, env)
         assert r.status == 404
@@ -558,7 +559,8 @@ class TestActivityVisibilityGates:
         ]))
         req = MockRequest(
             method="GET",
-            url=f"http://localhost/api/activities/act-1/calendar.ics?token={token}",
+            url="http://localhost/api/activities/act-1/calendar.ics",
+            headers={"Authorization": f"Bearer {token}"},
         )
         r = await worker.api_activity_calendar_ics("act-1", req, env)
         assert r.status == 200

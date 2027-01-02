@@ -35,6 +35,8 @@ class MockRequest:
         self.method = method
         self.url = url
         self.headers = dict(headers or {})
+        if "CF-Connecting-IP" not in self.headers:
+            self.headers["CF-Connecting-IP"] = "127.0.0.1"
         self._body = body
 
     async def text(self):
@@ -98,8 +100,10 @@ class MockDB:
     def __init__(self, stmts=None):
         self._stmts = list(stmts or [])
         self._idx = 0
+        self.queries = []
 
-    def prepare(self, _sql):
+    def prepare(self, sql):
+        self.queries.append(sql)
         if self._idx < len(self._stmts):
             stmt = self._stmts[self._idx]
         else:
