@@ -349,8 +349,12 @@ function simPendulum() {
 function simProjectile() {
   const W = canvas.width, H = canvas.height;
   const groundY = H - 40;
+  const launchX = 40;
+  const ballRadius = 8;
+  const edgePadding = ballRadius + 8;
   const scale = 6; // pixels per meter
   let launched = false, px = 0, py = 0, vx = 0, vy = 0, t = 0;
+  let rightmostX, highestY;
   let trail = [];
 
   function computeMetrics() {
@@ -366,8 +370,8 @@ function simProjectile() {
   function launch() {
     const v0 = state.params.speed || 20;
     const a = ((state.params.angle || 45) * Math.PI) / 180;
-    px = 40;
-    py = groundY;
+    px = rightmostX = launchX;
+    py = highestY = groundY;
     vx = v0 * Math.cos(a) * scale;
     vy = -v0 * Math.sin(a) * scale;
     t = 0;
@@ -378,6 +382,32 @@ function simProjectile() {
   function loop() {
     const g = state.params.gravity || 9.81;
     const dt = 0.016;
+    const drawBall = launched;
+
+    if (launched) {
+      vy += g * scale * dt;
+      px += vx * dt;
+      py += vy * dt;
+      t += dt;
+
+      if (py >= groundY) {
+        py = groundY;
+        launched = false;
+        setTimeout(launch, 800);
+      }
+
+      rightmostX = Math.max(rightmostX, px);
+      highestY = Math.min(highestY, py);
+      trail.push({ x: px, y: py });
+    }
+
+    // Fit the expected flight and any recorded positions from before a slider change.
+    const m = computeMetrics();
+    const flightWidth = Math.max(m.range * scale, rightmostX - launchX);
+    const flightHeight = Math.max(m.maxH * scale, groundY - highestY);
+    const viewScale = Math.min(1, (W - launchX - edgePadding) / flightWidth, (groundY - edgePadding) / flightHeight);
+    const screenX = (x) => launchX + (x - launchX) * viewScale;
+    const screenY = (y) => groundY + (y - groundY) * viewScale;
 
     ctx.fillStyle = C.bg;
     ctx.fillRect(0, 0, W, H);
@@ -402,8 +432,8 @@ function simProjectile() {
     ctx.strokeStyle = C.accent;
     ctx.lineWidth = 2;
     ctx.beginPath();
-    ctx.moveTo(40, groundY);
-    ctx.lineTo(40 + 40 * Math.cos(a), groundY - 40 * Math.sin(a));
+    ctx.moveTo(launchX, groundY);
+    ctx.lineTo(launchX + 40 * Math.cos(a), groundY - 40 * Math.sin(a));
     ctx.stroke();
     ctx.fillStyle = C.accent;
     ctx.font = '12px Inter';
@@ -414,34 +444,18 @@ function simProjectile() {
       ctx.strokeStyle = accentA(0.4);
       ctx.lineWidth = 1.5;
       ctx.beginPath();
-      ctx.moveTo(trail[0].x, trail[0].y);
-      trail.forEach((p) => ctx.lineTo(p.x, p.y));
+      ctx.moveTo(screenX(trail[0].x), screenY(trail[0].y));
+      trail.forEach((p) => ctx.lineTo(screenX(p.x), screenY(p.y)));
       ctx.stroke();
     }
 
-    // Physics update
-    if (launched) {
-      vy += g * scale * dt;
-      px += vx * dt;
-      py += vy * dt;
-      t += dt;
-      trail.push({ x: px, y: py });
-
-      if (py >= groundY) {
-        py = groundY;
-        launched = false;
-        trail.push({ x: px, y: py });
-        setTimeout(launch, 800);
-      }
-
-      // Ball
+    if (drawBall) {
       ctx.beginPath();
-      ctx.arc(px, py, 8, 0, Math.PI * 2);
+      ctx.arc(screenX(px), screenY(py), ballRadius, 0, Math.PI * 2);
       ctx.fillStyle = C.orange;
       ctx.fill();
     }
 
-    const m = computeMetrics();
     setOverlayStats([`Range: ${m.range.toFixed(1)} m`, `H_max: ${m.maxH.toFixed(1)} m`]);
     setMeasurements([
       { label: 'Range (m)',  value: m.range.toFixed(2) },
