@@ -419,6 +419,12 @@ class TestQuizAnswerPersistence:
         )
         assert r.status == 400
 
+    def test_true_false_without_stored_options(self):
+        for answer, saved in (("True", '"True"'), (False, "false")):
+            assert worker._validate_quiz_answer("true_false", "[]", answer) == (saved, None)
+        assert worker._validate_quiz_answer("true_false", "[]", "maybe")[1]
+        assert worker._validate_quiz_answer("multiple_choice", "[]", "True")[1]
+
     async def test_true_false_answer_uses_existing_string_options(self):
         tok = _token(uid="learner-1", role="member")
         env = make_env(db=self._db(

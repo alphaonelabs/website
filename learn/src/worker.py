@@ -5702,6 +5702,8 @@ def _validate_quiz_answer(question_type, options_json, answer):
         return None, "Question options are invalid"
     if isinstance(options, list):  # older questions store options as {"text": ...}
         options = [option.get("text") if isinstance(option, dict) else option for option in options]
+    if options == [] and question_type == "true_false":  # created through the API without options
+        options = ["True", "False", True, False]
     if not isinstance(options, list) or not any(
         isinstance(option, bool) == isinstance(answer, bool) and option == answer
         for option in options
