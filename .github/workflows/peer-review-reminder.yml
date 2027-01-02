@@ -5,10 +5,8 @@ name: Peer Review Reminder
 # Logic lives in .github/scripts/peer_review.js.
 
 on:
-  pull_request_target:
-    types: [opened, reopened, synchronize, ready_for_review]
   workflow_run:
-    workflows: [Peer Review Event]
+    workflows: [Pull Request Event]
     types: [completed]
   workflow_dispatch:
 
@@ -18,7 +16,7 @@ permissions:
   issues: write
 
 concurrency:
-  group: peer-review-${{ github.event.pull_request.number || (github.event.workflow_run && format('{0}-{1}', github.event.workflow_run.head_repository.full_name, github.event.workflow_run.head_branch)) || 'all' }}
+  group: peer-review-${{ (github.event.workflow_run && format('{0}-{1}', github.event.workflow_run.head_repository.full_name, github.event.workflow_run.head_branch)) || 'all' }}
   cancel-in-progress: false
 
 jobs:

@@ -2,7 +2,7 @@
 //   - the "peer reviewed" label is on exactly the PRs with a current approval
 //     from someone other than the author;
 //   - PRs without one get a single reminder comment (removed once approved);
-//   - newly opened PRs are announced in Slack so contributors can pick them up.
+//   - PRs that get a new reminder are announced in Slack so contributors can pick them up.
 // Used by .github/workflows/peer-review-reminder.yml through actions/github-script.
 
 const LABEL = 'peer reviewed';
@@ -88,9 +88,11 @@ async function ignoreMissing(promise) {
   }
 }
 
-// Brings the label and reminder in line with the current reviews. Returns true if it changed anything.
+// Brings the label and reminder in line with the current reviews. Returns whether it
+// changed anything, and whether it posted a new reminder.
 async function reconcile({ github, repo, pr, hasPeerReview }) {
   let changed = false;
+  let reminded = false;
   const issue = { ...repo, issue_number: pr.number };
   const labels = await github.paginate(github.rest.issues.listLabelsOnIssue, { ...issue, per_page: 100 });
   const labelled = labels.some((label) => label.name === LABEL);
@@ -104,7 +106,7 @@ async function reconcile({ github, repo, pr, hasPeerReview }) {
     changed = true;
   }
 
-  if (isExempt(pr)) return changed;
+  if (isExempt(pr)) return { changed, reminded };
 
   const comments = await github.paginate(github.rest.issues.listComments, { ...issue, per_page: 100 });
   const reminder = comments.find((c) => c.user && c.user.login === 'github-actions[bot]' && c.body.includes(MARKER));
@@ -114,8 +116,9 @@ async function reconcile({ github, repo, pr, hasPeerReview }) {
   } else if (!hasPeerReview && !reminder) {
     await github.rest.issues.createComment({ ...issue, body: reminderBody(pr, process.env.SLACK_PEER_REVIEW_CHANNEL) });
     changed = true;
+    reminded = true;
   }
-  return changed;
+  return { changed, reminded };
 }
 
 async function syncPullRequest({ github, core, repo, pr, announce }) {
@@ -127,33 +130,35 @@ async function syncPullRequest({ github, core, repo, pr, announce }) {
   // Runs for the same PR can overlap, so after any change read the reviews again
   // and repeat until nothing needs changing.
   let approvers = [];
+  let reminded = false;
   for (let attempt = 0; attempt < 3; attempt += 1) {
     approvers = await currentApprovers(github, repo, pr);
-    if (!(await reconcile({ github, repo, pr, hasPeerReview: approvers.length > 0 }))) break;
+    const result = await reconcile({ github, repo, pr, hasPeerReview: approvers.length > 0 });
+    reminded = reminded || result.reminded;
+    if (!result.changed) break;
   }
 
-  if (announce && !approvers.length && !isExempt(pr)) await notifySlack(core, pr);
+  // Only a new reminder is announced, so later pushes to the same PR stay quiet.
+  if (announce && reminded && !approvers.length) await notifySlack(core, pr);
   core.info(approvers.length ? `#${pr.number} approved by ${approvers.join(', ')}` : `#${pr.number} has no peer review yet`);
 }
 
 module.exports = async ({ github, context, core }) => {
   const repo = context.repo;
-  const event = context.eventName;
+  const run = context.payload.workflow_run;
   let prs = [];
-  let announce = false;
-
-  if (event === 'pull_request_target') {
-    prs = [context.payload.pull_request];
-    announce = ['opened', 'ready_for_review'].includes(context.payload.action);
-  } else if (event === 'workflow_run') {
-    // Review events from forks only get a read-only token, so they trigger a tiny
-    // workflow and we pick the PR up here, where the token can write.
-    const run = context.payload.workflow_run;
+  if (run && !run.head_repository) {
+    core.info('The head repository no longer exists, skipping');
+  } else if (run) {
+    // "Pull Request Event" ran for this branch. Look the PR up here instead of taking
+    // anything from that run, which a fork controls.
     const head = `${run.head_repository.owner.login}:${run.head_branch}`;
     prs = await github.paginate(github.rest.pulls.list, { ...repo, state: 'open', head, per_page: 100 });
   } else {
     prs = await github.paginate(github.rest.pulls.list, { ...repo, state: 'open', per_page: 100 });
   }
+  // A manual run covers every open PR, so it stays out of Slack, and so do reviews.
+  const announce = Boolean(run) && run.event === 'pull_request';
 
   // The check stays green either way: an approval arrives through a separate run,
   // so a red result here would linger after the PR was approved.
