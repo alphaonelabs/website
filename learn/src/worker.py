@@ -5807,7 +5807,7 @@ async def api_get_quiz(req, env, quiz_id: str):
     if not is_host:
         enrollment = await env.DB.prepare(
             "SELECT id FROM enrollments "
-            "WHERE activity_id=? AND user_id=? AND status='active'"
+            "WHERE activity_id=? AND user_id=? AND status IN ('active','completed')"
         ).bind(row.activity_id, user_id).first()
         if not enrollment:
             return err("Forbidden: You must be enrolled in this activity to view its quiz", 403)
