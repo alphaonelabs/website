@@ -37,6 +37,8 @@ class MockRequest:
         self.method = method
         self.url = url
         self.headers = dict(headers or {})
+        if "CF-Connecting-IP" not in self.headers:
+            self.headers["CF-Connecting-IP"] = "127.0.0.1"
         self._body = body
 
     async def text(self):
@@ -100,8 +102,10 @@ class MockDB:
     def __init__(self, stmts=None):
         self._stmts = list(stmts or [])
         self._idx = 0
+        self.queries = []
 
-    def prepare(self, _sql):
+    def prepare(self, sql):
+        self.queries.append(sql)
         if self._idx < len(self._stmts):
             stmt = self._stmts[self._idx]
         else:
@@ -237,12 +241,6 @@ class _StrictStmt:
         return SimpleNamespace(results=list(self.db._all(self.sql, self.args)))
 
     async def run(self):
-        if self.db.run_error:
-            raise self.db.run_error
-        self.db.writes.append((self.sql, self.args))
-        return None
-    
-    async def run(self):
         if self.db.run_error_once:
             exc, self.db.run_error_once = self.db.run_error_once, None
             raise exc
@@ -280,13 +278,19 @@ class StrictD1:
 def row_as_dict(sql, args):
     """Map an INSERT's columns to the values it saves (NULL literal -> None)."""
     cols_m = re.search(r"\(([^)]*)\)\s*VALUES", sql)
-    vals_m = re.search(r"VALUES\s*\(([^)]*)\)", sql)
+    vals_m = re.search(r"VALUES\s*\((.*)\)", sql)
     if not cols_m or not vals_m:
         raise ValueError(f"Not a simple INSERT ... VALUES statement: {sql}")
     cols = cols_m.group(1).split(",")
-    vals = vals_m.group(1).split(",")
+    vals = re.sub(r"NULLIF\(\?,''\)", "NULLIF(?)", vals_m.group(1), flags=re.I).split(",")
     it = iter(args)
-    return {
-        col.strip(): (None if val.strip().upper() == "NULL" else next(it))
-        for col, val in zip(cols, vals, strict=True)
-    }
+    row = {}
+    for col, val in zip(cols, vals, strict=True):
+        val = val.strip().upper()
+        if val == "NULL":
+            row[col.strip()] = None
+        elif val.startswith("NULLIF(?"):
+            row[col.strip()] = next(it) or None
+        else:
+            row[col.strip()] = next(it)
+    return row
