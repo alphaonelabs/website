@@ -203,6 +203,8 @@ http://localhost:8787
 | POST | /api/activities/:ref/open | Publish a waiting class and invite eligible learners (host only) |
 | DELETE | /api/activities/:ref/interest | Leave the waiting room |
 | POST | /api/join | Join activity |
+| PATCH | /api/sessions/:id | Edit or reschedule a session (host only) |
+| POST | /api/sessions/:id/cancel | Cancel a session (host only) |
 
 ### Dashboard
 

@@ -405,3 +405,21 @@ CREATE TRIGGER IF NOT EXISTS trg_mentorship_slots_deleted
     BEGIN
       DELETE FROM mentorship_date_slots WHERE user_id=NEW.id;
     END;
+
+-- Encrypted session changes survive a failed recipient lookup or delivery.
+CREATE TABLE IF NOT EXISTS session_notification_jobs (
+    id TEXT PRIMARY KEY,
+    payload TEXT NOT NULL,
+    available_at TEXT NOT NULL DEFAULT (datetime('now')),
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS session_notification_deliveries (
+    job_id TEXT NOT NULL REFERENCES session_notification_jobs(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL,
+    PRIMARY KEY (job_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS session_notification_in_app (
+    job_id TEXT NOT NULL REFERENCES session_notification_jobs(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL,
+    PRIMARY KEY (job_id, user_id)
+);
