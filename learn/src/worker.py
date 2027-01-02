@@ -3020,6 +3020,25 @@ async def api_reset_password(req, env):
 
 
 _ACTIVITY_LIST_CACHE_SECONDS = 15
+_PUBLIC_ACTIVITY_STATUSES = frozenset({"published", "waitlist"})
+_HOST_SCOPED_LIST_STATUSES = frozenset({"draft", "archived", "all"})
+
+
+def _activity_status_is_public(status) -> bool:
+    """Catalog-visible statuses. draft/archived are host-only."""
+    return (status or "published") in _PUBLIC_ACTIVITY_STATUSES
+
+
+def _empty_activity_list_payload(page: int = 1, page_size=None) -> Dict[str, Any]:
+    return {
+        "activities": [],
+        "pagination": {
+            "page": page,
+            "page_size": page_size or 0,
+            "total": 0,
+            "total_pages": 1,
+        },
+    }
 
 
 async def api_list_activities_cached(req, env):
@@ -3079,6 +3098,14 @@ async def _activity_list_payload(req, env):
     except Exception:
         page_size = None
 
+    # draft/archived/all are host dashboards — never dump every host's private rows.
+    host_scope_id = None
+    if status in _HOST_SCOPED_LIST_STATUSES:
+        user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+        if not user:
+            return _empty_activity_list_payload(page, page_size)
+        host_scope_id = user["id"]
+
     base_q = (
         "SELECT a.id,a.title,a.description,a.type,a.format,a.schedule_type,"
         "a.created_at,a.status,a.slug,a.image_url,a.price_cents,a.price_currency,"
@@ -3095,6 +3122,9 @@ async def _activity_list_payload(req, env):
         join = ""
         clauses = []
         binds = []
+        if host_scope_id:
+            clauses.append("a.host_id=?")
+            binds.append(host_scope_id)
         if tag:
             tag_row = await env.DB.prepare(
                 "SELECT id FROM tags WHERE name=?"
@@ -3409,6 +3439,10 @@ async def api_get_activity(activity_ref: str, req, env):
         ).bind(activity_ref).first()
     if not act:
         return err("Activity not found", 404)
+
+    is_host = bool(user and act.host_uid == user["id"])
+    if not _activity_status_is_public(getattr(act, "status", "published")) and not is_host:
+        return err("Activity not found", 404)
     act_id = act.id
 
     enrollment  = None
@@ -3434,8 +3468,6 @@ async def api_get_activity(activity_ref: str, req, env):
             " WHERE activity_id=? AND user_id=?"
         ).bind(act_id, user["id"]).first()
         user_interested = bool(interest and getattr(interest, "status", None) == "interested")
-
-    is_host = bool(user and act.host_uid == user["id"])
 
     ses_res = await env.DB.prepare(
         "SELECT id,title,description,start_time,end_time,location,created_at"
@@ -3810,6 +3842,14 @@ async def api_activity_calendar_ics(activity_ref: str, req, env):
             headers={"Content-Type": "text/plain; charset=utf-8", **_CORS},
         )
 
+    is_host = bool(user and act.host_uid == user.get("id"))
+    if not _activity_status_is_public(getattr(act, "status", "published")) and not is_host:
+        return Response(
+            "Activity not found\r\n",
+            status=404,
+            headers={"Content-Type": "text/plain; charset=utf-8", **_CORS},
+        )
+
     act_id = act.id
     act_title = act.title or "Activity"
     act_desc = ""
@@ -3819,7 +3859,6 @@ async def api_activity_calendar_ics(activity_ref: str, req, env):
         except Exception:
             act_desc = act.description
 
-    is_host = bool(user and act.host_uid == user.get("id"))
     is_enrolled = False
     if user and user.get("id") and not is_host:
         enrollment = await env.DB.prepare(
@@ -8399,10 +8438,13 @@ def _activity_score(activity: Dict[str, Any]) -> int:
     )
 
 
-async def _server_list_activities(env, *, limit: int = 1000, atype: str = "", fmt: str = "", search: str = "", tag: str = "", status: str = "catalog") -> Dict[str, Any]:
+async def _server_list_activities(env, *, limit: int = 1000, atype: str = "", fmt: str = "", search: str = "", tag: str = "", status: str = "catalog", host_id: str = "") -> Dict[str, Any]:
     limit = max(1, min(1000, int(limit or 1000)))
     if status not in {"catalog", "published", "waitlist", "draft", "archived", "all"}:
         status = "catalog"
+    # SSR has no host session for private statuses — never list them publicly.
+    if status in _HOST_SCOPED_LIST_STATUSES and not host_id:
+        return {"activities": [], "pagination": {"page": 1, "page_size": limit, "total": 0, "total_pages": 1}}
     enc = env.ENCRYPTION_KEY
     base_q = (
         "SELECT a.id,a.title,a.description,a.type,a.format,a.schedule_type,"
@@ -8419,6 +8461,9 @@ async def _server_list_activities(env, *, limit: int = 1000, atype: str = "", fm
         join = ""
         clauses = []
         binds = []
+        if host_id:
+            clauses.append("a.host_id=?")
+            binds.append(host_id)
         if tag:
             tag_row = await env.DB.prepare("SELECT id FROM tags WHERE name=?").bind(tag).first()
             if not tag_row:
@@ -8569,6 +8614,24 @@ def _server_activity_card_html(activity: Dict[str, Any], *, home: bool = False) 
     )
 
 
+async def _serve_activity_detail(env, req, activity_ref: str):
+    """Serve the activity page, with status 404 when the activity is missing or not public.
+
+    The body stays the same: page requests carry no token, so the host of a draft
+    relies on the page's own script to load it.
+    """
+    status = 200
+    try:
+        act = await env.DB.prepare(
+            "SELECT status FROM activities WHERE slug=? OR id=? LIMIT 1"
+        ).bind(activity_ref, activity_ref).first()
+        if not act or not _activity_status_is_public(getattr(act, "status", "published")):
+            status = 404
+    except Exception as exc:
+        await capture_exception(exc, req, env, "_serve_activity_detail")
+    return await serve_static("/activity-detail.html", env, req, status=status)
+
+
 async def _server_activity_detail_payload(env, activity_ref: str) -> Optional[Dict[str, Any]]:
     if not activity_ref:
         return None
@@ -8586,6 +8649,8 @@ async def _server_activity_detail_payload(env, activity_ref: str) -> Optional[Di
             return None
         raise
     if not act:
+        return None
+    if not _activity_status_is_public(getattr(act, "status", "published")):
         return None
 
     ses_res = await env.DB.prepare(
@@ -10851,7 +10916,7 @@ async def _render_template_source(source: str, env, req=None, context: Optional[
     return var_re.sub(replace_var, html)
 
 
-async def serve_static(path: str, env, req=None):
+async def serve_static(path: str, env, req=None, status: int = 200):
     if path in ("/", ""):
         key = "index.html"
     else:
@@ -10891,9 +10956,10 @@ async def serve_static(path: str, env, req=None):
             await capture_exception(exc, req, env, "serve_static.template")
     return Response(
         content,
+        status=status,
         headers={
             "Content-Type": mime,
-            "Cache-Control": _static_cache_control(ext, key),
+            "Cache-Control": _static_cache_control(ext, key) if status == 200 else "no-store",
             **_SECURITY_HEADERS,
             **_CORS,
         },
@@ -13924,15 +13990,17 @@ async def _dispatch(request, env):
         return _redirect_to_current_route(request, f"/activity/{m_study_group.group(1)}")
     if method == "GET" and route_path in ("/activity", "/activity.html"):
         activity_query = parse_qs(urlparse(request.url).query)
-        if activity_query.get("slug") or activity_query.get("id"):
-            return await serve_static("/activity-detail.html", env, request)
+        activity_ref = (activity_query.get("slug") or activity_query.get("id") or [""])[0]
+        if activity_ref:
+            return await _serve_activity_detail(env, request, activity_ref)
     m_activity_og = re.fullmatch(r"/activity/([^/]+)/og-image\.(svg|png)", route_path)
     if method in ("GET", "HEAD") and m_activity_og:
         return await render_activity_og_image(
             request, env, unquote(m_activity_og.group(1)), fmt=m_activity_og.group(2)
         )
-    if method == "GET" and re.fullmatch(r"/activity/[^/]+", route_path):
-        return await serve_static("/activity-detail.html", env, request)
+    m_activity_page = re.fullmatch(r"/activity/([^/]+)", route_path)
+    if method == "GET" and m_activity_page:
+        return await _serve_activity_detail(env, request, unquote(m_activity_page.group(1)))
     m_blog_detail = re.fullmatch(r"/blog/([^/]+)", route_path)
     if method == "GET" and m_blog_detail:
         return await render_blog_detail(request, env, unquote(m_blog_detail.group(1)))
