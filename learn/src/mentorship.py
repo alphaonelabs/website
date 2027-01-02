@@ -4,6 +4,17 @@ import time
 from urllib.parse import urlparse, parse_qs, quote
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+PERSON = ("u.name, p.avatar_url, (SELECT COUNT(*) FROM mentorship_bookings"
+          " WHERE mentor_id=u.id AND status='completed') AS done")
+BOOKING = (
+    "SELECT b.*, COALESCE(s.meeting_link,'') AS meeting_link,"
+    " COALESCE(s.private_notes,'') AS private_notes,"
+    " r.booking_id IS NOT NULL AS reviewed, u.name AS other_name"
+    " FROM mentorship_bookings b"
+    " LEFT JOIN mentorship_sessions s ON s.booking_id=b.id"
+    " LEFT JOIN mentorship_reviews r ON r.booking_id=b.id"
+    " JOIN users u ON u.id=CASE WHEN b.mentor_id=? THEN b.learner_id ELSE b.mentor_id END")
+
 LIVE = "EXISTS (SELECT 1 FROM users WHERE id=? AND password_hash NOT LIKE 'deleted:%')"
 # Confirmed bookings, and pending ones that haven't started, hold their time.
 HOLDS = "(x.status='confirmed' OR (x.status='pending' AND x.start_ts>?))"
@@ -41,6 +52,16 @@ def https(value):
     if value and (p.scheme != "https" or not p.netloc):
         raise Bad("Links must start with https://")
     return value
+
+def cross_site(req):
+    site = req.headers.get("Sec-Fetch-Site")
+    if site:
+        return site.lower() not in ("same-origin", "none")
+    origin = req.headers.get("Origin")
+    if not origin:
+        return False
+    a, b = urlparse(origin), urlparse(req.url)
+    return (a.scheme, a.netloc) != (b.scheme, b.netloc)
 
 async def one(env, sql, *args):
     return await env.DB.prepare(sql).bind(*args).first()
@@ -85,8 +106,9 @@ async def approved(env, mentor_id):
 
 
 async def profile(w, env, r):
-    user = await one(env, "SELECT u.name,p.avatar_url FROM users u LEFT JOIN user_profiles p"
-                          " ON p.user_id=u.id WHERE u.id=?", r.user_id)
+    user = r if hasattr(r, "name") else await one(
+        env, f"SELECT {PERSON} FROM users u LEFT JOIN user_profiles p"
+             " ON p.user_id=u.id WHERE u.id=?", r.user_id)
     return {"id": r.user_id, "name": await dec(w, env, user.name),
             "avatar_url": getattr(user, "avatar_url", "") or "",
             "bio": await dec(w, env, r.bio), "expertise": await dec(w, env, r.expertise),
@@ -94,7 +116,8 @@ async def profile(w, env, r):
             "links": (await dec(w, env, r.links)).split(),
             "timezone": r.timezone, "slot_minutes": r.slot_minutes,
             "languages": [x.title() for x in r.languages.split(",") if x],
-            "price_cents": r.price_cents}
+            "price_cents": r.price_cents,
+            "verification": r.verification, "completed_sessions": user.done,}
 
 
 async def schedule(env, mentor_id):
@@ -146,28 +169,53 @@ def day_slots(day, rules, blocked, tz, minutes):
                 out.add(ts)
     return out
 
-async def available(env, mentor, start):
+async def offered(env, mentor):
+    """{start_ts: minutes}. Calendar slots override weekly hours at the same start."""
+    from mentorship_slots import rows
     rules, blocked = await schedule(env, mentor.user_id)
-    day = wall(start, mentor.timezone).date()
-    return start > time.time() and start in day_slots(
-        day, rules, blocked, mentor.timezone, mentor.slot_minutes)
+    today = wall(int(time.time()), mentor.timezone).date()
+    out = {}
+    for i in range(14):
+        for s in day_slots(today + dt.timedelta(days=i), rules, blocked,
+                           mentor.timezone, mentor.slot_minutes):
+            out[s] = mentor.slot_minutes
+    for s in await rows(env, mentor.user_id, "mentor"):
+        start = s["start_ts"]
+        first = wall(start, mentor.timezone).date()
+        last = wall(start + s["minutes"] * 60 - 1, mentor.timezone).date()
+        touched = {(first + dt.timedelta(days=i)).isoformat()
+                   for i in range((last - first).days + 1)}
+        if not touched & blocked:
+            out[start] = s["minutes"]
+    return out
 
+
+async def available(env, mentor, start, end):
+    minutes = (await offered(env, mentor)).get(start)
+    return start > time.time() and minutes is not None and start + minutes * 60 == end
 
 async def slots(env, mentor_id):
     mentor = await approved(env, mentor_id)
-    rules, blocked = await schedule(env, mentor_id)
     now = int(time.time())
-    busy = await many(env, "SELECT x.start_ts,x.end_ts FROM mentorship_bookings x"
-                           f" WHERE x.mentor_id=? AND {HOLDS} AND x.end_ts>?",
-                      mentor_id, now, now)
-    today = wall(now, mentor.timezone).date()
-    length = mentor.slot_minutes * 60
-    starts = set()
-    for i in range(14):
-        starts |= day_slots(today + dt.timedelta(days=i), rules, blocked,
-                            mentor.timezone, mentor.slot_minutes)
-    return [{"start_ts": s, "end_ts": s + length} for s in sorted(starts)
-            if s > now and not any(s < b.end_ts and s + length > b.start_ts for b in busy)]
+
+    busy = await many(
+        env,
+        "SELECT x.start_ts,x.end_ts FROM mentorship_bookings x"
+        f" WHERE x.mentor_id=? AND {HOLDS} AND x.end_ts>?",
+        mentor_id,
+        now,
+        now,
+    )
+
+    offers = await offered(env, mentor)
+    return [
+        {"start_ts": s, "end_ts": s + m * 60}
+        for s, m in sorted(offers.items())
+        if s > now and not any(
+            s < b.end_ts and s + m * 60 > b.start_ts
+            for b in busy
+        )
+    ]
 
 async def fields(w, env, body):
     links = body.get("links", [])
@@ -254,62 +302,70 @@ async def set_availability(env, uid, body):
     stmts += [q("INSERT INTO mentor_blocked_dates VALUES (?,?)").bind(uid, d) for d in days]
     await env.DB.batch(stmts)
 
-
 async def book(w, env, uid, body):
     mentor = await approved(env, text(body, "mentor_id", 64))
     if mentor.user_id == uid:
         raise Bad("You cannot book yourself")
+
     start = integer(body, "start_ts", 0, 4102444800)
     topic, goals = text(body, "topic", 200), text(body, "objectives", 2000)
-    if not await available(env, mentor, start):
+
+    minutes = (await offered(env, mentor)).get(start)
+    if not minutes or start <= time.time():
         raise Bad("That time is not available", 409)
-    end, bid = start + mentor.slot_minutes * 60, w.new_id()
+
+    end, bid = start + minutes * 60, w.new_id()
     price = mentor.price_cents
+
+    if "end_ts" in body and body["end_ts"] != end:
+        raise Bad("The session length changed. Reload the page and try again.", 409)
     if "price_cents" in body and body["price_cents"] != price:
         raise Bad("The price changed. Reload the page and try again.", 409)
-    # One statement, so two requests cannot both take the slot.
-        # One statement, so the slot and both accounts are checked at write time.
-    row = await one(env,
+
+    # One statement, so the slot and both accounts are checked at write time.
+    row = await one(
+        env,
         "INSERT INTO mentorship_bookings"
         " (id,mentor_id,learner_id,start_ts,end_ts,topic,objectives,price_cents,payment_status)"
         f" SELECT ?,?,?,?,?,?,?,?,? WHERE NOT EXISTS ({OVERLAP} AND {HOLDS}"
         " AND (x.mentor_id IN (?,?) OR x.learner_id IN (?,?)))"
-        f" AND {LIVE} AND {LIVE} RETURNING id",
+        f" AND {LIVE} AND {LIVE}"
+        " AND ?>CAST(strftime('%s','now') AS INTEGER) RETURNING id",
         bid, mentor.user_id, uid, start, end, await enc(w, env, topic),
         await enc(w, env, goals), price, "unpaid" if price else "none", end, start, int(time.time()),
-        mentor.user_id, uid, mentor.user_id, uid, uid, mentor.user_id)
+        mentor.user_id, uid, mentor.user_id, uid, uid, mentor.user_id, start
+    )
+
     if not row:
         await require_live(env, uid)
         await approved(env, mentor.user_id)
-        raise Bad("That time overlaps another booking", 409)
-    await notify(w, env, mentor.user_id, "New booking request",
-                 "A learner requested a mentorship session.", bid)
+        raise Bad("That time is no longer available. Reload and try again.", 409)
+
+    await notify(
+        w, env, mentor.user_id, "New booking request",
+        "A learner requested a mentorship session.", bid
+    )
     return {"id": bid}
 
-
 async def view(w, env, b, uid):
-    s = await one(env, "SELECT * FROM mentorship_sessions WHERE booking_id=?", b.id)
-    reviewed = await one(env, "SELECT 1 AS x FROM mentorship_reviews WHERE booking_id=?", b.id)
-    other = await one(env, "SELECT name FROM users WHERE id=?",
-                      b.learner_id if uid == b.mentor_id else b.mentor_id)
+    mentor = uid == b.mentor_id
     status = b.status
     if status == "pending" and b.start_ts <= time.time():
         status = "expired"
     if status == "confirmed" and b.payment_status == "unpaid" and b.start_ts <= time.time():
         status = "expired"
-    out = {"id": b.id, "role": "mentor" if uid == b.mentor_id else "learner",
-           "other_name": await dec(w, env, other.name), "status": status,
-           "start_ts": b.start_ts, "end_ts": b.end_ts, "reviewed": bool(reviewed),
-           "topic": await dec(w, env, b.topic), "objectives": await dec(w, env, b.objectives),
-           "meeting_link": ""}
-    out["price_cents"] = b.price_cents
-    out["payment_status"] = b.payment_status
+    out = {"id": b.id, "role": "mentor" if mentor else "learner",
+           "other_id": b.learner_id if mentor else b.mentor_id,
+           "other_name": await dec(w, env, b.other_name), "status": status,
+           "start_ts": b.start_ts, "end_ts": b.end_ts, "reviewed": bool(b.reviewed),
+           "price_cents": b.price_cents, "payment_status": b.payment_status,
+           "topic": await dec(w, env, b.topic),
+           "objectives": await dec(w, env, b.objectives), "meeting_link": ""}
     # Learners get the meeting link once they have paid.
-    if s and b.status in ("confirmed", "completed") and (
-            uid == b.mentor_id or b.payment_status != "unpaid"):
-        out["meeting_link"] = await dec(w, env, s.meeting_link)
-    if uid == b.mentor_id:
-        out["private_notes"] = await dec(w, env, s.private_notes) if s else ""
+    if b.status in ("confirmed", "completed") and (mentor or b.payment_status != "unpaid"):
+        out["meeting_link"] = await dec(w, env, b.meeting_link)
+    if mentor:
+        out["private_notes"] = await dec(w, env, b.private_notes)
     return out
 
 
@@ -489,8 +545,7 @@ async def act(w, req, env, uid, b, action, body):
         [new, b.id, b.status]
     if action == "accept":
         profile_row = await approved(env, uid)
-        if not await available(env, profile_row, b.start_ts) or \
-                b.end_ts - b.start_ts != profile_row.slot_minutes * 60:
+        if not await available(env, profile_row, b.start_ts, b.end_ts):
             raise Bad("That time is no longer available", 409)
                 # Check the start time with the database clock, at the moment of writing.
         sql += (" AND start_ts>CAST(strftime('%s','now') AS INTEGER)"
@@ -522,6 +577,7 @@ async def give_back(w, req, env, b):
 
 async def route(w, req, env, path, method):
     body = {}
+
     if method in ("POST", "PUT", "PATCH") and re.search(
             r"(apply|availability|bookings|session|review|me)$", path):
         body, bad = await w.parse_json_object(req)
@@ -531,111 +587,245 @@ async def route(w, req, env, path, method):
     if path.startswith("/api/admin/mentors"):
         if not w._is_basic_auth_valid(req, env):
             return w._unauthorized_basic()
+        if method != "GET" and cross_site(req):
+            raise Bad("Cross-site request blocked", 403)
+
         if path == "/api/admin/mentors" and method == "GET":
             status = (parse_qs(urlparse(req.url).query).get("status") or ["pending"])[0]
             if status not in ("pending", "approved", "rejected"):
                 raise Bad("Unknown status")
-            rows = await many(env, "SELECT * FROM mentor_profiles WHERE status=?", status)
-            return w.ok([{**await profile(w, env, r), "status": r.status} for r in rows])
-        m = re.fullmatch(r"/api/admin/mentors/([\w-]+)/(approve|reject)", path)
+
+            rows = await many(
+                env,
+                "SELECT * FROM mentor_profiles WHERE status=?",
+                status
+            )
+            return w.ok([
+                {**await profile(w, env, r), "status": r.status}
+                for r in rows
+            ])
+
+        m = re.fullmatch(
+            r"/api/admin/mentors/([\w-]+)/(approve|reject)",
+            path
+        )
         if m and method == "POST":
             new = "approved" if m[2] == "approve" else "rejected"
-            if not await one(env, "UPDATE mentor_profiles SET status=? WHERE user_id=?"
-                                  " AND status='pending' RETURNING user_id", new, m[1]):
+
+            if not await one(
+                env,
+                "UPDATE mentor_profiles SET status=? WHERE user_id=?"
+                " AND status='pending' RETURNING user_id",
+                new, m[1]
+            ):
                 raise Bad("No pending application", 409)
+
             return w.ok(msg=f"Application {new}")
+
         raise Bad("Not found", 404)
 
     m = re.fullmatch(r"/api/mentors(?:/([\w-]+))?(/slots)?", path)
+
     if m and method == "GET" and m[1] != "me":
         if m[2]:
             return w.ok(await slots(env, m[1]))
+
         if m[1]:
             data = await profile(w, env, await approved(env, m[1]))
-            rows = await many(env, "SELECT r.rating,r.comment,r.created_at FROM mentorship_reviews r"
-                              " JOIN mentorship_bookings b ON b.id=r.booking_id"
-                              " WHERE b.mentor_id=? ORDER BY r.created_at DESC LIMIT 50", m[1])
-            data["reviews"] = [{"rating": r.rating, "comment": await dec(w, env, r.comment),
-                                "created_at": r.created_at} for r in rows]
+
+            rows = await many(
+                env,
+                "SELECT r.rating,r.comment,r.created_at FROM mentorship_reviews r"
+                " JOIN mentorship_bookings b ON b.id=r.booking_id"
+                " WHERE b.mentor_id=? ORDER BY r.created_at DESC LIMIT 50",
+                m[1]
+            )
+
+            data["reviews"] = [
+                {
+                    "rating": r.rating,
+                    "comment": await dec(w, env, r.comment),
+                    "created_at": r.created_at
+                }
+                for r in rows
+            ]
             return w.ok(data)
+
         params = parse_qs(urlparse(req.url).query)
 
         def get(name):
             return (params.get(name) or [""])[0].strip().lower()
 
-        where, args = ["mp.status='approved'", "u.password_hash NOT LIKE 'deleted:%'"], []
-        for name, clause in (("min_years", "mp.years>=?"), ("max_price", "mp.price_cents<=?")):
+        where = [
+            "mp.status='approved'",
+            "u.password_hash NOT LIKE 'deleted:%'"
+        ]
+        args = []
+
+        for name, clause in (
+            ("min_years", "mp.years>=?"),
+            ("max_price", "mp.price_cents<=?")
+        ):
             if get(name):
                 if not re.fullmatch(r"[0-9]{1,7}", get(name)):
                     raise Bad(f"{name} must be a whole number")
                 where.append(clause)
                 args.append(int(get(name)))
+
         if get("price") in ("free", "paid"):
-            where.append("mp.price_cents=0" if get("price") == "free" else "mp.price_cents>0")
+            where.append(
+                "mp.price_cents=0"
+                if get("price") == "free"
+                else "mp.price_cents>0"
+            )
+
         if get("language"):
             where.append("instr(mp.languages,?)>0")
             args.append(f",{get('language')},")
-        rows = await many(env, "SELECT mp.* FROM mentor_profiles mp JOIN users u"
-                               f" ON u.id=mp.user_id WHERE {' AND '.join(where)}", *args)
+
+        rows = await many(
+            env,
+            f"SELECT mp.*, {PERSON} FROM mentor_profiles mp"
+            " JOIN users u ON u.id=mp.user_id"
+            " LEFT JOIN user_profiles p ON p.user_id=u.id"
+            f" WHERE {' AND '.join(where)}",
+            *args
+        )
+
         people = [await profile(w, env, r) for r in rows]
+
         # Encrypted fields can only be matched after decryption.
-        return w.ok([p for p in people
-                     if get("expertise") in p["expertise"].lower()
-                     and get("skill") in p["skills"].lower()
-                     and get("q") in f"{p['name']} {p['expertise']} {p['skills']}".lower()])
-    user = w.verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+        return w.ok([
+            p for p in people
+            if get("expertise") in p["expertise"].lower()
+            and get("skill") in p["skills"].lower()
+            and get("q") in (
+                f"{p['name']} {p['expertise']} {p['skills']}"
+            ).lower()
+        ])
+
+    user = w.verify_token(
+        req.headers.get("Authorization"),
+        env.JWT_SECRET
+    )
     if not user:
         raise Bad("Authentication required", 401)
+
     uid = user["id"]
+
     # A token can outlive its user (deleted account, or a different database).
-    if not await one(env, "SELECT id FROM users WHERE id=?"
-                          " AND password_hash NOT LIKE 'deleted:%'", uid):
-        raise Bad("Your session is no longer valid. Please sign in again.", 401)
+    if not await one(
+        env,
+        "SELECT id FROM users WHERE id=?"
+        " AND password_hash NOT LIKE 'deleted:%'",
+        uid
+    ):
+        raise Bad(
+            "Your session is no longer valid. Please sign in again.",
+            401
+        )
+
     if path == "/api/mentors/apply" and method == "POST":
         await apply(w, env, uid, body)
         return w.ok(msg="Application submitted")
+
     if path == "/api/mentors/me" and method == "PUT":
         await update_profile(w, env, uid, body)
         return w.ok(msg="Profile saved")
+
     if path == "/api/mentors/me" and method == "GET":
-        r = await one(env, "SELECT * FROM mentor_profiles WHERE user_id=?", uid)
-        return w.ok({"status": r.status, **await profile(w, env, r)} if r else {"status": "none"})
+        r = await one(
+            env,
+            "SELECT * FROM mentor_profiles WHERE user_id=?",
+            uid
+        )
+        return w.ok(
+            {"status": r.status, **await profile(w, env, r)}
+            if r else {"status": "none"}
+        )
+
     if path == "/api/mentors/me/availability":
         if method == "PUT":
             await set_availability(env, uid, body)
             return w.ok(msg="Availability saved")
+
         if method == "GET":
             await approved(env, uid)
             rules, blocked = await schedule(env, uid)
-            return w.ok({"rules": [{"weekday": r.weekday, "start_min": r.start_min,
-                                    "end_min": r.end_min} for r in rules],
-                         "blocked_dates": sorted(blocked)})
+
+            return w.ok({
+                "rules": [
+                    {
+                        "weekday": r.weekday,
+                        "start_min": r.start_min,
+                        "end_min": r.end_min
+                    }
+                    for r in rules
+                ],
+                "blocked_dates": sorted(blocked)
+            })
+
     if path == "/api/mentorship/bookings":
         if method == "POST":
-            return w.ok(await book(w, env, uid, body), "Request sent")
+            return w.ok(
+                await book(w, env, uid, body),
+                "Request sent"
+            )
+
         if method == "GET":
-            rows = await many(env, "SELECT * FROM mentorship_bookings WHERE mentor_id=?"
-                                   " OR learner_id=? ORDER BY start_ts DESC LIMIT 100", uid, uid)
-            return w.ok([await view(w, env, b, uid) for b in rows])
-    m = re.fullmatch(r"/api/mentorship/bookings/([\w-]+)"
-                     r"(?:/(accept|reject|cancel|complete|session|review|pay|verify|refund))?", path)
+            rows = await many(
+                env,
+                BOOKING + " WHERE b.mentor_id=? OR b.learner_id=?"
+                " ORDER BY b.start_ts DESC LIMIT 100",
+                uid, uid, uid
+            )
+            return w.ok([
+                await view(w, env, b, uid)
+                for b in rows
+            ])
+
+    m = re.fullmatch(
+        r"/api/mentorship/bookings/([\w-]+)"
+        r"(?:/(accept|reject|cancel|complete|session|review|pay|verify|refund))?",
+        path
+    )
+
     if m:
-        b = await one(env, "SELECT * FROM mentorship_bookings WHERE id=?"
-                           " AND (mentor_id=? OR learner_id=?)", m[1], uid, uid)
+        b = await one(
+            env,
+            "SELECT * FROM mentorship_bookings WHERE id=?"
+            " AND (mentor_id=? OR learner_id=?)",
+            m[1], uid, uid
+        )
+
         if not b:
             raise Bad("Booking not found", 404)
+
         if not m[2] and method == "GET":
-            return w.ok(await view(w, env, b, uid))
-        if m[2] and method == ("PATCH" if m[2] == "session" else "POST"):
+            full = await one(
+                env,
+                BOOKING + " WHERE b.id=?",
+                uid, b.id
+            )
+            return w.ok(await view(w, env, full, uid))
+
+        if m[2] and method == (
+            "PATCH" if m[2] == "session" else "POST"
+        ):
             if m[2] == "pay":
                 return w.ok(await pay(w, req, env, uid, b))
             await act(w, req, env, uid, b, m[2], body)
             return w.ok(msg="Saved")
-    raise Bad("Not found", 404)
 
+    raise Bad("Not found", 404)
 
 async def handle(w, req, env, path, method):
     try:
+        import mentorship_feedback, mentorship_progress, mentorship_slots  # avoids a circular import
+        for module in (mentorship_progress, mentorship_feedback, mentorship_slots):
+            res = await module.route(w, req, env, path, method)
+            if res is not None:
+                return res
         return await route(w, req, env, path, method)
     except Bad as e:
         return w.err(e.msg, e.status)

@@ -1,20 +1,31 @@
+
 {% extends "base.html" %}
 {% block title %}Mentors - Alpha One Labs{% endblock %}
 {% block content %}
 {% include "partials/mentorship-js.html" %}
+
 <main class="mw">
   <h1>Mentors</h1>
-  <nav class="tabs"><a class="tab" href="/mentors" aria-current="page">Find a mentor</a><a class="tab" href="/mentorship">My sessions</a></nav>
+  <nav class="tabs">
+    <a class="tab" href="/mentors" aria-current="page">Find a mentor</a>
+    <a class="tab" href="/mentorship">My sessions</a>
+  </nav>
+
   <p id="msg" role="status"></p>
   <div id="view">Loading…</div>
 </main>
+
 <script>
 const card = m => `
   ${who(m, `<span class="muted">${h(m.years)} years of experience</span>`)}
   <span class="badge">${money(m.price_cents)}${m.price_cents ? ' per session' : ''}</span>
+  ${m.verification === 'verified' ? '<span class="badge confirmed">✓ Verified</span>' : ''}
+  <span class="muted">${h(m.completed_sessions)} sessions completed</span>
   <p>${h(m.bio)}</p>
-  <p><b>Expertise:</b> ${h(m.expertise)}</p><p><b>Skills:</b> ${h(m.skills)}</p>
-  <p><b>Languages:</b> ${h(m.languages.join(', ') || 'Not specified')}</p>`;
+  <p><b>Expertise:</b> ${h(m.expertise)}</p>
+  <p><b>Skills:</b> ${h(m.skills)}</p>
+  <p><b>Languages:</b> ${h(m.languages.join(', ') || 'Not specified')}</p>
+`;
 
 async function directory() {
   $('view').innerHTML = `
@@ -32,91 +43,335 @@ async function directory() {
           <option value="paid">Paid</option>
         </select>
       </div>
+
       <button class="mb">Apply filters</button>
       <button type="reset" class="mb alt">Clear</button>
     </form>
+
     <div id="list" class="grid-cards"></div>
-    <details class="mc" style="margin-top:1.5rem"><summary>Become a mentor</summary><div id="apply">Sign in to apply.</div></details>`;
-    const load = async (filters = {}) => {
+
+    <details class="mc" style="margin-top:1.5rem">
+      <summary>Become a mentor</summary>
+      <div id="apply">Sign in to apply.</div>
+    </details>
+  `;
+
+  let latest = 0;
+
+  const load = async (filters = {}) => {
+    const request = ++latest;
+
     $('list').textContent = 'Loading…';
+
     const {max_price, ...query} = filters;
-    if (max_price) query.max_price = Math.round(Number(max_price) * 100);
+
+    if (max_price) {
+      query.max_price = Math.round(Number(max_price) * 100);
+    }
+
     const items = await api('/api/mentors?' + new URLSearchParams(query));
-    $('list').innerHTML = items.map(m => `<article class="mc">${card(m)}
-      <a class="mb" href="/mentors?id=${h(m.id)}">View profile / Book Session</a></article>`).join('')
-      || empty('No mentors match. Try a different search.');
+
+    if (request !== latest) return;
+
+    $('list').innerHTML = items.map(m => `
+      <article class="mc">
+        ${card(m)}
+        <a class="mb" href="/mentors?id=${h(m.id)}">
+          View profile / Book Session
+        </a>
+      </article>
+    `).join('') || empty('No mentors match. Try a different search.');
   };
+
   onSubmit($('search'), load);
+
   $('search').onreset = () => guard(null, () => load());
+
   await load();
+
   if (!token) return;
+
   const me = await api('/api/mentors/me');
+
   if (me.status === 'pending' || me.status === 'approved') {
     $('apply').textContent = 'Application status: ' + me.status;
     return;
   }
-  $('apply').innerHTML = `${me.status === 'rejected' ? '<p>Rejected. You can apply again.</p>' : ''}
+
+  $('apply').innerHTML = `
+    ${me.status === 'rejected' ? '<p>Rejected. You can apply again.</p>' : ''}
+
     <form id="af">
-      <label>Biography<textarea class="mi" name="bio" maxlength="3000" required></textarea></label>
-      <label>Areas of expertise<input class="mi" name="expertise" maxlength="500" required></label>
-      <label>Technical skills<input class="mi" name="skills" maxlength="500" required></label>
-      <label>Years of experience<input class="mi" type="number" name="years" min="0" max="60" required></label>
-      <label>GitHub, LinkedIn or portfolio links (optional, up to 3, separated by spaces)
-        <input class="mi" name="links"></label>
-      <button class="mb">Apply</button></form>`;
+      <label>
+        Biography
+        <textarea class="mi" name="bio" maxlength="3000" required></textarea>
+      </label>
+
+      <label>
+        Areas of expertise
+        <input class="mi" name="expertise" maxlength="500" required>
+      </label>
+
+      <label>
+        Technical skills
+        <input class="mi" name="skills" maxlength="500" required>
+      </label>
+
+      <label>
+        Years of experience
+        <input class="mi" type="number" name="years" min="0" max="60" required>
+      </label>
+
+      <label>
+        GitHub, LinkedIn or portfolio links (optional, up to 3, separated by spaces)
+        <input class="mi" name="links">
+      </label>
+
+      <button class="mb">Apply</button>
+    </form>
+  `;
+
   onSubmit($('af'), async d => {
-    await api('/api/mentors/apply', 'POST', {...d, years: Number(d.years),
+    await api('/api/mentors/apply', 'POST', {
+      ...d,
+      years: Number(d.years),
       timezone: zone,
-      links: d.links.split(/\s+/).filter(Boolean)});
+      links: d.links.split(/\s+/).filter(Boolean)
+    });
+
     $('apply').textContent = 'Application status: pending';
     say('Application submitted.');
   });
 }
 
+async function loadReviews(id, offset = 0) {
+  const box = $('reviews');
+
+  try {
+    const d = await api(
+      `/api/mentors/${encodeURIComponent(id)}/reviews?offset=${offset}`
+    );
+
+    const s = d.summary;
+
+    const stars = n => `
+      <span style="color:var(--gold)" aria-label="${n} out of 5">
+        ${'★'.repeat(n)}${'☆'.repeat(5 - n)}
+      </span>
+    `;
+
+    if (!offset) {
+      box.innerHTML = !s.count
+        ? empty('No reviews yet.')
+        : `
+          <p>
+            <b style="font-size:2.5rem">${s.average.toFixed(1)}</b>
+            from ${s.count} review${s.count === 1 ? '' : 's'}
+          </p>
+
+          ${[5, 4, 3, 2, 1].map(n => `
+            <div style="display:flex;gap:.5rem;align-items:center">
+              ${n}★
+
+              <progress
+                aria-label="${n}-star reviews"
+                max="${s.count}"
+                value="${s.distribution[n]}"
+                style="flex:1;accent-color:var(--gold)">
+              </progress>
+
+              ${s.distribution[n]}
+            </div>
+          `).join('')}
+
+          <div id="items"></div>
+        `;
+    }
+
+    if (!s.count) return;
+
+    $('items').insertAdjacentHTML(
+      'beforeend',
+      d.reviews.map(r => `
+        <div class="mc">
+          <b>${h(r.reviewer_name)}</b>
+          ${stars(r.rating)}
+          ${r.edited ? '<span class="muted">edited</span>' : ''}
+          <p>${h(r.review)}</p>
+        </div>
+      `).join('')
+    );
+
+    $('more')?.remove();
+
+    if (d.has_more) {
+      box.insertAdjacentHTML(
+        'beforeend',
+        '<button id="more" class="mb alt">Load more</button>'
+      );
+
+      const more = $('more');
+
+      more.onclick = () => {
+        more.disabled = true;
+        loadReviews(id, offset + d.reviews.length);
+      };
+    }
+
+  } catch (e) {
+    if (!offset) {
+      box.textContent = e.message;
+    } else {
+      say(e.message);
+      $('more').disabled = false;
+    }
+  }
+}
+
 async function detail(id) {
   const m = await api('/api/mentors/' + encodeURIComponent(id));
-  $('view').innerHTML = `<p><a href="/mentors">Back to all mentors</a></p><article class="mc">${card(m)}
-    ${m.links.map(l => `<p><a href="${h(l)}" rel="noopener noreferrer" target="_blank">${h(l)}</a></p>`).join('')}
+
+  $('view').innerHTML = `
+    <p><a href="/mentors">Back to all mentors</a></p>
+
+    <article class="mc">
+      ${card(m)}
+
+      ${m.links.map(l => `
+        <p>
+          <a href="${h(l)}" rel="noopener noreferrer" target="_blank">
+            ${h(l)}
+          </a>
+        </p>
+      `).join('')}
     </article>
-    <h2>Book Session</h2><div id="book" class="mc">Loading times…</div>
-    <h2>Reviews</h2>${m.reviews.map(r => `<div class="mc"><b>${h(r.rating)} out of 5</b><p>${h(r.comment)}</p></div>`).join('')
-      || empty('No reviews yet.')}`;
+
+    <h2>Book Session</h2>
+    <div id="book" class="mc">Loading times…</div>
+
+    <h2>Ratings and reviews</h2>
+    <div id="reviews" class="mc">Loading…</div>
+  `;
+
   const loadSlots = async () => {
-    const old = $('bf') ? Object.fromEntries(new FormData($('bf'))) : {};
-    const fresh = await api('/api/mentors/' + encodeURIComponent(id));
-    const slots = await api(`/api/mentors/${encodeURIComponent(id)}/slots`);
-    Object.assign(m, fresh); // only after both requests succeed
-    if (!slots.length) { $('book').textContent = 'No open times in the next 14 days.'; return; }
-    $('book').innerHTML = `<form id="bf">
-      <label>Time (${h(zone)})<select class="mi" name="start_ts">
-        ${slots.map(s => `<option value="${s.start_ts}">${h(when(s.start_ts))} (${(s.end_ts - s.start_ts) / 60} min)</option>`).join('')}
-      </select></label>
-      <label>Topic<input class="mi" name="topic" maxlength="200" required></label>
-      <label>Learning objectives<textarea class="mi" name="objectives" maxlength="2000" required></textarea></label>
-      <p><b>Price:</b> ${money(m.price_cents)}${m.price_cents ? ' (you pay after the mentor accepts)' : ''}</p>
-      <button class="mb">Request session</button></form>`;
-      for (const [name, value] of Object.entries(old)) {
-        const field = $('bf').elements[name];
-         if (name !== 'start_ts' || [...field.options].some(o => o.value === value)) field.value = value;
+    const old = $('bf')
+      ? Object.fromEntries(new FormData($('bf')))
+      : {};
+
+    const fresh = await api(
+      '/api/mentors/' + encodeURIComponent(id)
+    );
+
+    const slots = await api(
+      `/api/mentors/${encodeURIComponent(id)}/slots`
+    );
+
+    const prefs = token
+      ? await api('/api/mentorship/slots?role=learner').catch(() => []) // only adds the ★ hints
+      : [];
+
+    const match = s => prefs.some(p =>
+      s.start_ts < p.start_ts + p.minutes * 60 &&
+      s.end_ts > p.start_ts
+    );
+
+    Object.assign(m, fresh);
+
+    if (!slots.length) {
+      $('book').textContent = 'No open times in the next 14 days.';
+      return;
+    }
+
+    $('book').innerHTML = `
+      <form id="bf">
+        <label>
+          Time (${h(zone)})
+          <select class="mi" name="start_ts">
+            ${slots.map(s => `
+              <option value="${s.start_ts}">
+                ${h(when(s.start_ts))}
+                (${(s.end_ts - s.start_ts) / 60} min)
+                ${match(s) ? ' ★ matches your times' : ''}
+              </option>
+            `).join('')}
+          </select>
+        </label>
+
+        <label>
+          Topic
+          <input class="mi" name="topic" maxlength="200" required>
+        </label>
+
+        <label>
+          Learning objectives
+          <textarea class="mi" name="objectives" maxlength="2000" required></textarea>
+        </label>
+
+        <p>
+          <b>Price:</b>
+          ${money(m.price_cents)}
+          ${m.price_cents ? ' (you pay after the mentor accepts)' : ''}
+        </p>
+
+        <button class="mb">Request session</button>
+      </form>
+    `;
+
+    for (const [name, value] of Object.entries(old)) {
+      const field = $('bf').elements[name];
+
+      if (
+        name !== 'start_ts' ||
+        [...field.options].some(o => o.value === value)
+      ) {
+        field.value = value;
       }
+    }
+
     onSubmit($('bf'), async d => {
+      const s = slots.find(
+        x => x.start_ts === Number(d.start_ts)
+      );
+
+      if (!s) {
+        throw new Error(
+          'Selected time is no longer available. Please reload.'
+        );
+      }
+
+      if (!confirm(
+        `Request ${when(s.start_ts)} (${zone}), ${(s.end_ts - s.start_ts) / 60} minutes, ${money(m.price_cents)}?`
+      )) return;
+
       try {
         await api('/api/mentorship/bookings', 'POST', {
           ...d,
           mentor_id: id,
-          start_ts: Number(d.start_ts),
+          start_ts: s.start_ts,
+          end_ts: s.end_ts,
           price_cents: m.price_cents
         });
-      } catch (e) { await loadSlots(); throw e; }
+      } catch (e) {
+        await loadSlots();
+        throw e;
+      }
+
       say('Request sent. Track it on your dashboard.');
+
       $('bf').reset();
+
       await loadSlots();
     });
   };
-  await loadSlots();
+
+  loadReviews(id);
+
+  await loadSlots().catch(e => { $('book').textContent = e.message; });
 }
 
 const id = new URLSearchParams(location.search).get('id');
+
 guard(null, () => id ? detail(id) : directory());
 </script>
+
 {% endblock %}

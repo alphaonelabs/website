@@ -1636,7 +1636,8 @@ _MENTORSHIP_DDL = [
       slot_minutes INTEGER NOT NULL DEFAULT 60 CHECK (slot_minutes IN (30,60)),
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       languages TEXT NOT NULL DEFAULT '',
-      price_cents INTEGER NOT NULL DEFAULT 0 CHECK (price_cents BETWEEN 0 AND 100000)
+      price_cents INTEGER NOT NULL DEFAULT 0 CHECK (price_cents BETWEEN 0 AND 100000),
+      verification TEXT NOT NULL DEFAULT 'pending' CHECK (verification IN ('pending','verified','rejected'))
     )""",
     "CREATE INDEX IF NOT EXISTS idx_mentor_status ON mentor_profiles(status)",
     """CREATE TABLE IF NOT EXISTS mentor_availability (
@@ -1678,7 +1679,8 @@ _MENTORSHIP_DDL = [
       booking_id TEXT PRIMARY KEY REFERENCES mentorship_bookings(id) ON DELETE CASCADE,
       rating INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 5),
       comment TEXT NOT NULL DEFAULT '',
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT ''
     )""",
     """CREATE TRIGGER IF NOT EXISTS trg_mentorship_account_deleted
     AFTER UPDATE OF password_hash ON users
@@ -1694,6 +1696,8 @@ _MENTORSHIP_DDL = [
       DELETE FROM mentor_profiles WHERE user_id=NEW.id;
     END""",
 ]
+from progress_ddl import PROGRESS_DDL, FEEDBACK_DDL, SLOT_DDL
+_MENTORSHIP_DDL += PROGRESS_DDL + FEEDBACK_DDL + SLOT_DDL
 _DDL += _MENTORSHIP_DDL
 
 async def init_db(env):
