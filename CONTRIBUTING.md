@@ -13,7 +13,7 @@ Thank you for helping! Everything lives in this one repository, so the steps are
 ## Where should my change go?
 
 - Most product work belongs in **`learn/`**, our live platform.
-- `website-django/` is retired. We don't accept new changes there.
+- **`website-django/` is retired. Please don't open PRs for it**, including tests, docs and dependency updates. They will be closed.
 - Want to start a new project? Open a discussion first. Once agreed, a folder with a `wrangler.toml` deploys automatically to `<folder>.alphaonelabs.com`.
 
 ## GSoC applicants
