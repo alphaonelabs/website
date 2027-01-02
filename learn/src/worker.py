@@ -44,11 +44,14 @@ Static HTML pages (public/) are served via Workers Sites (KV binding).
 
 import asyncio
 import base64
+from email.parser import BytesParser
+from email.policy import default as _email_default_policy
 import html as _html
 import datetime
 import hashlib
 import heapq
 import hmac as _hmac
+import inspect
 import json
 import math
 import os
@@ -316,6 +319,25 @@ def _encrypt_xor(plaintext: str, secret: str) -> str:
     data = plaintext.encode("utf-8")
     ks   = (key * (len(data) // len(key) + 1))[: len(data)]
     return base64.b64encode(bytes(a ^ b for a, b in zip(data, ks))).decode("ascii")
+
+
+async def _batch_decrypt_aes(values, secret: str) -> Dict[str, str]:
+    """Decrypt unique non-empty ciphertexts concurrently in a single edge pass."""
+    unique = []
+    seen = set()
+    for val in values:
+        s = val or ""
+        if s and s not in seen:
+            seen.add(s)
+            unique.append(s)
+    if not unique:
+        return {}
+    has_v1 = any(s.startswith("v1:") for s in unique)
+    crypto_key = await _get_aes_crypto_key(secret) if has_v1 else None
+    decrypted = await asyncio.gather(
+        *(decrypt_aes_with_key(s, crypto_key, secret) for s in unique)
+    )
+    return dict(zip(unique, decrypted))
 
 
 def _decrypt_xor(ciphertext: str, secret: str) -> str:
@@ -1861,6 +1883,7 @@ async def init_db(env):
         )""",
         "CREATE INDEX IF NOT EXISTS idx_activity_materials_activity ON activity_materials(activity_id)",
         "CREATE INDEX IF NOT EXISTS idx_activity_materials_session ON activity_materials(session_id)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_activity_materials_r2_key ON activity_materials(file_r2_key) WHERE file_r2_key IS NOT NULL AND file_r2_key != ''",
         """CREATE TABLE IF NOT EXISTS legacy_records (
             id           TEXT PRIMARY KEY,
             legacy_model TEXT NOT NULL,
@@ -2069,6 +2092,87 @@ async def init_db(env):
         )""",
         "CREATE INDEX IF NOT EXISTS idx_activity_reviews_activity ON activity_reviews(activity_id, created_at DESC)",
         "CREATE INDEX IF NOT EXISTS idx_activity_reviews_user ON activity_reviews(user_id)",
+
+                # Course assessments (quizzes and assignments attached to an activity)
+        """CREATE TABLE IF NOT EXISTS assessments (
+            id                 TEXT PRIMARY KEY,
+            activity_id        TEXT NOT NULL,
+            kind               TEXT NOT NULL CHECK (kind IN ('quiz','assignment')),
+            quiz_id            TEXT,
+            title              TEXT NOT NULL,
+            description        TEXT NOT NULL DEFAULT '',
+            is_mandatory       INTEGER NOT NULL DEFAULT 1,
+            pass_mark          INTEGER NOT NULL DEFAULT 70,
+            max_score          INTEGER NOT NULL DEFAULT 100,
+            max_attempts       INTEGER NOT NULL DEFAULT 1,
+            due_at             TEXT,
+            allow_late         INTEGER NOT NULL DEFAULT 0,
+            allowed_file_types TEXT NOT NULL DEFAULT 'pdf',
+            status             TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','published')),
+            display_order      INTEGER NOT NULL DEFAULT 0,
+            created_at         TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at         TEXT,
+            FOREIGN KEY (activity_id) REFERENCES activities(id) ON DELETE CASCADE,
+            FOREIGN KEY (quiz_id)     REFERENCES quizzes(id)
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_assessments_activity ON assessments(activity_id, display_order)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_assessments_quiz ON assessments(quiz_id) WHERE quiz_id IS NOT NULL",
+        """CREATE TABLE IF NOT EXISTS assessment_resources (
+            id            TEXT PRIMARY KEY,
+            assessment_id TEXT NOT NULL,
+            file_name     TEXT NOT NULL,
+            content_type  TEXT NOT NULL,
+            size_bytes    INTEGER NOT NULL DEFAULT 0,
+            r2_key        TEXT NOT NULL,
+            created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (assessment_id) REFERENCES assessments(id) ON DELETE CASCADE
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_assessment_resources_assessment ON assessment_resources(assessment_id)",
+
+        """CREATE TABLE IF NOT EXISTS assessment_submissions (
+            id            TEXT PRIMARY KEY,
+            assessment_id TEXT NOT NULL,
+            user_id       TEXT NOT NULL,
+            attempt_no    INTEGER NOT NULL,
+            file_name     TEXT,
+            content_type  TEXT,
+            size_bytes    INTEGER NOT NULL DEFAULT 0,
+            r2_key        TEXT,
+            answers       TEXT NOT NULL DEFAULT '',
+            notes         TEXT NOT NULL DEFAULT '',
+            is_late       INTEGER NOT NULL DEFAULT 0,
+            status        TEXT NOT NULL DEFAULT 'submitted'
+                          CHECK (status IN ('submitted','graded')),
+            score         INTEGER,
+            max_score     INTEGER NOT NULL DEFAULT 100,
+            percent       REAL,
+            feedback      TEXT NOT NULL DEFAULT '',
+            graded_by     TEXT,
+            graded_at     TEXT,
+            submitted_at  TEXT NOT NULL DEFAULT (datetime('now')),
+            UNIQUE (assessment_id, user_id, attempt_no),
+            FOREIGN KEY (assessment_id) REFERENCES assessments(id) ON DELETE CASCADE,
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_submissions_assessment ON assessment_submissions(assessment_id, status)",
+        "CREATE INDEX IF NOT EXISTS idx_submissions_user ON assessment_submissions(user_id)",
+        # Files whose row is gone but that are still in storage. The triggers fill it in the
+        # same transaction that removes the row, also when the row goes through a cascade.
+        """CREATE TABLE IF NOT EXISTS pending_file_deletions (
+            r2_key     TEXT PRIMARY KEY,
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )""",
+        """CREATE TRIGGER IF NOT EXISTS trg_assessment_resource_file_deleted
+            AFTER DELETE ON assessment_resources
+            BEGIN
+              INSERT OR IGNORE INTO pending_file_deletions (r2_key) VALUES (OLD.r2_key);
+            END""",
+        """CREATE TRIGGER IF NOT EXISTS trg_assessment_submission_file_deleted
+            AFTER DELETE ON assessment_submissions
+            WHEN OLD.r2_key IS NOT NULL
+            BEGIN
+              INSERT OR IGNORE INTO pending_file_deletions (r2_key) VALUES (OLD.r2_key);
+            END""",
         # Encrypted session changes survive a failed recipient lookup or delivery.
         """CREATE TABLE IF NOT EXISTS session_notification_jobs (
             id           TEXT PRIMARY KEY,
@@ -3139,6 +3243,150 @@ async def api_list_activities(req, env):
     return json_resp(await _activity_list_payload(req, env))
 
 
+def _parse_tag_names(raw: Any) -> list:
+    """Parse aggregated tag names from JSON array, comma-separated string, or sequence."""
+    if not raw:
+        return []
+    items = raw if isinstance(raw, (list, tuple)) else None
+    if items is None:
+        raw_s = str(raw).strip()
+        if not raw_s:
+            return []
+        if raw_s.startswith("["):
+            try:
+                parsed = json.loads(raw_s)
+                if isinstance(parsed, list):
+                    items = parsed
+            except Exception:
+                items = None
+        if items is None:
+            items = raw_s.split(",")
+    seen = set()
+    tags = []
+    for item in items:
+        if item is None:
+            continue
+        name = str(item).strip()
+        if name and name not in seen:
+            seen.add(name)
+            tags.append(name)
+    return tags
+
+
+def _build_activity_list_query(
+    *,
+    atype: Optional[str] = None,
+    fmt: Optional[str] = None,
+    tag: Optional[str] = None,
+    status: str = "catalog",
+    host_id: Optional[str] = None,
+    featured_first: bool = False,
+    limit: Optional[int] = None,
+):
+    """Build a single SQLite aggregate query for activity listings with tags."""
+    base_q = (
+        "SELECT a.id,a.title,a.description,a.type,a.format,a.schedule_type,"
+        "a.created_at,a.status,a.slug,a.image_url,a.price_cents,a.price_currency,"
+        "a.max_students,a.level,a.is_featured,u.name AS host_name_enc,"
+        "(SELECT COUNT(*) FROM enrollments WHERE activity_id=a.id AND status='active')"
+        " AS participant_count,"
+        "(SELECT COUNT(*) FROM activity_interest WHERE activity_id=a.id AND status='interested' AND user_id<>a.host_id)"
+        " AS interest_count,"
+        "(SELECT COUNT(*) FROM sessions WHERE activity_id=a.id AND status<>'cancelled') AS session_count,"
+        "CASE WHEN COUNT(t.name)=0 THEN '[]' ELSE json_group_array(t.name) END AS tag_names"
+        " FROM activities a"
+        " JOIN users u ON a.host_id=u.id"
+        " LEFT JOIN activity_tags at2 ON at2.activity_id=a.id"
+        " LEFT JOIN tags t ON at2.tag_id=t.id"
+    )
+    clauses = []
+    binds = []
+    if host_id:
+        clauses.append("a.host_id=?")
+        binds.append(host_id)
+    if tag:
+        clauses.append(
+            "EXISTS (SELECT 1 FROM activity_tags atf JOIN tags tf ON tf.id=atf.tag_id"
+            " WHERE atf.activity_id=a.id AND tf.name=?)"
+        )
+        binds.append(tag)
+    if status == "catalog":
+        clauses.append("COALESCE(a.status,'published') IN ('published','waitlist')")
+    elif status != "all":
+        clauses.append("a.status=?")
+        binds.append(status)
+    if atype:
+        clauses.append("a.type=?")
+        binds.append(atype)
+    if fmt:
+        clauses.append("a.format=?")
+        binds.append(fmt)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    order_clause = (
+        " ORDER BY a.is_featured DESC, a.created_at DESC"
+        if featured_first
+        else " ORDER BY a.created_at DESC"
+    )
+    sql = base_q + where + " GROUP BY a.id" + order_clause
+    if limit is not None:
+        sql += " LIMIT ?"
+        binds.append(int(limit))
+    return sql, binds
+
+
+async def _serialize_activity_rows(rows, enc: str, *, search: str = "") -> list:
+    """Batch-decrypt descriptions and host names and serialize activity rows."""
+    if not rows:
+        return []
+    plain_map = await _batch_decrypt_aes(
+        (
+            val
+            for row in rows
+            for val in (
+                getattr(row, "description", "") or "",
+                getattr(row, "host_name_enc", "") or "",
+            )
+        ),
+        enc,
+    )
+    activities = []
+    search_l = (search or "").lower()
+    for row in rows:
+        desc = plain_map.get(getattr(row, "description", "") or "", "")
+        host_name = plain_map.get(getattr(row, "host_name_enc", "") or "", "")
+        if search_l and (
+            search_l not in (row.title or "").lower()
+            and search_l not in (desc or "").lower()
+        ):
+            continue
+        raw_tags = getattr(row, "tag_names", None)
+        if raw_tags is None:
+            raw_tags = getattr(row, "tags", None)
+        activities.append({
+            "id":                row.id,
+            "title":             row.title,
+            "description":       desc,
+            "type":              row.type,
+            "format":            row.format,
+            "schedule_type":     row.schedule_type,
+            "status":            getattr(row, "status", "published"),
+            "slug":              getattr(row, "slug", "") or "",
+            "image_url":         getattr(row, "image_url", "") or "",
+            "price_cents":       int(getattr(row, "price_cents", 0) or 0),
+            "price_currency":    getattr(row, "price_currency", "USD") or "USD",
+            "max_students":      getattr(row, "max_students", 0) or 0,
+            "level":             getattr(row, "level", "") or "",
+            "is_featured":       bool(getattr(row, "is_featured", 0)),
+            "host_name":         host_name,
+            "participant_count": int(getattr(row, "participant_count", 0) or 0),
+            "interest_count":    int(getattr(row, "interest_count", 0) or 0),
+            "session_count":     int(getattr(row, "session_count", 0) or 0),
+            "tags":              _parse_tag_names(raw_tags),
+            "created_at":        row.created_at,
+        })
+    return activities
+
+
 async def _activity_list_payload(req, env):
     parsed = urlparse(req.url)
     params = parse_qs(parsed.query)
@@ -3169,47 +3417,12 @@ async def _activity_list_payload(req, env):
             return _empty_activity_list_payload(page, page_size)
         host_scope_id = user["id"]
 
-    base_q = (
-        "SELECT a.id,a.title,a.description,a.type,a.format,a.schedule_type,"
-        "a.created_at,a.status,a.slug,a.image_url,a.price_cents,a.price_currency,"
-        "a.max_students,a.level,a.is_featured,u.name AS host_name_enc,"
-        "(SELECT COUNT(*) FROM enrollments WHERE activity_id=a.id AND status='active')"
-        " AS participant_count,"
-        "(SELECT COUNT(*) FROM activity_interest WHERE activity_id=a.id AND status='interested' AND user_id<>a.host_id)"
-        " AS interest_count,"
-        "(SELECT COUNT(*) FROM sessions WHERE activity_id=a.id AND status<>'cancelled') AS session_count"
-        " FROM activities a JOIN users u ON a.host_id=u.id"
+    sql, binds = _build_activity_list_query(
+        atype=atype, fmt=fmt, tag=tag, status=status, host_id=host_scope_id,
     )
 
     async def fetch_activities():
-        join = ""
-        clauses = []
-        binds = []
-        if host_scope_id:
-            clauses.append("a.host_id=?")
-            binds.append(host_scope_id)
-        if tag:
-            tag_row = await env.DB.prepare(
-                "SELECT id FROM tags WHERE name=?"
-            ).bind(tag).first()
-            if not tag_row:
-                return _empty_d1_result()
-            join = " JOIN activity_tags at2 ON at2.activity_id=a.id"
-            clauses.append("at2.tag_id=?")
-            binds.append(tag_row.id)
-        if status == "catalog":
-            clauses.append("COALESCE(a.status,'published') IN ('published','waitlist')")
-        elif status != "all":
-            clauses.append("a.status=?")
-            binds.append(status)
-        if atype:
-            clauses.append("a.type=?")
-            binds.append(atype)
-        if fmt:
-            clauses.append("a.format=?")
-            binds.append(fmt)
-        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-        stmt = env.DB.prepare(base_q + join + where + " ORDER BY a.created_at DESC")
+        stmt = env.DB.prepare(sql)
         return await stmt.bind(*binds).all() if binds else await stmt.all()
 
     try:
@@ -3221,53 +3434,7 @@ async def _activity_list_payload(req, env):
         res = await fetch_activities()
 
     rows = list(res.results or [])
-    tag_map = {}
-    if rows:
-        try:
-            placeholders = ",".join(["?"] * len(rows))
-            tag_res = await env.DB.prepare(
-                "SELECT at2.activity_id,t.name FROM tags t"
-                " JOIN activity_tags at2 ON at2.tag_id=t.id"
-                f" WHERE at2.activity_id IN ({placeholders})"
-            ).bind(*[row.id for row in rows]).all()
-            for tag_row in tag_res.results or []:
-                tag_map.setdefault(tag_row.activity_id, []).append(tag_row.name)
-        except Exception:
-            tag_map = {}
-
-    activities = []
-    search_l = (search or "").lower()
-    for row in rows:
-        desc      = await decrypt_aes(row.description or "", enc)
-        host_name = await decrypt_aes(row.host_name_enc or "", enc)
-        if search_l and (
-            search_l not in (row.title or "").lower()
-            and search_l not in (desc or "").lower()
-        ):
-            continue
-
-        activities.append({
-            "id":                row.id,
-            "title":             row.title,
-            "description":       desc,
-            "type":              row.type,
-            "format":            row.format,
-            "schedule_type":     row.schedule_type,
-            "status":            getattr(row, "status", "published"),
-            "slug":              getattr(row, "slug", "") or "",
-            "image_url":         getattr(row, "image_url", "") or "",
-            "price_cents":       int(getattr(row, "price_cents", 0) or 0),
-            "price_currency":    getattr(row, "price_currency", "USD") or "USD",
-            "max_students":      getattr(row, "max_students", 0) or 0,
-            "level":             getattr(row, "level", "") or "",
-            "is_featured":       bool(getattr(row, "is_featured", 0)),
-            "host_name":         host_name,
-            "participant_count": row.participant_count,
-            "interest_count":    int(getattr(row, "interest_count", 0) or 0),
-            "session_count":     row.session_count,
-            "tags":              tag_map.get(row.id, []),
-            "created_at":        row.created_at,
-        })
+    activities = await _serialize_activity_rows(rows, enc, search=search or "")
 
     total = len(activities)
     if page_size:
@@ -4472,28 +4639,24 @@ async def api_generate_certificate(request, env, target_id):
     if enrollment.status == "cancelled":
         return err("Enrollment is cancelled", 400)
 
-    if enrollment.status != "completed":
-        comp = await env.DB.prepare(
-            "SELECT id FROM activity_completions WHERE activity_id=? AND user_id=? LIMIT 1"
-        ).bind(enrollment.activity_id, enrollment.user_id).first()
-        if comp:
-            await env.DB.prepare(
-                "UPDATE enrollments SET status='completed' WHERE id=?"
-            ).bind(enrollment_id).run()
-        else:
-            return err(
-                "Enrollment is not completed yet. Finish all sessions to earn your certificate.",
-                400,
-            )
-
     existing = await env.DB.prepare(
         "SELECT id FROM certificates WHERE enrollment_id = ?"
     ).bind(enrollment_id).first()
     if existing:
-        return ok({
-            "uuid": existing.id,
-            "url": "/certificate.html?uuid=" + existing.id,
-        })
+        return ok({"uuid": existing.id, "url": "/certificate.html?uuid=" + existing.id})
+
+    eligibility = await compute_eligibility(env, enrollment.activity_id, enrollment.user_id)
+    if not eligibility["eligible"]:
+        return json_resp({
+            "error": "Not eligible for a certificate yet: " + "; ".join(eligibility["blockers"][:3]),
+            "code": "not_eligible",
+            "eligibility": eligibility,
+        }, 400)
+
+    if enrollment.status != "completed":
+        await env.DB.prepare(
+            "UPDATE enrollments SET status='completed' WHERE id=?"
+        ).bind(enrollment_id).run()
 
     cert_uuid = new_id()
     try:
@@ -4501,15 +4664,11 @@ async def api_generate_certificate(request, env, target_id):
             "INSERT INTO certificates (id, enrollment_id) VALUES (?, ?)"
         ).bind(cert_uuid, enrollment_id).run()
     except Exception as exc:
-        # Handle UNIQUE constraint violation (concurrent duplicate request)
         existing_after = await env.DB.prepare(
             "SELECT id FROM certificates WHERE enrollment_id = ?"
         ).bind(enrollment_id).first()
         if existing_after:
-            return ok({
-                "uuid": existing_after.id,
-                "url": "/certificate.html?uuid=" + existing_after.id,
-            })
+            return ok({"uuid": existing_after.id, "url": "/certificate.html?uuid=" + existing_after.id})
         await capture_exception(exc, request, env, "api_generate_certificate.insert")
         return err("Failed to generate certificate", 500)
 
@@ -4523,11 +4682,7 @@ async def api_generate_certificate(request, env, target_id):
         category="system",
     )
 
-    return ok({
-        "uuid": cert_uuid,
-        "url": "/certificate.html?uuid=" + cert_uuid,
-    })
-
+    return ok({"uuid": cert_uuid, "url": "/certificate.html?uuid=" + cert_uuid})
 
 async def api_get_certificate(request, env, cert_uuid):
     row = await env.DB.prepare(
@@ -4542,7 +4697,7 @@ async def api_get_certificate(request, env, cert_uuid):
     ).bind(cert_uuid).first()
     if not row:
         return err("Certificate not found", 404)
-
+    
     student_name = await decrypt_aes(row.student_name_enc, env.ENCRYPTION_KEY)
     return ok({
         "uuid": cert_uuid,
@@ -4668,61 +4823,86 @@ async def api_dashboard(req, env):
         "SELECT a.id,a.title,a.description,a.slug,a.type,a.format,a.schedule_type,a.created_at,a.price_cents,"
         "(SELECT COUNT(*) FROM enrollments WHERE activity_id=a.id AND status='active')"
         " AS participant_count,"
-        "(SELECT COUNT(*) FROM sessions WHERE activity_id=a.id AND status<>'cancelled') AS session_count"
-        " FROM activities a WHERE a.host_id=? ORDER BY a.created_at DESC"
+        "(SELECT COUNT(*) FROM sessions WHERE activity_id=a.id AND status<>'cancelled') AS session_count,"
+        "CASE WHEN COUNT(t.name)=0 THEN '[]' ELSE json_group_array(t.name) END AS tag_names"
+        " FROM activities a"
+        " LEFT JOIN activity_tags at2 ON at2.activity_id=a.id"
+        " LEFT JOIN tags t ON at2.tag_id=t.id"
+        " WHERE a.host_id=?"
+        " GROUP BY a.id"
+        " ORDER BY a.created_at DESC"
     ).bind(user["id"]).all()
 
+    res2 = await env.DB.prepare(
+        "SELECT a.id,a.title,a.description,a.slug,a.type,a.format,a.schedule_type,"
+        "e.role AS enr_role,e.status AS enr_status,e.created_at AS joined_at,"
+        "u.name AS host_name_enc,"
+        "CASE WHEN COUNT(t.name)=0 THEN '[]' ELSE json_group_array(t.name) END AS tag_names"
+        " FROM enrollments e"
+        " JOIN activities a ON e.activity_id=a.id"
+        " JOIN users u ON a.host_id=u.id"
+        " LEFT JOIN activity_tags at2 ON at2.activity_id=a.id"
+        " LEFT JOIN tags t ON at2.tag_id=t.id"
+        " WHERE e.user_id=?"
+        " GROUP BY e.id"
+        " ORDER BY e.created_at DESC"
+    ).bind(user["id"]).all()
+
+    hosted_rows = list(res.results or [])
+    joined_rows = list(res2.results or [])
+    plain_map = await _batch_decrypt_aes(
+        [
+            val
+            for r in hosted_rows
+            for val in (getattr(r, "description", "") or "",)
+        ] + [
+            val
+            for r in joined_rows
+            for val in (
+                getattr(r, "description", "") or "",
+                getattr(r, "host_name_enc", "") or "",
+            )
+        ],
+        enc,
+    )
+
     hosted = []
-    for r in res.results or []:
-        desc = await decrypt_aes(getattr(r, "description", "") or "", enc)
-        t_res = await env.DB.prepare(
-            "SELECT t.name FROM tags t JOIN activity_tags at2 ON at2.tag_id=t.id"
-            " WHERE at2.activity_id=?"
-        ).bind(r.id).all()
+    for r in hosted_rows:
+        raw_tags = getattr(r, "tag_names", None)
+        if raw_tags is None:
+            raw_tags = getattr(r, "tags", None)
         hosted.append({
             "id":                r.id,
             "slug":              getattr(r, "slug", "") or "",
             "title":             r.title,
-            "description":       desc,
+            "description":       plain_map.get(getattr(r, "description", "") or "", ""),
             "type":              r.type,
             "format":            r.format,
             "schedule_type":     r.schedule_type,
             "participant_count": r.participant_count,
             "session_count":     r.session_count,
-            "tags":              [t.name for t in (t_res.results or [])],
+            "tags":              _parse_tag_names(raw_tags),
             "created_at":        r.created_at,
             "price_cents":       int(getattr(r, "price_cents", 0) or 0),
         })
 
-    res2 = await env.DB.prepare(
-        "SELECT a.id,a.title,a.description,a.slug,a.type,a.format,a.schedule_type,"
-        "e.role AS enr_role,e.status AS enr_status,e.created_at AS joined_at,"
-        "u.name AS host_name_enc"
-        " FROM enrollments e"
-        " JOIN activities a ON e.activity_id=a.id"
-        " JOIN users u ON a.host_id=u.id"
-        " WHERE e.user_id=? ORDER BY e.created_at DESC"
-    ).bind(user["id"]).all()
-
     joined = []
-    for r in res2.results or []:
-        desc = await decrypt_aes(getattr(r, "description", "") or "", enc)
-        t_res = await env.DB.prepare(
-            "SELECT t.name FROM tags t JOIN activity_tags at2 ON at2.tag_id=t.id"
-            " WHERE at2.activity_id=?"
-        ).bind(r.id).all()
+    for r in joined_rows:
+        raw_tags = getattr(r, "tag_names", None)
+        if raw_tags is None:
+            raw_tags = getattr(r, "tags", None)
         joined.append({
             "id":            r.id,
             "slug":          getattr(r, "slug", "") or "",
             "title":         r.title,
-            "description":   desc,
+            "description":   plain_map.get(getattr(r, "description", "") or "", ""),
             "type":          r.type,
             "format":        r.format,
             "schedule_type": r.schedule_type,
             "enr_role":      r.enr_role,
             "enr_status":    r.enr_status,
-            "host_name":     await decrypt_aes(r.host_name_enc or "", enc),
-            "tags":          [t.name for t in (t_res.results or [])],
+            "host_name":     plain_map.get(getattr(r, "host_name_enc", "") or "", ""),
+            "tags":          _parse_tag_names(raw_tags),
             "joined_at":     r.joined_at,
         })
 
@@ -5015,6 +5195,7 @@ async def api_delete_account(req, env):
             "DELETE FROM activity_checkout_sessions WHERE user_id=?",
             "DELETE FROM feedback_messages WHERE user_id=?",
             "DELETE FROM user_profiles WHERE user_id=?",
+            "DELETE FROM assessment_submissions WHERE user_id=?",
         ]
 
         for sql in cleanup_sql:
@@ -5055,6 +5236,7 @@ async def api_delete_account(req, env):
         await capture_exception(exc, req, env, "api_delete_account")
         return err("Could not delete account", 500)
 
+    await _delete_pending_files(env)
     return ok(None, "Account deleted")
 
 
@@ -6354,6 +6536,16 @@ async def api_add_quiz_questions(req, env, quiz_id: str):
     for idx, q in enumerate(items):
         if not isinstance(q, dict) or not str(q.get("prompt") or "").strip():
             return err(f"Question prompt is required for question {idx + 1}", 400)
+        opts = q.get("options") if "options" in q else q.get("options_json")
+        if opts is None:
+            continue
+        if isinstance(opts, str):
+            try:
+                opts = json.loads(opts)
+            except (TypeError, ValueError):
+                return err(f"Question options must be a list of strings for question {idx + 1}", 400)
+        if not isinstance(opts, list) or not all(isinstance(option, str) for option in opts):
+            return err(f"Question options must be a list of strings for question {idx + 1}", 400)
 
     enc = env.ENCRYPTION_KEY
 
@@ -6401,6 +6593,10 @@ async def api_add_quiz_questions(req, env, quiz_id: str):
 
 async def api_get_quiz_questions(req, env, quiz_id: str):
     """GET /api/quizzes/:id/questions — Retrieve questions for a quiz."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+
     row = await env.DB.prepare(
         "SELECT q.id, q.activity_id, a.host_id "
         "FROM quizzes q "
@@ -6410,10 +6606,17 @@ async def api_get_quiz_questions(req, env, quiz_id: str):
     if not row:
         return err("Quiz not found", 404)
 
-    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
     user_id = user.get("id") if user else None
     host_id = getattr(row, "host_id", None)
     is_host = bool(user and (user_id == host_id or user.get("role") == "admin"))
+    if not is_host:
+        enrollment = await env.DB.prepare(
+            "SELECT id FROM enrollments "
+            "WHERE activity_id=? AND user_id=? AND status='active'"
+        ).bind(row.activity_id, user_id).first()
+        if not enrollment:
+            return err("Forbidden: You must be enrolled in this activity to view its quiz", 403)
+
     enc = env.ENCRYPTION_KEY
 
     async def run():
@@ -6427,7 +6630,9 @@ async def api_get_quiz_questions(req, env, quiz_id: str):
         questions = []
         for r in (res.results or []):
             try:
-                opts = json.loads(r.options_json) if r.options_json else []
+                opts = _learner_safe_options(
+                    json.loads(r.options_json) if r.options_json else []
+                )
             except Exception:
                 opts = []
             item = {
@@ -6450,8 +6655,24 @@ async def api_get_quiz_questions(req, env, quiz_id: str):
     return json_resp({"quiz_id": quiz_id, "questions": questions})
 
 
+def _learner_safe_options(options):
+    """Return option labels without exposing answer metadata to learners."""
+    if not isinstance(options, list):
+        return []
+    return [
+        option if isinstance(option, str) else option["text"]
+        for option in options
+        if isinstance(option, str)
+        or (isinstance(option, dict) and isinstance(option.get("text"), str))
+    ]
+
+
 async def api_get_quiz(req, env, quiz_id: str):
     """GET /api/quizzes/:id — Retrieve quiz details with questions."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+
     row = await env.DB.prepare(
         "SELECT q.id, q.activity_id, q.title, q.description, q.time_limit_minutes, q.passing_score, q.created_at, q.updated_at, "
         "a.title AS activity_title, a.host_id "
@@ -6462,10 +6683,17 @@ async def api_get_quiz(req, env, quiz_id: str):
     if not row:
         return err("Quiz not found", 404)
 
-    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
-    user_id = user.get("id") if user else None
+    user_id = user.get("id")
     host_id = getattr(row, "host_id", None)
     is_host = bool(user and (user_id == host_id or user.get("role") == "admin"))
+    if not is_host:
+        enrollment = await env.DB.prepare(
+            "SELECT id FROM enrollments "
+            "WHERE activity_id=? AND user_id=? AND status IN ('active','completed')"
+        ).bind(row.activity_id, user_id).first()
+        if not enrollment:
+            return err("Forbidden: You must be enrolled in this activity to view its quiz", 403)
+
     enc = env.ENCRYPTION_KEY
 
     async def run():
@@ -6479,7 +6707,9 @@ async def api_get_quiz(req, env, quiz_id: str):
         questions = []
         for r in (res.results or []):
             try:
-                opts = json.loads(r.options_json) if r.options_json else []
+                opts = _learner_safe_options(
+                    json.loads(r.options_json) if r.options_json else []
+                )
             except Exception:
                 opts = []
             item = {
@@ -6588,11 +6818,23 @@ async def api_delete_quiz(req, env, quiz_id: str):
         return err("Forbidden: Only the activity host can delete this quiz", 403)
 
     async def run():
-        await env.DB.prepare("DELETE FROM quiz_questions WHERE quiz_id = ?").bind(quiz_id).run()
-        await env.DB.prepare("DELETE FROM quizzes WHERE id = ?").bind(quiz_id).run()
+        attached = await env.DB.prepare(
+            "SELECT id FROM assessments WHERE quiz_id = ? LIMIT 1"
+        ).bind(quiz_id).first()
+        if attached:
+            return False
+        try:
+            # The questions go with the quiz through the foreign key cascade.
+            await env.DB.prepare("DELETE FROM quizzes WHERE id = ?").bind(quiz_id).run()
+        except Exception as exc:
+            if "FOREIGN KEY" in str(exc):  # attached to an assessment since the check above
+                return False
+            raise
         return True
 
-    await _quiz_db(env, run)
+    deleted = await _quiz_db(env, run)
+    if not deleted:
+        return err("This quiz is used by a course assessment. Remove the assessment first.", 409)
     return ok(None, "Quiz deleted")
 # ---------------------------------------------------------------------------
 # Activity reviews & ratings
@@ -6861,6 +7103,1053 @@ async def api_delete_review(activity_ref: str, req, env):
 
 
 
+# ---------------------------------------------------------------------------
+# Course assessment builder (quizzes + assignments attached to an activity)
+# ---------------------------------------------------------------------------
+
+_ASSESSMENT_KINDS = ("quiz", "assignment")
+_ASSESSMENT_STATUSES = ("draft", "published")
+_ASSESSMENT_FILE_TYPES = {
+    "pdf":  "application/pdf",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "txt":  "text/plain",
+    "md":   "text/markdown",
+    "zip":  "application/zip",
+    "png":  "image/png",
+    "jpg":  "image/jpeg",
+}
+_ASSESSMENT_MAX_FILE_BYTES = 8 * 1024 * 1024
+_ASSESSMENT_MAX_RESOURCES = 10
+_ASSESSMENT_MAX_PER_ACTIVITY = 100
+# Base64 adds a third to the file; the rest leaves room for the other JSON fields.
+_ASSESSMENT_MAX_BODY_BYTES = _ASSESSMENT_MAX_FILE_BYTES * 4 // 3 + 64 * 1024
+
+
+async def _parse_upload_body(req):
+    """Like parse_json_object, but refuses an oversized body before reading it into memory."""
+    length = str(req.headers.get("Content-Length") or "").strip()
+    if not length.isdigit():
+        return None, err("Content-Length header is required", 411)
+    if int(length) > _ASSESSMENT_MAX_BODY_BYTES:
+        return None, err("File must be 8 MB or smaller", 413)
+    return await parse_json_object(req)
+
+
+def _r2_bucket(env):
+    # Never the avatar bucket (`R2`): its setup makes every object publicly readable.
+    return getattr(env, "MY_BUCKET", None)
+
+
+async def _r2_put(bucket, key: str, data: bytes, content_type: str):
+    opts = to_js({"httpMetadata": {"contentType": content_type}}, dict_converter=js.Object.fromEntries)
+    await bucket.put(key, to_js(data, create_pyproxies=False), opts)
+
+
+async def _r2_delete(bucket, key: str):
+    try:
+        await bucket.delete(key)
+        return True
+    except Exception as exc:
+        print(f"[r2_delete] key={key} error={exc!r}")
+        return False
+
+
+async def _delete_pending_files(env, limit: int = 50) -> int:
+    """Delete stored files whose database row is gone. Failures stay queued for the daily run."""
+    bucket = _r2_bucket(env)
+    if not bucket:
+        return 0
+    deleted = 0
+    try:
+        res = await env.DB.prepare(
+            "SELECT r2_key FROM pending_file_deletions ORDER BY created_at ASC LIMIT ?"
+        ).bind(limit).all()
+        for row in res.results or []:
+            if await _r2_delete(bucket, row.r2_key):
+                await env.DB.prepare(
+                    "DELETE FROM pending_file_deletions WHERE r2_key=?"
+                ).bind(row.r2_key).run()
+                deleted += 1
+    except Exception as exc:
+        if not _is_no_such_table_error(exc):
+            await capture_exception(exc, None, env, "_delete_pending_files")
+    return deleted
+
+
+def _normalise_ext(value: str) -> str:
+    ext = (value or "").strip().lower().lstrip(".")
+    return "jpg" if ext == "jpeg" else ext
+
+
+def _file_extension(name: str) -> str:
+    return _normalise_ext(name.rsplit(".", 1)[-1]) if "." in name else ""
+
+
+def _safe_filename(name: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", (name or "").strip()).strip("._")
+    if len(cleaned) > 100:
+        stem, dot, ext = cleaned.rpartition(".")
+        if dot and stem and len(ext) <= 10:
+            return stem[:99 - len(ext)] + "." + ext
+    return (cleaned or "file")[:100]
+
+
+def _parse_deadline(value) -> Optional[datetime.datetime]:
+    """A complete ISO date or date-time in UTC; unlike _parse_iso_datetime nothing is discarded."""
+    text = str(value).strip().replace(" ", "T")
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return _parse_iso_datetime(text)
+
+
+async def _quiz_answer_keys(env, quiz_id: str, enc: str):
+    """Return ({question id: answer key}, number of questions, number of unreadable keys)."""
+    res = await env.DB.prepare(
+        "SELECT id,correct_answer_encrypted FROM quiz_questions WHERE quiz_id=?"
+    ).bind(quiz_id).all()
+    questions = list(res.results or [])
+    keys, unreadable = {}, 0
+    for q in questions:
+        if not q.correct_answer_encrypted:
+            continue  # open-ended question: cannot be auto-graded
+        expected = await decrypt_aes(q.correct_answer_encrypted, enc)
+        if expected == "[decryption error]":
+            unreadable += 1
+        elif expected:
+            keys[q.id] = expected
+    return keys, len(questions), unreadable
+
+
+async def _quiz_publish_error(env, quiz_id: str, enc: str) -> str:
+    """Why a quiz cannot be published as an assessment, or an empty string."""
+    keys, total, unreadable = await _quiz_answer_keys(env, quiz_id, enc)
+    if not total:
+        return "Add at least one question to the quiz before publishing it"
+    if unreadable:
+        return "An answer in this quiz cannot be read. Save its questions again before publishing it"
+    if not keys:
+        return "Add a correct answer to at least one question before publishing this quiz"
+    return ""
+
+
+def _bounded_int(value, name: str, low: int, high: int):
+    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+        return None, err(f"{name} must be a whole number")
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None, err(f"{name} must be a whole number")
+    if number < low or number > high:
+        return None, err(f"{name} must be between {low} and {high}")
+    return number, None
+
+
+async def _build_assessment_fields(body, kind: str, enc: str, partial: bool):
+    """Validate builder input. Returns (columns, error_response).
+
+    Keys of the returned dict are fixed column names chosen here (never user input),
+    so they are safe to interpolate into INSERT/UPDATE statements.
+    """
+    cols = {}
+
+    if not partial or "title" in body:
+        title = _legacy_text(body.get("title")).strip()
+        if not title:
+            return None, err("title is required")
+        if len(title) > 200:
+            return None, err("title must be at most 200 characters")
+        cols["title"] = title
+
+    if "description" in body:
+        description = _legacy_text(body.get("description")).strip()
+        if len(description) > 5000:
+            return None, err("description must be at most 5000 characters")
+        cols["description"] = await encrypt_aes(description, enc) if description else ""
+
+    for flag in ("is_mandatory", "allow_late"):
+        if flag in body:
+            if not isinstance(body[flag], bool):
+                return None, err(f"{flag} must be true or false")
+            cols[flag] = 1 if body[flag] else 0
+
+    for field, low, high in (("pass_mark", 0, 100), ("max_attempts", 0, 20)):  # max_attempts 0 = unlimited
+        if field in body:
+            number, bad = _bounded_int(body[field], field, low, high)
+            if bad:
+                return None, bad
+            cols[field] = number
+
+    if "due_at" in body:
+        raw = body["due_at"]
+        if raw is None or raw == "":
+            cols["due_at"] = ""  # D1 cannot bind None
+        else:
+            due = _parse_deadline(raw)
+            if not due:
+                return None, err("due_at must be an ISO 8601 date or date-time")
+            cols["due_at"] = due.strftime("%Y-%m-%d %H:%M:%S")
+
+    if "status" in body:
+        status = _legacy_text(body.get("status")).strip()
+        if status not in _ASSESSMENT_STATUSES:
+            return None, err("status must be draft or published")
+        cols["status"] = status
+
+    if kind == "assignment":
+        if "max_score" in body:
+            number, bad = _bounded_int(body["max_score"], "max_score", 1, 1000)
+            if bad:
+                return None, bad
+            cols["max_score"] = number
+        if "allowed_file_types" in body:
+            raw_types = body["allowed_file_types"]
+            if not isinstance(raw_types, list) or not raw_types:
+                return None, err("allowed_file_types must be a non-empty list")
+            types = []
+            for item in raw_types:
+                ext = _normalise_ext(_legacy_text(item))
+                if ext not in _ASSESSMENT_FILE_TYPES:
+                    return None, err(f"Unsupported file type: {item}")
+                if ext not in types:
+                    types.append(ext)
+            cols["allowed_file_types"] = ",".join(types)
+    elif "max_score" in body or "allowed_file_types" in body:
+        return None, err("max_score and allowed_file_types only apply to assignments")
+
+    return cols, None
+
+
+async def _assessment_payload(row, enc: str, resources=None) -> dict:
+    is_assignment = row.kind == "assignment"
+    types = [t for t in (getattr(row, "allowed_file_types", "") or "").split(",") if t]
+    return {
+        "id": row.id,
+        "activity_id": row.activity_id,
+        "kind": row.kind,
+        "quiz_id": getattr(row, "quiz_id", None),
+        "title": row.title,
+        "description": await decrypt_aes(getattr(row, "description", "") or "", enc),
+        "is_mandatory": bool(getattr(row, "is_mandatory", 1)),
+        "pass_mark": int(getattr(row, "pass_mark", 70) or 0),
+        "max_score": int(getattr(row, "max_score", 100) or 100) if is_assignment else None,
+        "max_attempts": int(getattr(row, "max_attempts", 1) or 0),
+        "due_at": getattr(row, "due_at", None) or None,
+        "allow_late": bool(getattr(row, "allow_late", 0)),
+        "allowed_file_types": types if is_assignment else [],
+        "status": getattr(row, "status", "draft"),
+        "display_order": int(getattr(row, "display_order", 0) or 0),
+        "created_at": getattr(row, "created_at", None),
+        "updated_at": getattr(row, "updated_at", None),
+        "resources": [
+            {
+                "id": r.id,
+                "file_name": r.file_name,
+                "content_type": r.content_type,
+                "size_bytes": int(getattr(r, "size_bytes", 0) or 0),
+                "created_at": getattr(r, "created_at", None),
+            }
+            for r in (resources or [])
+        ],
+    }
+
+
+async def _assessment_access(env, user, assessment_id: str, require_host: bool = False):
+    """Return (row, is_host, error_response).
+
+    Hosts/admins see everything. Learners only see *published* assessments of
+    activities they are enrolled in; drafts look like 404s so they don't leak.
+    """
+    if not user:
+        return None, False, err("Authentication required", 401)
+    row = await env.DB.prepare(
+        "SELECT s.*, a.host_id AS host_id FROM assessments s"
+        " JOIN activities a ON a.id=s.activity_id WHERE s.id=?"
+    ).bind(assessment_id).first()
+    if not row:
+        return None, False, err("Assessment not found", 404)
+    is_host = row.host_id == user.get("id") or user.get("role") == "admin"
+    if is_host:
+        return row, True, None
+    if require_host:
+        return None, False, err("Forbidden: only the activity host can do this", 403)
+    if getattr(row, "status", "draft") != "published":
+        return None, False, err("Assessment not found", 404)
+    enrollment = await env.DB.prepare(
+        "SELECT id FROM enrollments WHERE activity_id=? AND user_id=? AND status IN ('active','completed')"
+    ).bind(row.activity_id, user["id"]).first()
+    if not enrollment:
+        return None, False, err("Join this activity to access its assessments", 403)
+    return row, False, None
+
+
+async def _assessment_resources(env, assessment_ids: list) -> dict:
+    grouped = {aid: [] for aid in assessment_ids}
+    if not assessment_ids:
+        return grouped
+    placeholders = ",".join(["?"] * len(assessment_ids))
+    res = await env.DB.prepare(
+        "SELECT id,assessment_id,file_name,content_type,size_bytes,created_at"
+        f" FROM assessment_resources WHERE assessment_id IN ({placeholders}) ORDER BY created_at ASC"
+    ).bind(*assessment_ids).all()
+    for r in res.results or []:
+        grouped.setdefault(r.assessment_id, []).append(r)
+    return grouped
+
+
+async def api_create_assessment(req, env, activity_ref: str):
+    """POST /api/activities/:id/assessments — add a quiz or assignment to a course (host only)."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    act, error_resp = await _require_activity_host(env, user, activity_ref)
+    if error_resp:
+        return error_resp
+
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+
+    kind = _legacy_text(body.get("kind")).strip()
+    if kind not in _ASSESSMENT_KINDS:
+        return err("kind must be quiz or assignment")
+
+    enc = env.ENCRYPTION_KEY
+    cols, bad = await _build_assessment_fields(body, kind, enc, partial=False)
+    if bad:
+        return bad
+
+    try:
+        if kind == "quiz":
+            quiz_id = _legacy_text(body.get("quiz_id")).strip()
+            if not quiz_id:
+                return err("quiz_id is required for quiz assessments")
+            quiz = await env.DB.prepare(
+                "SELECT id, passing_score FROM quizzes WHERE id=? AND activity_id=?"
+            ).bind(quiz_id, act.id).first()
+            if not quiz:
+                return err("Quiz not found in this activity", 404)
+            cols["quiz_id"] = quiz.id
+            if "pass_mark" not in cols:
+                cols["pass_mark"] = int(getattr(quiz, "passing_score", 70) or 0)
+            if cols.get("status") == "published":
+                problem = await _quiz_publish_error(env, quiz.id, enc)
+                if problem:
+                    return err(problem)
+
+        order_row = await env.DB.prepare(
+            "SELECT COALESCE(MAX(display_order), -1) + 1 AS next_order, COUNT(*) AS cnt"
+            " FROM assessments WHERE activity_id=?"
+        ).bind(act.id).first()
+        if int(getattr(order_row, "cnt", 0) or 0) >= _ASSESSMENT_MAX_PER_ACTIVITY:
+            return err(f"An activity can have at most {_ASSESSMENT_MAX_PER_ACTIVITY} assessments")
+
+        assessment_id = new_id()
+        cols.update(
+            id=assessment_id,
+            activity_id=act.id,
+            kind=kind,
+            display_order=int(getattr(order_row, "next_order", 0) or 0),
+        )
+        names = ", ".join(cols)
+        marks = ",".join("?" * len(cols))
+        await env.DB.prepare(
+            f"INSERT INTO assessments ({names}) VALUES ({marks})"
+        ).bind(*cols.values()).run()
+    except Exception as exc:
+        if "UNIQUE" in str(exc):
+            return err("This quiz is already attached to an assessment", 409)
+        await capture_exception(exc, req, env, "api_create_assessment")
+        return err("Could not create assessment — please try again", 500)
+
+    return ok({"id": assessment_id, "kind": kind, "status": cols.get("status", "draft")}, "Assessment created")
+
+
+async def api_list_assessments(req, env, activity_ref: str):
+    """GET /api/activities/:id/assessments — hosts see all, enrolled learners see published ones."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+
+    act = await env.DB.prepare(
+        "SELECT id, host_id FROM activities WHERE id=? OR slug=? LIMIT 1"
+    ).bind(activity_ref, activity_ref).first()
+    if not act:
+        return err("Activity not found", 404)
+
+    is_host = act.host_id == user["id"] or user.get("role") == "admin"
+    if not is_host:
+        enrollment = await env.DB.prepare(
+            "SELECT id FROM enrollments WHERE activity_id=? AND user_id=? AND status IN ('active','completed')"
+        ).bind(act.id, user["id"]).first()
+        if not enrollment:
+            return err("Join this activity to access its assessments", 403)
+
+    sql = (
+        "SELECT id,activity_id,kind,quiz_id,title,description,is_mandatory,pass_mark,max_score,"
+        "max_attempts,due_at,allow_late,allowed_file_types,status,display_order,created_at,updated_at"
+        " FROM assessments WHERE activity_id=?"
+        + ("" if is_host else " AND status='published'")
+        + f" ORDER BY display_order ASC, created_at ASC LIMIT {_ASSESSMENT_MAX_PER_ACTIVITY}"
+    )
+    try:
+        res = await env.DB.prepare(sql).bind(act.id).all()
+        rows = list(res.results or [])
+        resources = await _assessment_resources(env, [r.id for r in rows])
+    except Exception as exc:
+        if _is_no_such_table_error(exc):
+            return json_resp({"activity_id": act.id, "assessments": []})
+        raise
+
+    enc = env.ENCRYPTION_KEY
+    assessments = [await _assessment_payload(r, enc, resources.get(r.id)) for r in rows]
+    return json_resp({"activity_id": act.id, "assessments": assessments})
+
+
+async def api_get_assessment(req, env, assessment_id: str):
+    """GET /api/assessments/:id"""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    row, _is_host, error_resp = await _assessment_access(env, user, assessment_id)
+    if error_resp:
+        return error_resp
+    resources = await _assessment_resources(env, [row.id])
+    return json_resp({"assessment": await _assessment_payload(row, env.ENCRYPTION_KEY, resources.get(row.id))})
+
+
+async def api_update_assessment(req, env, assessment_id: str):
+    """PATCH /api/assessments/:id — change settings; only the fields sent are updated."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    row, _is_host, error_resp = await _assessment_access(env, user, assessment_id, require_host=True)
+    if error_resp:
+        return error_resp
+
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+
+    if body.get("kind", row.kind) != row.kind or (
+        "quiz_id" in body and body["quiz_id"] != getattr(row, "quiz_id", None)
+    ):
+        return err("kind and quiz_id cannot be changed; delete and recreate the assessment instead")
+
+    cols, bad = await _build_assessment_fields(body, row.kind, env.ENCRYPTION_KEY, partial=True)
+    if bad:
+        return bad
+    if not cols:
+        return err("No editable fields provided")
+
+    try:
+        if cols.get("status") == "published" and row.kind == "quiz":
+            problem = await _quiz_publish_error(env, row.quiz_id, env.ENCRYPTION_KEY)
+            if problem:
+                return err(problem)
+
+        sets = [f"{name}=?" for name in cols] + ["updated_at=datetime('now')"]
+        await env.DB.prepare(
+            "UPDATE assessments SET " + ", ".join(sets) + " WHERE id=?"
+        ).bind(*cols.values(), assessment_id).run()
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_update_assessment")
+        return err("Could not update assessment — please try again", 500)
+
+    return ok({"id": assessment_id}, "Assessment updated")
+
+
+async def api_delete_assessment(req, env, assessment_id: str):
+    """DELETE /api/assessments/:id — removes the assessment and its uploaded files."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    row, _is_host, error_resp = await _assessment_access(env, user, assessment_id, require_host=True)
+    if error_resp:
+        return error_resp
+    try:
+        # Resources and submissions go with it (cascade) and their files are queued for deletion.
+        await env.DB.prepare("DELETE FROM assessments WHERE id=?").bind(assessment_id).run()
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_delete_assessment")
+        return err("Could not delete assessment — please try again", 500)
+    await _delete_pending_files(env)
+    return ok(None, "Assessment deleted")
+
+
+async def api_upload_assessment_resource(req, env, assessment_id: str):
+    """POST /api/assessments/:id/resources — attach a PDF/resource file (base64 JSON body)."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    row, _is_host, error_resp = await _assessment_access(env, user, assessment_id, require_host=True)
+    if error_resp:
+        return error_resp
+
+    bucket = _r2_bucket(env)
+    if not bucket:
+        return err("File storage is not configured", 500)
+
+    body, bad_resp = await _parse_upload_body(req)
+    if bad_resp:
+        return bad_resp
+
+    parsed, bad = _decode_upload(body, _ASSESSMENT_FILE_TYPES)
+    if bad:
+        return bad
+    file_name, ext, raw = parsed
+
+    resource_id = new_id()
+    r2_key = f"assessments/{assessment_id}/{resource_id}-{file_name}"  # never under media/ (public)
+    content_type = _ASSESSMENT_FILE_TYPES[ext]
+    try:
+        await _r2_put(bucket, r2_key, raw, content_type)
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_upload_assessment_resource.r2")
+        return err("Upload failed — please try again", 500)
+
+    try:
+        # The limit is part of the insert so that parallel uploads cannot pass it together.
+        saved = await env.DB.prepare(
+            "INSERT INTO assessment_resources (id,assessment_id,file_name,content_type,size_bytes,r2_key)"
+            " SELECT ?,?,?,?,?,?"
+            " WHERE (SELECT COUNT(*) FROM assessment_resources WHERE assessment_id=?) < ?"
+            " RETURNING id"
+        ).bind(
+            resource_id, assessment_id, file_name, content_type, len(raw), r2_key,
+            assessment_id, _ASSESSMENT_MAX_RESOURCES,
+        ).first()
+    except Exception as exc:
+        await _r2_delete(bucket, r2_key)  # don't leave an orphaned object
+        await capture_exception(exc, req, env, "api_upload_assessment_resource.db")
+        return err("Upload failed — please try again", 500)
+    if not saved:
+        await _r2_delete(bucket, r2_key)
+        return err(f"An assessment can have at most {_ASSESSMENT_MAX_RESOURCES} resources")
+
+    return ok(
+        {"id": resource_id, "file_name": file_name, "content_type": content_type, "size_bytes": len(raw)},
+        "Resource uploaded",
+    )
+
+
+async def api_download_assessment_resource(req, env, assessment_id: str, resource_id: str):
+    """GET /api/assessments/:id/resources/:rid — authorized download (host or enrolled learner).
+
+    Needs an Authorization header, so the frontend should fetch() it and save the blob.
+    """
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    _row, _is_host, error_resp = await _assessment_access(env, user, assessment_id)
+    if error_resp:
+        return error_resp
+
+    res = await env.DB.prepare(
+        "SELECT id,file_name,content_type,r2_key FROM assessment_resources WHERE id=? AND assessment_id=?"
+    ).bind(resource_id, assessment_id).first()
+    if not res:
+        return err("Resource not found", 404)
+
+    bucket = _r2_bucket(env)
+    if not bucket:
+        return err("File storage is not configured", 500)
+    try:
+        obj = await bucket.get(res.r2_key)
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_download_assessment_resource")
+        return err("Could not read the file", 500)
+    if not obj:
+        return err("File is missing from storage", 404)
+
+    return Response(
+        getattr(obj, "body", obj),
+        headers={
+            "Content-Type": res.content_type or "application/octet-stream",
+            "Content-Disposition": f'attachment; filename="{res.file_name}"',
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+            **_CORS,
+        },
+    )
+
+
+async def api_delete_assessment_resource(req, env, assessment_id: str, resource_id: str):
+    """DELETE /api/assessments/:id/resources/:rid (host only)."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    _row, _is_host, error_resp = await _assessment_access(env, user, assessment_id, require_host=True)
+    if error_resp:
+        return error_resp
+
+    res = await env.DB.prepare(
+        "SELECT id FROM assessment_resources WHERE id=? AND assessment_id=?"
+    ).bind(resource_id, assessment_id).first()
+    if not res:
+        return err("Resource not found", 404)
+
+    try:
+        await env.DB.prepare("DELETE FROM assessment_resources WHERE id=?").bind(resource_id).run()
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_delete_assessment_resource")
+        return err("Could not delete resource", 500)
+
+    await _delete_pending_files(env)
+    return ok(None, "Resource deleted")
+
+# ---------------------------------------------------------------------------
+# Learner submissions, grading and completion eligibility
+# ---------------------------------------------------------------------------
+
+_SUB_COLS = (
+    "id,assessment_id,user_id,attempt_no,file_name,content_type,size_bytes,r2_key,answers,notes,"
+    "is_late,status,score,max_score,percent,feedback,graded_by,graded_at,submitted_at"
+)
+_SUBMISSION_STATUSES = ("submitted", "graded")
+
+def _is_pass(percent, pass_mark) -> bool:
+    try:
+        return percent is not None and float(percent) >= float(pass_mark or 0)
+    except (TypeError, ValueError):
+        return False
+
+
+def _norm_answer(value) -> str:
+    return str(value if value is not None else "").strip().lower()
+
+
+def _answers_match(given, expected: str) -> bool:
+    norm = lambda v: " ".join(str(v if v is not None else "").lower().split())
+    return norm(given) == norm(expected)
+
+
+def _decode_upload(body, allowed_exts):
+    """Validate a base64 JSON upload. Returns ((file_name, ext, raw), error_response)."""
+    file_name = _safe_filename(_legacy_text(body.get("file_name")))
+    ext = _file_extension(file_name)
+    if ext not in allowed_exts:
+        return None, err("Allowed file types: " + ", ".join(allowed_exts))
+    data_b64 = _legacy_text(body.get("file_data")).strip()
+    if data_b64.startswith("data:") and "," in data_b64:
+        data_b64 = data_b64.split(",", 1)[1]
+    if not data_b64:
+        return None, err("file_data is required")
+    if len(data_b64) > _ASSESSMENT_MAX_FILE_BYTES * 4 // 3 + 8:
+        return None, err("File must be 8 MB or smaller")
+    try:
+        raw = base64.b64decode(data_b64, validate=True)
+    except Exception:
+        return None, err("file_data must be base64-encoded")
+    if not raw:
+        return None, err("File is empty")
+    if len(raw) > _ASSESSMENT_MAX_FILE_BYTES:
+        return None, err("File must be 8 MB or smaller")
+    if ext == "pdf" and not raw.startswith(b"%PDF-"):
+        return None, err("File is not a valid PDF")
+    return (file_name, ext, raw), None
+
+
+async def _user_display_names(env, user_ids, enc: str) -> dict:
+    ids = list(set(user_ids))
+    names = {}
+    if not ids:
+        return names
+    for start in range(0, len(ids), 90):  # D1 allows at most 100 bound parameters
+        chunk = ids[start:start + 90]
+        placeholders = ",".join(["?"] * len(chunk))
+        res = await env.DB.prepare(
+            f"SELECT id,name,username FROM users WHERE id IN ({placeholders})"
+        ).bind(*chunk).all()
+        for u in res.results or []:
+            name = await decrypt_aes(u.name or "", enc)
+            if not name or name == "[decryption error]":
+                name = await decrypt_aes(getattr(u, "username", "") or "", enc)
+            names[u.id] = name if name and name != "[decryption error]" else "Learner"
+    return names
+
+
+async def _submission_payload(row, enc: str, pass_mark) -> dict:
+    graded = getattr(row, "status", "") == "graded"
+    percent = getattr(row, "percent", None)
+    return {
+        "id": row.id,
+        "assessment_id": row.assessment_id,
+        "user_id": row.user_id,
+        "attempt_no": int(row.attempt_no),
+        "file_name": getattr(row, "file_name", None),
+        "has_file": bool(getattr(row, "r2_key", None)),
+        "size_bytes": int(getattr(row, "size_bytes", 0) or 0),
+        "notes": await decrypt_aes(getattr(row, "notes", "") or "", enc),
+        "is_late": bool(getattr(row, "is_late", 0)),
+        "status": row.status,
+        "score": getattr(row, "score", None),
+        "max_score": int(getattr(row, "max_score", 100) or 100),
+        "percent": percent,
+        "passed": _is_pass(percent, pass_mark) if graded else None,
+        "feedback": await decrypt_aes(getattr(row, "feedback", "") or "", enc),
+        "graded_at": getattr(row, "graded_at", None),
+        "submitted_at": getattr(row, "submitted_at", None),
+    }
+
+
+async def api_submit_assessment(req, env, assessment_id: str):
+    """POST /api/assessments/:id/submissions — learner submits a file (assignment) or answers (quiz)."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    row, is_host, error_resp = await _assessment_access(env, user, assessment_id)
+    if error_resp:
+        return error_resp
+    if is_host:
+        return err("Hosts cannot submit to their own assessments", 403)
+
+    body, bad_resp = await (_parse_upload_body(req) if row.kind == "assignment" else parse_json_object(req))
+    if bad_resp:
+        return bad_resp
+
+    enc = env.ENCRYPTION_KEY
+    res = await env.DB.prepare(
+        "SELECT attempt_no,status,percent FROM assessment_submissions"
+        " WHERE assessment_id=? AND user_id=? ORDER BY attempt_no ASC"
+    ).bind(assessment_id, user["id"]).all()
+    previous = list(res.results or [])
+
+    if any(s.status == "graded" and _is_pass(getattr(s, "percent", None), row.pass_mark) for s in previous):
+        return err("You have already passed this assessment")
+    if any(s.status == "submitted" for s in previous):
+        return err("Your previous submission is still waiting to be graded")
+    limit = int(getattr(row, "max_attempts", 1) or 0)  # 0 = unlimited
+    if limit and len(previous) >= limit:
+        return err("You have used all attempts for this assessment")
+
+    attempt_no = (max(int(s.attempt_no) for s in previous) if previous else 0) + 1
+    due = _parse_iso_datetime(getattr(row, "due_at", None))
+    is_late = 1 if due and datetime.datetime.now(datetime.timezone.utc) > due else 0
+    if is_late and not int(getattr(row, "allow_late", 0) or 0):
+        return err("The deadline for this assessment has passed")
+    notes = _legacy_text(body.get("notes")).strip()[:2000]
+    sub_id = new_id()
+    now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    cols = {
+        "id": sub_id, "assessment_id": assessment_id, "user_id": user["id"],
+        "attempt_no": attempt_no, "is_late": is_late,
+        "notes": await encrypt_aes(notes, enc) if notes else "",
+    }
+    bucket = None
+    r2_key = None
+
+    if row.kind == "quiz":
+        answers = body.get("answers")
+        if not isinstance(answers, dict):
+            return err("answers must be an object keyed by question id")
+        keys, _count, unreadable = await _quiz_answer_keys(env, row.quiz_id, enc)
+        if unreadable:
+            # Grading on the remaining questions would inflate the result.
+            return err("This quiz cannot be graded right now. Your attempt was not used.", 500)
+        total = len(keys)
+        correct = sum(1 for qid, expected in keys.items() if _answers_match(answers.get(qid), expected))
+        if total == 0:
+            return err("This quiz has no gradable questions")
+        percent = round(correct * 100 / total, 2)
+        cols.update(
+            answers=await encrypt_aes(json.dumps(answers), enc),
+            status="graded", score=correct, max_score=total, percent=percent, graded_at=now,
+        )
+    else:
+        allowed = [t for t in (getattr(row, "allowed_file_types", "") or "").split(",") if t]
+        parsed, bad = _decode_upload(body, allowed)
+        if bad:
+            return bad
+        bucket = _r2_bucket(env)
+        if not bucket:
+            return err("File storage is not configured", 500)
+        file_name, ext, raw = parsed
+        r2_key = f"submissions/{assessment_id}/{user['id']}/{sub_id}-{file_name}"  # private, never media/
+        try:
+            await _r2_put(bucket, r2_key, raw, _ASSESSMENT_FILE_TYPES[ext])
+        except Exception as exc:
+            await capture_exception(exc, req, env, "api_submit_assessment.r2")
+            return err("Upload failed — please try again", 500)
+        cols.update(
+            file_name=file_name, content_type=_ASSESSMENT_FILE_TYPES[ext], size_bytes=len(raw),
+            r2_key=r2_key, status="submitted", max_score=int(getattr(row, "max_score", 100) or 100),
+        )
+
+    try:
+        names = ", ".join(cols)
+        marks = ",".join("?" * len(cols))
+        await env.DB.prepare(
+            f"INSERT INTO assessment_submissions ({names}) VALUES ({marks})"
+        ).bind(*cols.values()).run()
+    except Exception as exc:
+        if bucket and r2_key:
+            await _r2_delete(bucket, r2_key)
+        if "UNIQUE" in str(exc):
+            return err("Another submission was just recorded — refresh and try again", 409)
+        await capture_exception(exc, req, env, "api_submit_assessment.insert")
+        return err("Could not save your submission — please try again", 500)
+
+    if row.kind == "assignment":
+        await _create_notification(
+            env, row.host_id, "info", "New Submission",
+            f"A learner submitted '{row.title}'.", related_id=row.activity_id, category="system",
+        )
+    return ok({
+        "id": sub_id, "attempt_no": attempt_no, "status": cols["status"], "is_late": bool(is_late),
+        "score": cols.get("score"), "max_score": cols["max_score"], "percent": cols.get("percent"),
+        "passed": _is_pass(cols.get("percent"), row.pass_mark) if row.kind == "quiz" else None,
+    }, "Submission received")
+
+
+async def api_list_assessment_submissions(req, env, assessment_id: str):
+    """GET /api/assessments/:id/submissions — learners see their own, hosts see all."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    row, is_host, error_resp = await _assessment_access(env, user, assessment_id)
+    if error_resp:
+        return error_resp
+    sql = f"SELECT {_SUB_COLS} FROM assessment_submissions WHERE assessment_id=?"
+    binds = [assessment_id]
+    if not is_host:
+        sql += " AND user_id=?"
+        binds.append(user["id"])
+    sql += " ORDER BY submitted_at DESC, attempt_no DESC LIMIT 200"
+    res = await env.DB.prepare(sql).bind(*binds).all()
+    enc = env.ENCRYPTION_KEY
+    rows = list(res.results or [])
+    names = await _user_display_names(env, [r.user_id for r in rows], enc) if is_host else {}
+    out = []
+    for r in rows:
+        item = await _submission_payload(r, enc, row.pass_mark)
+        if is_host:
+            item["learner_name"] = names.get(r.user_id, "Learner")
+        out.append(item)
+    return json_resp({"assessment_id": assessment_id, "submissions": out})
+
+
+async def api_activity_submissions(req, env, activity_ref: str):
+    """GET /api/activities/:id/submissions?status=submitted|graded — host grading queue."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    act, error_resp = await _require_activity_host(env, user, activity_ref)
+    if error_resp:
+        return error_resp
+    status = (parse_qs(urlparse(req.url).query).get("status") or [""])[0]
+    sql = (
+        "SELECT s.*, a.title AS assessment_title, a.kind AS assessment_kind, a.pass_mark AS assessment_pass_mark"
+        " FROM assessment_submissions s JOIN assessments a ON a.id=s.assessment_id WHERE a.activity_id=?"
+    )
+    binds = [act.id]
+    if status in _SUBMISSION_STATUSES:
+        sql += " AND s.status=?"
+        binds.append(status)
+    sql += " ORDER BY (s.status='submitted') DESC, s.submitted_at DESC LIMIT 300"
+    res = await env.DB.prepare(sql).bind(*binds).all()
+    enc = env.ENCRYPTION_KEY
+    rows = list(res.results or [])
+    names = await _user_display_names(env, [r.user_id for r in rows], enc)
+    out = []
+    for r in rows:
+        item = await _submission_payload(r, enc, r.assessment_pass_mark)
+        item.update(
+            learner_name=names.get(r.user_id, "Learner"),
+            assessment_title=r.assessment_title,
+            kind=r.assessment_kind,
+        )
+        out.append(item)
+    return json_resp({"activity_id": act.id, "submissions": out})
+
+
+async def api_download_submission_file(req, env, assessment_id: str, submission_id: str):
+    """GET /api/assessments/:id/submissions/:sid/file — owner or host only."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    _row, is_host, error_resp = await _assessment_access(env, user, assessment_id)
+    if error_resp:
+        return error_resp
+    sub = await env.DB.prepare(
+        "SELECT id,user_id,file_name,content_type,r2_key FROM assessment_submissions WHERE id=? AND assessment_id=?"
+    ).bind(submission_id, assessment_id).first()
+    if not sub or not getattr(sub, "r2_key", None):
+        return err("Submission file not found", 404)
+    if not is_host and sub.user_id != user["id"]:
+        return err("Submission file not found", 404)
+    bucket = _r2_bucket(env)
+    if not bucket:
+        return err("File storage is not configured", 500)
+    try:
+        obj = await bucket.get(sub.r2_key)
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_download_submission_file")
+        return err("Could not read the file", 500)
+    if not obj:
+        return err("File is missing from storage", 404)
+    return Response(
+        getattr(obj, "body", obj),
+        headers={
+            "Content-Type": sub.content_type or "application/octet-stream",
+            "Content-Disposition": f'attachment; filename="{sub.file_name}"',
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+            **_CORS,
+        },
+    )
+
+
+async def api_grade_submission(req, env, submission_id: str):
+    """PATCH /api/submissions/:id/grade — host sets marks + feedback (assignments only)."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+    sub = await env.DB.prepare(
+        "SELECT s.id,s.user_id,s.max_score,a.kind,a.pass_mark,a.title,a.activity_id,act.host_id"
+        " FROM assessment_submissions s"
+        " JOIN assessments a ON a.id=s.assessment_id"
+        " JOIN activities act ON act.id=a.activity_id WHERE s.id=?"
+    ).bind(submission_id).first()
+    if not sub:
+        return err("Submission not found", 404)
+    if sub.host_id != user["id"] and user.get("role") != "admin":
+        return err("Forbidden: only the activity host can grade", 403)
+    if sub.kind != "assignment":
+        return err("Quiz submissions are graded automatically")
+
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+    max_score = int(sub.max_score or 100)
+    score, bad = _bounded_int(body.get("score"), "score", 0, max_score)
+    if bad:
+        return bad
+    feedback = _legacy_text(body.get("feedback")).strip()
+    if len(feedback) > 5000:
+        return err("feedback must be at most 5000 characters")
+
+    percent = round(score * 100 / max_score, 2)
+    try:
+        await env.DB.prepare(
+            "UPDATE assessment_submissions SET status='graded',score=?,percent=?,feedback=?,"
+            "graded_by=?,graded_at=datetime('now') WHERE id=?"
+        ).bind(
+            score, percent, await encrypt_aes(feedback, env.ENCRYPTION_KEY) if feedback else "",
+            user["id"], submission_id,
+        ).run()
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_grade_submission")
+        return err("Could not save the grade — please try again", 500)
+
+    passed = _is_pass(percent, sub.pass_mark)
+    await _create_notification(
+        env, sub.user_id, "success" if passed else "info", "Assignment graded",
+        f"'{sub.title}' was graded: {score}/{max_score} ({'passed' if passed else 'not passed'}).",
+        related_id=sub.activity_id, category="system",
+    )
+    return ok({"id": submission_id, "score": score, "max_score": max_score, "percent": percent, "passed": passed},
+              "Grade saved")
+
+
+# --- Centralized completion / certificate eligibility -----------------------
+
+async def compute_eligibility(env, activity_id: str, user_id: str) -> dict:
+    """Single source of truth for certificate eligibility. Query order is fixed (tests rely on it)."""
+    enr = await env.DB.prepare(
+        "SELECT id,status FROM enrollments WHERE activity_id=? AND user_id=?"
+    ).bind(activity_id, user_id).first()
+    comp = await env.DB.prepare(
+        "SELECT id FROM activity_completions WHERE activity_id=? AND user_id=? LIMIT 1"
+    ).bind(activity_id, user_id).first()
+
+    rows, subs_by = [], {}
+    try:
+        res = await env.DB.prepare(
+            "SELECT id,kind,title,pass_mark,max_attempts,due_at,is_mandatory FROM assessments"
+            " WHERE activity_id=? AND status='published' ORDER BY display_order ASC, created_at ASC"
+        ).bind(activity_id).all()
+        rows = list(res.results or [])
+        if rows:
+            sres = await env.DB.prepare(
+                "SELECT assessment_id,status,percent FROM assessment_submissions"
+                " WHERE user_id=? AND assessment_id IN (SELECT id FROM assessments WHERE activity_id=?)"
+            ).bind(user_id, activity_id).all()
+            for s in sres.results or []:
+                subs_by.setdefault(s.assessment_id, []).append(s)
+    except Exception as exc:
+        if not _is_no_such_table_error(exc):
+            raise
+
+    items, blockers = [], []
+    mandatory_total = mandatory_passed = 0
+    for a in rows:
+        subs = subs_by.get(a.id, [])
+        graded = [s for s in subs if s.status == "graded"]
+        best = max((float(s.percent or 0) for s in graded), default=None)
+        limit = int(getattr(a, "max_attempts", 1) or 0)
+        attempts_left = None if limit == 0 else max(0, limit - len(subs))
+        if any(_is_pass(s.percent, a.pass_mark) for s in graded):
+            state = "passed"
+        elif any(s.status == "submitted" for s in subs):
+            state = "pending"
+        elif graded:
+            state = "failed"
+        else:
+            state = "not_started"
+        mandatory = bool(getattr(a, "is_mandatory", 1))
+        if mandatory:
+            mandatory_total += 1
+            if state == "passed":
+                mandatory_passed += 1
+            elif state == "not_started":
+                blockers.append(f"Complete '{a.title}'")
+            elif state == "pending":
+                blockers.append(f"'{a.title}' is waiting to be graded")
+            elif attempts_left == 0:
+                blockers.append(f"'{a.title}' was not passed and no attempts are left — contact your instructor")
+            else:
+                blockers.append(f"Retake '{a.title}' (best {best}%, pass mark {a.pass_mark}%)")
+        items.append({
+            "assessment_id": a.id, "title": a.title, "kind": a.kind, "mandatory": mandatory,
+            "state": state, "best_percent": best, "pass_mark": int(a.pass_mark or 0),
+            "attempts_used": len(subs), "attempts_left": attempts_left,
+            "due_at": getattr(a, "due_at", None) or None,
+        })
+
+    enrolled = bool(enr) and enr.status != "cancelled"
+    completion_marked = bool(comp) or (bool(enr) and enr.status == "completed")
+    # With mandatory assessments, passing them all counts as completion.
+    completion_ok = completion_marked or mandatory_total > 0
+    if not enrolled:
+        blockers.insert(0, "Not enrolled in this activity")
+    elif mandatory_total == 0 and not completion_marked:
+        blockers.append("Mark the activity as complete")
+    return {
+        "eligible": enrolled and completion_ok and mandatory_passed == mandatory_total,
+        "enrolled": enrolled,
+        "completion_marked": completion_marked,
+        "mandatory_total": mandatory_total,
+        "mandatory_passed": mandatory_passed,
+        "assessments": items,
+        "blockers": blockers,
+    }
+
+
+async def api_activity_eligibility(req, env, activity_ref: str):
+    """GET /api/activities/:id/eligibility[?user_id=] — learners see their own; hosts can query anyone."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+    act = await env.DB.prepare(
+        "SELECT id,host_id FROM activities WHERE id=? OR slug=? LIMIT 1"
+    ).bind(activity_ref, activity_ref).first()
+    if not act:
+        return err("Activity not found", 404)
+    target = user["id"]
+    requested = (parse_qs(urlparse(req.url).query).get("user_id") or [""])[0]
+    if requested and requested != user["id"]:
+        if act.host_id != user["id"] and user.get("role") != "admin":
+            return err("Forbidden", 403)
+        target = requested
+    eligibility = await compute_eligibility(env, act.id, target)
+    privileged = act.host_id == user["id"] or user.get("role") == "admin"
+    if not eligibility["enrolled"] and not privileged:
+        # Same rule as the assessment list: details are only for people who joined.
+        eligibility.update(
+            assessments=[], mandatory_total=0, mandatory_passed=0,
+            blockers=["Not enrolled in this activity"],
+        )
+    certificate = None
+    if eligibility["enrolled"]:
+        certificate = await env.DB.prepare(
+            "SELECT c.id FROM certificates c JOIN enrollments e ON e.id=c.enrollment_id"
+            " WHERE e.activity_id=? AND e.user_id=? LIMIT 1"
+        ).bind(act.id, target).first()
+    eligibility["certificate_issued"] = bool(certificate)
+    return json_resp({"activity_id": act.id, "user_id": target, "eligibility": eligibility})
+
 
 LEGACY_FEATURE_GROUPS = {
     "community": {
@@ -7078,6 +8367,9 @@ STATIC_CLEAN_ROUTES = {
     "/success-stories": "/success-stories.html",
     "/feature-votes": "/feature-votes.html",
     "/messages": "/messages.html",
+    "/assessment": "/assessment.html",
+    "/assessments": "/assessments.html",
+    "/grading": "/grading.html",
     "/mentors": "/mentors.html",
     "/mentorship": "/mentorship.html",
     "/mentor-admin": "/mentor-admin.html",
@@ -8112,23 +9404,207 @@ async def api_complete_donation(req, env):
         return err("Could not confirm donation", 500)
 
 
-async def serve_r2_media(path: str, env):
-    bucket = getattr(env, "MY_BUCKET", None)
+async def _authorize_material_access(env, req, r2_key: str):
+    """Enforce material enrollment/download policy for a specific R2 object key."""
+    if not getattr(env, "DB", None):
+        return False, err("Material access verification unavailable", 503), "private, no-store", False
+
+    auth_token = ""
+    if req is not None:
+        headers = getattr(req, "headers", None)
+        if headers:
+            auth_token = headers.get("Authorization") or ""
+
+    jwt_secret = getattr(env, "JWT_SECRET", "")
+    user = verify_token(auth_token, jwt_secret) if (auth_token and jwt_secret) else None
+
+    try:
+        mat_row = await env.DB.prepare(
+            "SELECT m.id,m.activity_id,m.requires_enrollment,m.is_downloadable,a.host_id "
+            "FROM activity_materials m JOIN activities a ON a.id=m.activity_id "
+            "WHERE m.file_r2_key=? ORDER BY m.updated_at DESC LIMIT 1"
+        ).bind(r2_key).first()
+    except Exception as exc:
+        await capture_exception(exc, req, env, "serve_r2_media.material_lookup")
+        return False, err("Could not verify material access", 500), "private, no-store", False
+
+    if not mat_row:
+        rel_key = r2_key
+        while rel_key.startswith("media/"):
+            rel_key = rel_key[len("media/"):]
+        parts = rel_key.split("/")
+        act_ref = parts[1] if len(parts) == 3 else ""
+        if not user:
+            return False, err("Authentication required", 401), "private, no-store", False
+        if user.get("role") == "admin":
+            return True, None, "private, no-store", False
+        if act_ref:
+            act_row = await env.DB.prepare(
+                "SELECT host_id FROM activities WHERE id=? LIMIT 1"
+            ).bind(act_ref).first()
+            if act_row and getattr(act_row, "host_id", None) == user["id"]:
+                return True, None, "private, no-store", False
+        return False, err("Material not found", 404), "private, no-store", False
+
+    req_enr = int(getattr(mat_row, "requires_enrollment", 1) or 0)
+    dl_ok = int(getattr(mat_row, "is_downloadable", 1) or 0)
+    if req_enr == 0 and dl_ok != 0:
+        return True, None, "public, max-age=300", True
+
+    if not user:
+        return False, err("Authentication required to access this material", 401), "private, no-store", True
+
+    is_privileged = (getattr(mat_row, "host_id", None) == user["id"]) or (user.get("role") == "admin")
+    if is_privileged:
+        return True, None, "private, no-store", True
+
+    if dl_ok == 0:
+        return False, err("Download is disabled for this material", 403), "private, no-store", True
+
+    enr = await env.DB.prepare(
+        "SELECT id FROM enrollments WHERE activity_id=? AND user_id=? AND status IN ('active','completed') LIMIT 1"
+    ).bind(mat_row.activity_id, user["id"]).first()
+    if not enr:
+        return False, err("Enrollment required to access this material", 403), "private, no-store", True
+    return True, None, "private, no-store", True
+
+
+def _safe_disposition_filename(raw_title: str, r2_key: str = "") -> str:
+    """Build a header-safe filename for Content-Disposition, preserving extension from r2_key."""
+    cleaned = re.sub(r'[\x00-\x1f\x7f"\\/;]+', " ", str(raw_title or "")).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)[:120].strip(". ")
+    if not cleaned:
+        cleaned = "material"
+    ext = ""
+    if "." in (r2_key or ""):
+        cand = r2_key.rsplit(".", 1)[-1].lower()
+        if cand.isalnum() and len(cand) <= 10:
+            ext = cand
+    if ext and not cleaned.lower().endswith(f".{ext}"):
+        cleaned = f"{cleaned}.{ext}"
+    return cleaned
+
+
+def _parse_material_metadata(raw_meta: Any) -> Dict[str, Any]:
+    """Parse JSON metadata stored on an activity_materials row safely."""
+    if not raw_meta or not isinstance(raw_meta, str):
+        return {}
+    try:
+        parsed = json.loads(raw_meta)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+async def _stream_material_row(row, req, env, *, default_attachment: bool):
+    """Stream an activity_materials row from R2 with sanitized Content-Disposition."""
+    if not row or not getattr(row, "file_r2_key", None):
+        return err("Material not found", 404)
+    r2_key = str(row.file_r2_key).lstrip("/")
+    serve_path = f"/{r2_key}" if r2_key.startswith("media/") else f"/media/{r2_key}"
+    meta = _parse_material_metadata(getattr(row, "legacy_metadata", ""))
+    params = parse_qs(urlparse(str(getattr(req, "url", "") or "")).query)
+    if default_attachment:
+        force_attachment = (params.get("inline") or [""])[0].strip().lower() not in ("1", "true")
+    else:
+        force_attachment = (params.get("download") or [""])[0].strip().lower() in ("1", "true")
+    return await serve_r2_media(
+        serve_path,
+        env,
+        req,
+        exact_key=r2_key,
+        download_filename=_safe_disposition_filename(getattr(row, "title", "") or "", r2_key),
+        force_attachment=force_attachment,
+        fallback_content_type=meta.get("content_type") or None,
+    )
+
+
+async def api_download_material(material_id: str, req, env):
+    """GET /api/materials/:id/download — authenticated material download endpoint."""
+    if not material_id:
+        return err("Material not found", 404)
+    row = await env.DB.prepare(
+        "SELECT title, file_r2_key, legacy_metadata FROM activity_materials WHERE id=? LIMIT 1"
+    ).bind(material_id).first()
+    return await _stream_material_row(row, req, env, default_attachment=True)
+
+
+async def serve_r2_media(
+    path: str,
+    env,
+    req=None,
+    exact_key: Optional[str] = None,
+    download_filename: Optional[str] = None,
+    force_attachment: bool = False,
+    fallback_content_type: Optional[str] = None,
+):
+    bucket = getattr(env, "MY_BUCKET", None) or getattr(env, "R2", None)
     if not bucket:
         return err("Media bucket is not configured", 500)
     key = path.lstrip("/")
-    try:
-        obj = await bucket.get(key)
-    except Exception as exc:
-        await capture_exception(exc, where="serve_r2_media.get")
-        return err("Media unavailable", 500)
+    if not key or ".." in key or "\\" in key or "\x00" in key or key.startswith("media/media/"):
+        return err("Invalid media path", 400)
+
+    if exact_key is not None:
+        ek = exact_key.lstrip("/")
+        if not ek or ".." in ek or "\\" in ek or "\x00" in ek or ek.startswith("media/media/"):
+            return err("Invalid media path", 400)
+        candidate_keys = [ek]
+    else:
+        candidate_keys = [key]
+        if key.startswith("media/"):
+            unprefixed = key[len("media/"):]
+            if unprefixed and unprefixed not in candidate_keys:
+                candidate_keys.append(unprefixed)
+
+    obj = None
+    cache_control = "public, max-age=31536000, immutable"
+    last_auth_err = None
+    for idx, candidate_key in enumerate(candidate_keys):
+        rel = candidate_key
+        while rel.startswith("media/"):
+            rel = rel[len("media/"):]
+        if rel.startswith("materials/"):
+            allowed, auth_err, candidate_cache, found_row = await _authorize_material_access(
+                env, req, candidate_key
+            )
+            if not allowed:
+                if found_row or idx == len(candidate_keys) - 1:
+                    return auth_err
+                last_auth_err = auth_err
+                continue
+            last_auth_err = None
+            cache_control = candidate_cache
+        try:
+            obj = await bucket.get(candidate_key)
+        except Exception as exc:
+            await capture_exception(exc, where="serve_r2_media.get")
+            return err("Media unavailable", 500)
+        if obj:
+            break
+
     if not obj:
+        if last_auth_err is not None:
+            return last_auth_err
         return err("Media not found", 404)
-    headers = {"Cache-Control": "public, max-age=31536000, immutable"}
+
+    headers = {
+        "Cache-Control": cache_control,
+        "X-Content-Type-Options": "nosniff",
+    }
     http_meta = getattr(obj, "http_metadata", None) or getattr(obj, "httpMetadata", None)
-    content_type = getattr(http_meta, "contentType", None) if http_meta else None
+    content_type = (getattr(http_meta, "contentType", None) if http_meta else None) or fallback_content_type
     if content_type:
         headers["Content-Type"] = content_type
+    if download_filename:
+        previewable = (content_type or "").lower() in (
+            "application/pdf",
+            "image/jpeg",
+            "image/png",
+            "image/webp",
+        )
+        disp = "attachment" if (force_attachment or not previewable) else "inline"
+        headers["Content-Disposition"] = f'{disp}; filename="{download_filename}"'
     return Response(getattr(obj, "body", obj), headers=headers)
 
 
@@ -9248,97 +10724,26 @@ async def _server_list_activities(env, *, limit: int = 1000, atype: str = "", fm
     if status in _HOST_SCOPED_LIST_STATUSES and not host_id:
         return {"activities": [], "pagination": {"page": 1, "page_size": limit, "total": 0, "total_pages": 1}}
     enc = env.ENCRYPTION_KEY
-    base_q = (
-        "SELECT a.id,a.title,a.description,a.type,a.format,a.schedule_type,"
-        "a.created_at,a.status,a.slug,a.image_url,a.price_cents,a.price_currency,"
-        "a.max_students,a.level,a.is_featured,u.name AS host_name_enc,"
-        "(SELECT COUNT(*) FROM enrollments WHERE activity_id=a.id AND status='active') AS participant_count,"
-        "(SELECT COUNT(*) FROM activity_interest WHERE activity_id=a.id AND status='interested' AND user_id<>a.host_id) AS interest_count,"
-        "(SELECT COUNT(*) FROM sessions WHERE activity_id=a.id AND status<>'cancelled') AS session_count"
-        " FROM activities a JOIN users u ON a.host_id=u.id"
+    sql, binds = _build_activity_list_query(
+        atype=atype or None,
+        fmt=fmt or None,
+        tag=tag or None,
+        status=status,
+        host_id=host_id or None,
+        featured_first=True,
+        limit=limit,
     )
 
-    async def fetch_rows():
-        order = " ORDER BY a.is_featured DESC, a.created_at DESC LIMIT " + str(limit)
-        join = ""
-        clauses = []
-        binds = []
-        if host_id:
-            clauses.append("a.host_id=?")
-            binds.append(host_id)
-        if tag:
-            tag_row = await env.DB.prepare("SELECT id FROM tags WHERE name=?").bind(tag).first()
-            if not tag_row:
-                return _empty_d1_result()
-            join = " JOIN activity_tags at2 ON at2.activity_id=a.id"
-            clauses.append("at2.tag_id=?")
-            binds.append(tag_row.id)
-        if status == "catalog":
-            clauses.append("COALESCE(a.status,'published') IN ('published','waitlist')")
-        elif status != "all":
-            clauses.append("a.status=?")
-            binds.append(status)
-        if atype:
-            clauses.append("a.type=?")
-            binds.append(atype)
-        if fmt:
-            clauses.append("a.format=?")
-            binds.append(fmt)
-        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-        stmt = env.DB.prepare(base_q + join + where + order)
-        return await stmt.bind(*binds).all() if binds else await stmt.all()
-
     try:
-        res = await fetch_rows()
+        stmt = env.DB.prepare(sql)
+        res = await stmt.bind(*binds).all() if binds else await stmt.all()
     except Exception as exc:
         if _is_no_such_table_error(exc):
             return {"activities": [], "pagination": {"page": 1, "page_size": limit, "total": 0, "total_pages": 1}}
         raise
 
     rows = list(res.results or [])
-    tag_map = {}
-    if rows:
-        try:
-            placeholders = ",".join(["?"] * len(rows))
-            tag_res = await env.DB.prepare(
-                "SELECT at2.activity_id,t.name FROM tags t JOIN activity_tags at2 ON at2.tag_id=t.id"
-                f" WHERE at2.activity_id IN ({placeholders})"
-            ).bind(*[row.id for row in rows]).all()
-            for tag_row in tag_res.results or []:
-                tag_map.setdefault(tag_row.activity_id, []).append(tag_row.name)
-        except Exception:
-            tag_map = {}
-
-    activities = []
-    search_l = (search or "").lower()
-    for row in rows:
-        desc = await decrypt_aes(row.description or "", enc)
-        host_name = await decrypt_aes(row.host_name_enc or "", enc)
-        if search_l and search_l not in (row.title or "").lower() and search_l not in (desc or "").lower():
-            continue
-        tags = tag_map.get(row.id, [])
-        activities.append({
-            "id": row.id,
-            "title": row.title,
-            "description": desc,
-            "type": row.type,
-            "format": row.format,
-            "schedule_type": row.schedule_type,
-            "status": getattr(row, "status", "published"),
-            "slug": getattr(row, "slug", "") or "",
-            "image_url": getattr(row, "image_url", "") or "",
-            "price_cents": int(getattr(row, "price_cents", 0) or 0),
-            "price_currency": getattr(row, "price_currency", "USD") or "USD",
-            "max_students": getattr(row, "max_students", 0) or 0,
-            "level": getattr(row, "level", "") or "",
-            "is_featured": bool(getattr(row, "is_featured", 0)),
-            "host_name": host_name,
-            "participant_count": int(getattr(row, "participant_count", 0) or 0),
-            "interest_count": int(getattr(row, "interest_count", 0) or 0),
-            "session_count": int(getattr(row, "session_count", 0) or 0),
-            "tags": tags,
-            "created_at": row.created_at,
-        })
+    activities = await _serialize_activity_rows(rows, enc, search=search or "")
     return {"activities": activities, "pagination": {"page": 1, "page_size": limit, "total": len(activities), "total_pages": 1}}
 
 
@@ -13929,6 +15334,1001 @@ async def api_remove_avatar(req, env):
     return ok(None, "Avatar removed")
 
 
+_PRESIGNED_UPLOAD_MIN_EXPIRES = 60
+_PRESIGNED_UPLOAD_DEFAULT_EXPIRES = 300
+_PRESIGNED_UPLOAD_MAX_EXPIRES = 900
+
+_MAX_DIRECT_WORKER_MATERIAL_BYTES = 25 * 1024 * 1024
+
+_UPLOAD_POLICY = {
+    "avatar": {
+        "max_bytes": 10 * 1024 * 1024,
+        "mime_to_ext": {
+            "image/jpeg": "jpg",
+            "image/png": "png",
+            "image/webp": "webp",
+        },
+        "ext_to_mime": {
+            "jpg": "image/jpeg",
+            "jpeg": "image/jpeg",
+            "png": "image/png",
+            "webp": "image/webp",
+        },
+    },
+    "material": {
+        "max_bytes": 50 * 1024 * 1024,
+        "mime_to_ext": {
+            "application/pdf": "pdf",
+            "image/jpeg": "jpg",
+            "image/png": "png",
+            "image/webp": "webp",
+            "text/plain": "txt",
+            "text/csv": "csv",
+            "text/markdown": "md",
+            "text/x-python": "py",
+            "application/json": "json",
+            "application/zip": "zip",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+        },
+        "ext_to_mime": {
+            "pdf": "application/pdf",
+            "jpg": "image/jpeg",
+            "jpeg": "image/jpeg",
+            "png": "image/png",
+            "webp": "image/webp",
+            "txt": "text/plain",
+            "csv": "text/csv",
+            "md": "text/markdown",
+            "py": "text/x-python",
+            "json": "application/json",
+            "zip": "application/zip",
+            "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        },
+    },
+}
+
+_SAFE_UPLOAD_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _env_str(env, *names: str, default: str = "") -> str:
+    for name in names:
+        val = getattr(env, name, None)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return default
+
+
+def _normalize_upload_content_type(raw: Any) -> str:
+    ct = str(raw or "").split(";", 1)[0].strip().lower()
+    if ct == "image/jpg":
+        return "image/jpeg"
+    return ct
+
+
+def _parse_optional_positive_int(raw: Any, field: str, max_val: int):
+    if raw is None or raw == "":
+        return None, None
+    if isinstance(raw, bool):
+        return None, err(f"{field} must be a positive integer", 400)
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return None, err(f"{field} must be a positive integer", 400)
+    if val <= 0:
+        return None, err(f"{field} must be greater than 0", 400)
+    if val > max_val:
+        return None, err(f"{field} must be {max_val} bytes or smaller", 400)
+    return val, None
+
+
+def _validate_upload_key(
+    raw_key: str,
+    purpose: str,
+    user_id: str,
+    activity_id: str = "",
+    content_type: str = "",
+):
+    """Validate that an R2 object key sits strictly inside an authorized prefix."""
+    key = str(raw_key or "").strip()
+    if (
+        not key
+        or key.startswith("/")
+        or "\\" in key
+        or ".." in key
+        or "//" in key
+        or "?" in key
+        or "#" in key
+        or any(ch.isspace() or ord(ch) < 32 for ch in key)
+    ):
+        return None, err("Invalid bucket path", 400)
+
+    parts = key.split("/")
+    if len(parts) != 3:
+        return None, err("Forbidden: unauthorized bucket path", 403)
+
+    prefix, owner_seg, fname = parts
+    expected_prefix = "avatars" if purpose == "avatar" else "materials"
+    expected_owner = user_id if purpose == "avatar" else activity_id
+    if prefix != expected_prefix or not expected_owner or owner_seg != expected_owner:
+        return None, err("Forbidden: unauthorized bucket path", 403)
+
+    if not _SAFE_UPLOAD_FILENAME_RE.fullmatch(fname) or "." not in fname:
+        return None, err("Invalid bucket filename", 400)
+
+    ext = fname.rsplit(".", 1)[-1].lower()
+    policy = _UPLOAD_POLICY[purpose]
+    if ext not in policy["ext_to_mime"]:
+        return None, err("Unsupported file extension for bucket path", 400)
+
+    if content_type and policy["ext_to_mime"][ext] != content_type:
+        return None, err("Bucket path extension does not match content_type", 400)
+
+    return key, None
+
+
+def _aws_sigv4_sign(key: bytes, msg: str) -> bytes:
+    return _hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
+
+
+def _get_r2_presign_config(env):
+    access_key = _env_str(env, "R2_ACCESS_KEY_ID")
+    secret_key = _env_str(env, "R2_SECRET_ACCESS_KEY")
+    account_id = _env_str(env, "R2_ACCOUNT_ID", "CLOUDFLARE_ACCOUNT_ID")
+    endpoint = _env_str(env, "R2_S3_ENDPOINT").rstrip("/")
+    bucket_name = _env_str(env, "R2_BUCKET_NAME", default="alphaonelabs-production")
+    if not endpoint and account_id:
+        endpoint = f"https://{account_id}.r2.cloudflarestorage.com"
+    if not access_key or not secret_key or not endpoint or not bucket_name:
+        return None
+    parsed = urlparse(endpoint)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    return {
+        "access_key": access_key,
+        "secret_key": secret_key,
+        "endpoint": endpoint,
+        "origin": f"{parsed.scheme}://{parsed.netloc}",
+        "host": parsed.netloc,
+        "base_path": parsed.path.rstrip("/"),
+        "bucket_name": bucket_name,
+        "region": _env_str(env, "R2_REGION", default="auto"),
+    }
+
+
+def _generate_r2_presigned_put_url(
+    cfg: Dict[str, str],
+    r2_key: str,
+    content_type: str,
+    content_length: int,
+    expires_in: int = _PRESIGNED_UPLOAD_DEFAULT_EXPIRES,
+    now: Optional[datetime.datetime] = None,
+):
+    """Build an AWS SigV4 pre-signed PUT URL for direct browser-to-R2 uploads."""
+    now_dt = now or datetime.datetime.now(datetime.timezone.utc)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=datetime.timezone.utc)
+    amz_date = now_dt.strftime("%Y%m%dT%H%M%SZ")
+    date_stamp = now_dt.strftime("%Y%m%d")
+    expires_at = (now_dt + datetime.timedelta(seconds=expires_in)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    region = cfg["region"]
+    service = "s3"
+    credential_scope = f"{date_stamp}/{region}/{service}/aws4_request"
+
+    raw_path = f"{cfg['base_path']}/{cfg['bucket_name']}/{r2_key}".lstrip("/")
+    canonical_uri = "/" + "/".join(quote(seg, safe="-_.~") for seg in raw_path.split("/"))
+
+    query_params = [
+        ("X-Amz-Algorithm", "AWS4-HMAC-SHA256"),
+        ("X-Amz-Credential", f"{cfg['access_key']}/{credential_scope}"),
+        ("X-Amz-Date", amz_date),
+        ("X-Amz-Expires", str(expires_in)),
+        ("X-Amz-SignedHeaders", "content-length;content-type;host"),
+    ]
+    canonical_querystring = "&".join(
+        f"{quote(k, safe='-_.~')}={quote(v, safe='-_.~')}"
+        for k, v in sorted(query_params, key=lambda kv: kv[0])
+    )
+    canonical_headers = (
+        f"content-length:{int(content_length)}\n"
+        f"content-type:{content_type}\n"
+        f"host:{cfg['host']}\n"
+    )
+    signed_headers = "content-length;content-type;host"
+    canonical_request = "\n".join([
+        "PUT",
+        canonical_uri,
+        canonical_querystring,
+        canonical_headers,
+        signed_headers,
+        "UNSIGNED-PAYLOAD",
+    ])
+    hashed_request = hashlib.sha256(canonical_request.encode("utf-8")).hexdigest()
+    string_to_sign = "\n".join([
+        "AWS4-HMAC-SHA256",
+        amz_date,
+        credential_scope,
+        hashed_request,
+    ])
+    k_date = _aws_sigv4_sign(("AWS4" + cfg["secret_key"]).encode("utf-8"), date_stamp)
+    k_region = _aws_sigv4_sign(k_date, region)
+    k_service = _aws_sigv4_sign(k_region, service)
+    k_signing = _aws_sigv4_sign(k_service, "aws4_request")
+    signature = _hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    endpoint_parsed = urlparse(cfg["endpoint"])
+    origin = cfg.get("origin") or f"{endpoint_parsed.scheme}://{endpoint_parsed.netloc}"
+    upload_url = (
+        f"{origin}{canonical_uri}"
+        f"?{canonical_querystring}&X-Amz-Signature={signature}"
+    )
+    return upload_url, expires_at
+
+
+async def api_create_presigned_upload_url(req, env):
+    """POST /api/uploads/presigned-url — issue a time-limited R2 PUT URL for avatars or materials."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+
+    purpose = str(body.get("purpose") or "").strip().lower()
+    if purpose not in _UPLOAD_POLICY:
+        return err("Invalid upload purpose; expected 'avatar' or 'material'", 400)
+
+    policy = _UPLOAD_POLICY[purpose]
+    content_type = _normalize_upload_content_type(body.get("content_type") or "")
+    if content_type not in policy["mime_to_ext"]:
+        return err(f"Unsupported content_type for {purpose}", 400)
+
+    size_bytes, size_err = _parse_optional_positive_int(
+        body.get("size_bytes"), "size_bytes", policy["max_bytes"]
+    )
+    if size_err:
+        return size_err
+    if size_bytes is None:
+        return err("size_bytes is required", 400)
+
+    raw_exp = body.get("expires_in")
+    if raw_exp is None or raw_exp == "":
+        expires_in = _PRESIGNED_UPLOAD_DEFAULT_EXPIRES
+    elif isinstance(raw_exp, bool):
+        return err("expires_in must be an integer between 60 and 900", 400)
+    else:
+        try:
+            expires_in = int(raw_exp)
+        except (TypeError, ValueError):
+            return err("expires_in must be an integer between 60 and 900", 400)
+        if expires_in < _PRESIGNED_UPLOAD_MIN_EXPIRES or expires_in > _PRESIGNED_UPLOAD_MAX_EXPIRES:
+            return err("expires_in must be between 60 and 900 seconds", 400)
+
+    act_id = ""
+    if purpose == "material":
+        activity_id = str(body.get("activity_id") or "").strip()
+        if not activity_id:
+            return err("activity_id is required for material uploads", 400)
+        act, error_resp = await _require_activity_host(env, user, activity_id)
+        if error_resp:
+            return error_resp
+        act_id = act.id
+        session_id = str(body.get("session_id") or "").strip()
+        if session_id:
+            ses = await env.DB.prepare(
+                "SELECT id FROM sessions WHERE id=? AND activity_id=? LIMIT 1"
+            ).bind(session_id, act_id).first()
+            if not ses:
+                return err("Session not found for this activity", 404)
+
+    raw_key = body.get("r2_key") if "r2_key" in body else body.get("key")
+    if raw_key is not None:
+        r2_key, key_err = _validate_upload_key(
+            str(raw_key), purpose, user["id"], activity_id=act_id, content_type=content_type
+        )
+        if key_err:
+            return key_err
+        bucket = getattr(env, "MY_BUCKET", None) or getattr(env, "R2", None)
+        head_fn = getattr(bucket, "head", None) if bucket is not None else None
+        if callable(head_fn):
+            head_res = head_fn(r2_key)
+            if inspect.isawaitable(head_res) and await head_res:
+                return err("An object already exists at this bucket path", 409)
+    else:
+        ext = policy["mime_to_ext"][content_type]
+        owner_id = user["id"] if purpose == "avatar" else act_id
+        prefix = "avatars" if purpose == "avatar" else "materials"
+        r2_key = f"{prefix}/{owner_id}/{new_id()}.{ext}"
+
+    cfg = _get_r2_presign_config(env)
+    if not cfg:
+        return err("Direct R2 upload is not configured", 503)
+
+    upload_url, expires_at = _generate_r2_presigned_put_url(
+        cfg, r2_key, content_type, size_bytes, expires_in
+    )
+    r2_public_url = _env_str(env, "R2_PUBLIC_URL").rstrip("/")
+    is_public = purpose == "avatar"
+    public_url = f"{r2_public_url}/{r2_key}" if (r2_public_url and is_public) else f"/media/{r2_key}"
+
+    return ok({
+        "upload_url": upload_url,
+        "method": "PUT",
+        "headers": {"Content-Type": content_type},
+        "r2_key": r2_key,
+        "public_url": public_url,
+        "purpose": purpose,
+        "size_bytes": size_bytes,
+        "expires_in": expires_in,
+        "expires_at": expires_at,
+        "max_size_bytes": policy["max_bytes"],
+    }, "Pre-signed upload URL generated")
+
+
+async def api_complete_upload(req, env):
+    """POST /api/uploads/complete — verify authorized R2 upload and record D1 metadata."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+
+    purpose = str(body.get("purpose") or "").strip().lower()
+    if purpose not in _UPLOAD_POLICY:
+        return err("Invalid upload purpose; expected 'avatar' or 'material'", 400)
+
+    policy = _UPLOAD_POLICY[purpose]
+    content_type = _normalize_upload_content_type(body.get("content_type") or "")
+    if content_type and content_type not in policy["mime_to_ext"]:
+        return err(f"Unsupported content_type for {purpose}", 400)
+
+    size_bytes, size_err = _parse_optional_positive_int(
+        body.get("size_bytes"), "size_bytes", policy["max_bytes"]
+    )
+    if size_err:
+        return size_err
+
+    act_id = ""
+    session_id = ""
+    title = ""
+    if purpose == "material":
+        activity_id = str(body.get("activity_id") or "").strip()
+        if not activity_id:
+            return err("activity_id is required for material uploads", 400)
+        act, error_resp = await _require_activity_host(env, user, activity_id)
+        if error_resp:
+            return error_resp
+        act_id = act.id
+        title = str(body.get("title") or body.get("filename") or "").strip()[:200]
+        if not title:
+            return err("title is required for material uploads", 400)
+        session_id = str(body.get("session_id") or "").strip()
+        if session_id:
+            ses = await env.DB.prepare(
+                "SELECT id FROM sessions WHERE id=? AND activity_id=? LIMIT 1"
+            ).bind(session_id, act_id).first()
+            if not ses:
+                return err("Session not found for this activity", 404)
+
+    raw_key = str(body.get("r2_key") or "").strip()
+    if not raw_key:
+        return err("r2_key is required", 400)
+
+    r2_key, key_err = _validate_upload_key(
+        raw_key, purpose, user["id"], activity_id=act_id, content_type=content_type
+    )
+    if key_err:
+        return key_err
+
+    if not content_type:
+        ext = r2_key.rsplit(".", 1)[-1].lower()
+        content_type = policy["ext_to_mime"][ext]
+
+    bucket = getattr(env, "MY_BUCKET", None) or getattr(env, "R2", None)
+    head_fn = getattr(bucket, "head", None) if bucket is not None else None
+    if not callable(head_fn):
+        return err("Media bucket is not configured for upload verification", 503)
+    try:
+        head_res = head_fn(r2_key)
+        if not inspect.isawaitable(head_res):
+            return err("Storage verification failed: invalid bucket response", 500)
+        obj = await head_res
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_complete_upload.head")
+        return err("Failed to verify uploaded object in storage", 500)
+    if not obj:
+        return err("Uploaded object not found in storage", 404)
+    obj_size = getattr(obj, "size", None)
+    if (
+        not isinstance(obj_size, (int, float))
+        or isinstance(obj_size, bool)
+        or not math.isfinite(obj_size)
+        or int(obj_size) != obj_size
+    ):
+        return err("Could not verify uploaded object size", 400)
+    actual_size = int(obj_size)
+    if actual_size <= 0 or actual_size > policy["max_bytes"]:
+        return err(
+            f"Uploaded file exceeds maximum allowed size of {policy['max_bytes']} bytes",
+            400,
+        )
+    if size_bytes is not None and actual_size != size_bytes:
+        return err("Uploaded file size does not match declared size_bytes", 400)
+    size_bytes = actual_size
+
+    r2_public_url = _env_str(env, "R2_PUBLIC_URL").rstrip("/")
+    public_url = f"{r2_public_url}/{r2_key}" if r2_public_url else f"/media/{r2_key}"
+
+    if purpose == "avatar":
+        enc = env.ENCRYPTION_KEY
+        await _ensure_user_profile(env, user["id"], enc)
+        try:
+            await env.DB.prepare(
+                "UPDATE user_profiles SET avatar_url=?,avatar_r2_key=?,updated_at=datetime('now') WHERE user_id=?"
+            ).bind(public_url, r2_key, user["id"]).run()
+        except Exception as e:
+            await capture_exception(e, req, env, "api_complete_upload.avatar_db")
+            return err("Failed to record avatar metadata", 500)
+        return ok({"avatar_url": public_url, "r2_key": r2_key}, "Avatar uploaded successfully")
+
+    description = str(body.get("description") or "").strip()[:2000]
+    material_type = str(body.get("material_type") or "").strip()[:40]
+    raw_order = body.get("display_order")
+    if isinstance(raw_order, bool):
+        return err("display_order must be an integer", 400)
+    try:
+        display_order = int(raw_order or 0)
+    except (TypeError, ValueError):
+        return err("display_order must be an integer", 400)
+
+    is_downloadable = 1 if body.get("is_downloadable", True) else 0
+    requires_enrollment = 1 if body.get("requires_enrollment", True) else 0
+    if requires_enrollment == 1 or is_downloadable == 0:
+        public_url = f"/media/{r2_key}"
+    due_date = str(body.get("due_date") or "").strip()[:40] or None
+
+    try:
+        mat = await _insert_activity_material_record(
+            env,
+            act_id=act_id,
+            user_id=user["id"],
+            title=title,
+            description=description,
+            material_type=material_type,
+            public_url=public_url,
+            r2_key=r2_key,
+            session_id=session_id,
+            display_order=display_order,
+            is_downloadable=is_downloadable,
+            requires_enrollment=requires_enrollment,
+            due_date=due_date,
+            content_type=content_type,
+            size_bytes=size_bytes,
+        )
+    except Exception as e:
+        await capture_exception(e, req, env, "api_complete_upload.material_db")
+        try:
+            del_fn = getattr(bucket, "delete", None)
+            if callable(del_fn):
+                del_res = del_fn(r2_key)
+                if inspect.isawaitable(del_res):
+                    await del_res
+        except Exception:
+            pass
+        return err("Failed to record material metadata", 500)
+
+    return ok({"material": mat}, "Material recorded successfully")
+
+
+def _is_unique_constraint_error(exc: Exception) -> bool:
+    """Return True when an exception indicates a SQLite UNIQUE constraint violation."""
+    msg = (str(exc) or "").lower()
+    return "unique constraint" in msg or "constraint failed" in msg
+
+
+def _infer_material_type(content_type: str, explicit_type: str = "") -> str:
+    mt = str(explicit_type or "").strip()[:40]
+    if mt:
+        return mt
+    if content_type == "application/pdf":
+        return "pdf"
+    if content_type.startswith("image/"):
+        return "image"
+    if content_type == "application/vnd.openxmlformats-officedocument.presentationml.presentation":
+        return "slides"
+    if content_type in ("text/x-python", "application/json"):
+        return "code"
+    return "document"
+
+
+def _format_material_row_dict(row) -> Dict[str, Any]:
+    """Serialize an activity_materials DB row into an API material dictionary."""
+    meta = _parse_material_metadata(getattr(row, "legacy_metadata", ""))
+    return {
+        "id": row.id,
+        "activity_id": row.activity_id,
+        "session_id": getattr(row, "session_id", None),
+        "title": row.title,
+        "description": getattr(row, "description", "") or "",
+        "material_type": getattr(row, "material_type", "") or "document",
+        "file_url": getattr(row, "file_url", None),
+        "file_r2_key": getattr(row, "file_r2_key", None),
+        "external_url": getattr(row, "external_url", None),
+        "display_order": int(getattr(row, "display_order", 0) or 0),
+        "is_downloadable": bool(int(getattr(row, "is_downloadable", 0) or 0)),
+        "requires_enrollment": bool(int(getattr(row, "requires_enrollment", 1) or 0)),
+        "due_date": getattr(row, "due_date", None),
+        "content_type": meta.get("content_type"),
+        "size_bytes": meta.get("size_bytes"),
+    }
+
+
+async def _insert_activity_material_record(
+    env,
+    *,
+    act_id: str,
+    user_id: str,
+    title: str,
+    description: str = "",
+    material_type: str = "",
+    public_url: str = "",
+    r2_key: str = "",
+    external_url: str = "",
+    session_id: str = "",
+    display_order: int = 0,
+    is_downloadable: int = 1,
+    requires_enrollment: int = 1,
+    due_date: Optional[str] = None,
+    content_type: str = "",
+    size_bytes: Optional[int] = None,
+):
+    material_id = new_id()
+    resolved_type = _infer_material_type(content_type, material_type)
+    metadata = {"uploaded_by": user_id}
+    if content_type:
+        metadata["content_type"] = content_type
+    if size_bytes is not None:
+        metadata["size_bytes"] = size_bytes
+    metadata_json = json.dumps(metadata)
+
+    async def _run_insert():
+        await env.DB.prepare(
+            "INSERT INTO activity_materials "
+            "(id,activity_id,session_id,title,description,material_type,file_url,file_r2_key,"
+            "external_url,display_order,is_downloadable,requires_enrollment,due_date,legacy_metadata,updated_at) "
+            "VALUES (?,?,NULLIF(?,''),?,?,?,NULLIF(?,''),NULLIF(?,''),NULLIF(?,''),?,?,?,NULLIF(?,''),?,datetime('now'))"
+        ).bind(  # D1 cannot bind None, so empty strings become NULL in the SQL
+            material_id,
+            act_id,
+            session_id or "",
+            title,
+            description,
+            resolved_type,
+            public_url or "",
+            r2_key or "",
+            external_url or "",
+            display_order,
+            is_downloadable,
+            requires_enrollment,
+            due_date or "",
+            metadata_json,
+        ).run()
+
+    try:
+        await _run_insert()
+    except Exception as exc:
+        if _is_no_such_table_error(exc):
+            await init_db(env)
+            await _run_insert()
+        elif r2_key and _is_unique_constraint_error(exc):
+            existing = await env.DB.prepare(
+                "SELECT id,activity_id,session_id,title,description,material_type,"
+                "file_url,file_r2_key,external_url,display_order,is_downloadable,"
+                "requires_enrollment,due_date,legacy_metadata"
+                " FROM activity_materials WHERE file_r2_key=? LIMIT 1"
+            ).bind(r2_key).first()
+            if existing and getattr(existing, "activity_id", None) == act_id:
+                return _format_material_row_dict(existing)
+            raise
+        else:
+            raise
+
+    return {
+        "id": material_id,
+        "activity_id": act_id,
+        "session_id": session_id or None,
+        "title": title,
+        "description": description,
+        "material_type": resolved_type,
+        "file_url": public_url or None,
+        "file_r2_key": r2_key or None,
+        "external_url": external_url or None,
+        "display_order": display_order,
+        "is_downloadable": bool(is_downloadable),
+        "requires_enrollment": bool(requires_enrollment),
+        "due_date": due_date,
+        "content_type": content_type or None,
+        "size_bytes": size_bytes,
+    }
+
+
+async def _parse_multipart_material(req):
+    """Parse multipart/form-data upload into (fields_dict, filename, content_type, file_bytes)."""
+    ct_header = (req.headers.get("Content-Type") or req.headers.get("content-type") or "").strip()
+    fields: Dict[str, str] = {}
+    file_name = ""
+    file_ct = ""
+    file_bytes = b""
+
+    form_fn = getattr(req, "form_data", None) or getattr(req, "formData", None)
+    if callable(form_fn):
+        form = await form_fn()
+        file_obj = form.get("file") if hasattr(form, "get") else None
+        for key in ("title", "description", "material_type", "session_id", "requires_enrollment", "is_downloadable", "display_order", "due_date"):
+            val = form.get(key) if hasattr(form, "get") else None
+            if isinstance(val, str):
+                fields[key] = val
+        if file_obj is not None and not isinstance(file_obj, str):
+            file_name = str(getattr(file_obj, "name", "") or "")
+            file_ct = str(getattr(file_obj, "content_type", None) or getattr(file_obj, "type", "") or "")
+            ab_fn = getattr(file_obj, "array_buffer", None) or getattr(file_obj, "arrayBuffer", None)
+            if callable(ab_fn):
+                buf = await ab_fn()
+                if isinstance(buf, (bytes, bytearray)):
+                    file_bytes = bytes(buf)
+                elif hasattr(buf, "to_py"):
+                    file_bytes = bytes(buf.to_py())
+                else:
+                    file_bytes = bytes(js.Uint8Array.new(buf))
+            elif callable(getattr(file_obj, "bytes", None)):
+                raw_b = await file_obj.bytes()
+                file_bytes = bytes(raw_b.to_py()) if hasattr(raw_b, "to_py") else bytes(raw_b)
+        return fields, file_name, file_ct, file_bytes
+
+    raw_bytes = b""
+    bytes_fn = getattr(req, "bytes", None)
+    if callable(bytes_fn):
+        raw = await bytes_fn()
+        raw_bytes = bytes(raw.to_py()) if hasattr(raw, "to_py") else bytes(raw)
+    else:
+        ab_fn = getattr(req, "array_buffer", None) or getattr(req, "arrayBuffer", None)
+        if callable(ab_fn):
+            raw = await ab_fn()
+            raw_bytes = bytes(raw.to_py()) if hasattr(raw, "to_py") else bytes(raw)
+        else:
+            raw_body = getattr(req, "_body", None)
+            if isinstance(raw_body, (bytes, bytearray)):
+                raw_bytes = bytes(raw_body)
+            else:
+                raw_text = await req.text()
+                raw_bytes = raw_text.encode("latin-1") if isinstance(raw_text, str) else bytes(raw_text or b"")
+
+    header_bytes = f"Content-Type: {ct_header}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8")
+    msg = BytesParser(policy=_email_default_policy).parsebytes(header_bytes + raw_bytes)
+    if not msg.is_multipart():
+        raise ValueError("Invalid multipart payload")
+
+    for part in msg.iter_parts():
+        name = part.get_param("name", header="content-disposition")
+        if not name:
+            continue
+        disp_filename = part.get_filename()
+        payload = part.get_payload(decode=True) or b""
+        if disp_filename is not None or name == "file":
+            file_name = str(disp_filename or "")
+            file_ct = str(part.get_content_type() or "")
+            file_bytes = payload
+        else:
+            fields[str(name)] = payload.decode("utf-8", errors="replace")
+
+    return fields, file_name, file_ct, file_bytes
+
+
+async def api_list_activity_materials(activity_ref: str, req, env):
+    """GET /api/activities/:id/materials — list course materials with enrollment gating."""
+    user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+    act = await env.DB.prepare(
+        "SELECT id, host_id FROM activities WHERE id=? OR slug=? LIMIT 1"
+    ).bind(activity_ref, activity_ref).first()
+    if not act:
+        return err("Activity not found", 404)
+    act_id = act.id
+
+    is_host = bool(user and (act.host_id == user["id"] or user.get("role") == "admin"))
+    is_enrolled = False
+    if user and not is_host:
+        enr = await env.DB.prepare(
+            "SELECT id FROM enrollments WHERE activity_id=? AND user_id=? AND status IN ('active','completed') LIMIT 1"
+        ).bind(act_id, user["id"]).first()
+        is_enrolled = enr is not None
+
+    params = parse_qs(urlparse(str(getattr(req, "url", "") or "")).query)
+    session_id = (params.get("session_id") or [""])[0].strip()
+    limit = _query_int(params, "limit", 50, 1, 100)
+    offset = _query_int(params, "offset", 0, 0, 10000)
+
+    sql = (
+        "SELECT id,activity_id,session_id,title,description,material_type,"
+        "file_url,file_r2_key,external_url,display_order,is_downloadable,"
+        "requires_enrollment,due_date,created_at,updated_at,legacy_metadata"
+        " FROM activity_materials WHERE activity_id=?"
+    )
+    binds = [act_id]
+    if session_id:
+        sql += " AND session_id=?"
+        binds.append(session_id)
+    sql += " ORDER BY display_order ASC, created_at ASC LIMIT ? OFFSET ?"
+    binds.extend([limit + 1, offset])
+
+    try:
+        res = await env.DB.prepare(sql).bind(*binds).all()
+        rows = list(res.results or [])
+    except Exception as exc:
+        if _is_no_such_table_error(exc):
+            rows = []
+        else:
+            await capture_exception(exc, req, env, "api_list_activity_materials")
+            return err("Could not load course materials", 500)
+
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+
+    materials = []
+    for r in rows:
+        req_enr = bool(int(getattr(r, "requires_enrollment", 1) or 0))
+        dl_ok = bool(int(getattr(r, "is_downloadable", 0) or 0))
+        can_access = is_host or (not req_enr) or is_enrolled
+        can_download = is_host or (can_access and dl_ok)
+        meta = _parse_material_metadata(getattr(r, "legacy_metadata", ""))
+        r2_key = getattr(r, "file_r2_key", None) or ""
+        ext_url = getattr(r, "external_url", None) or ""
+        download_url = f"/api/activities/{act_id}/materials/{r.id}" if (r2_key and can_download) else None
+        materials.append({
+            "id": r.id,
+            "activity_id": r.activity_id,
+            "session_id": getattr(r, "session_id", None),
+            "title": r.title,
+            "description": getattr(r, "description", "") or "",
+            "material_type": getattr(r, "material_type", "") or "document",
+            "display_order": int(getattr(r, "display_order", 0) or 0),
+            "is_downloadable": dl_ok,
+            "requires_enrollment": req_enr,
+            "locked": not can_access,
+            "can_download": can_download,
+            "download_url": download_url,
+            "file_url": (getattr(r, "file_url", None) if can_download else None),
+            "external_url": (ext_url if can_access and ext_url else None),
+            "content_type": meta.get("content_type"),
+            "size_bytes": meta.get("size_bytes"),
+            "due_date": getattr(r, "due_date", None),
+            "created_at": getattr(r, "created_at", None),
+        })
+
+    return ok({
+        "materials": materials,
+        "has_more": has_more,
+        "limit": limit,
+        "offset": offset,
+    })
+
+
+async def api_create_activity_material(activity_ref: str, req, env):
+    """POST /api/activities/:id/materials — upload a course material to R2 or attach an external URL."""
+    user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+    act, error_resp = await _require_activity_host(env, user, activity_ref)
+    if error_resp:
+        return error_resp
+    act_id = act.id
+
+    ct_header = (req.headers.get("Content-Type") or req.headers.get("content-type") or "").strip().lower()
+    policy = _UPLOAD_POLICY["material"]
+
+    if ct_header.startswith("multipart/form-data"):
+        bucket = getattr(env, "MY_BUCKET", None) or getattr(env, "R2", None)
+        if not bucket or not callable(getattr(bucket, "put", None)):
+            return err("Media bucket is not configured", 503)
+
+        try:
+            fields, file_name, raw_ct, file_bytes = await _parse_multipart_material(req)
+        except Exception:
+            return err("Invalid multipart upload payload", 400)
+
+        if not file_bytes:
+            return err("file is required", 400)
+        if len(file_bytes) > _MAX_DIRECT_WORKER_MATERIAL_BYTES:
+            return err(f"File must be {_MAX_DIRECT_WORKER_MATERIAL_BYTES // (1024 * 1024)} MB or smaller for direct upload", 413)
+
+        content_type = _normalize_upload_content_type(raw_ct)
+        if content_type in ("", "application/octet-stream") and "." in file_name:
+            guessed_ext = file_name.rsplit(".", 1)[-1].lower()
+            content_type = policy["ext_to_mime"].get(guessed_ext, "")
+        if content_type not in policy["mime_to_ext"]:
+            return err("Unsupported material file type", 400)
+
+        title = str(fields.get("title") or file_name or "").strip()[:200]
+        if not title:
+            return err("title is required", 400)
+        description = str(fields.get("description") or "").strip()[:2000]
+        material_type = str(fields.get("material_type") or "").strip()[:40]
+        session_id = str(fields.get("session_id") or "").strip()
+        if session_id:
+            ses = await env.DB.prepare(
+                "SELECT id FROM sessions WHERE id=? AND activity_id=? LIMIT 1"
+            ).bind(session_id, act_id).first()
+            if not ses:
+                return err("Session not found for this activity", 404)
+
+        raw_order = fields.get("display_order")
+        try:
+            display_order = int(raw_order or 0)
+        except (TypeError, ValueError):
+            return err("display_order must be an integer", 400)
+
+        req_enr_raw = str(fields.get("requires_enrollment") or "1").strip().lower()
+        dl_raw = str(fields.get("is_downloadable") or "1").strip().lower()
+        requires_enrollment = 0 if req_enr_raw in ("0", "false", "no", "off") else 1
+        is_downloadable = 0 if dl_raw in ("0", "false", "no", "off") else 1
+        due_date = str(fields.get("due_date") or "").strip()[:40] or None
+
+        ext = policy["mime_to_ext"][content_type]
+        r2_key = f"materials/{act_id}/{new_id()}.{ext}"
+        try:
+            put_opts = to_js(
+                {"httpMetadata": {"contentType": content_type}},
+                dict_converter=js.Object.fromEntries,
+            )
+            await bucket.put(r2_key, to_js(file_bytes, create_pyproxies=False), put_opts)
+        except Exception as exc:
+            await capture_exception(exc, req, env, "api_create_activity_material.r2_put")
+            return err("Failed to upload material to storage", 500)
+
+        public_url = f"/media/{r2_key}"
+        try:
+            mat = await _insert_activity_material_record(
+                env,
+                act_id=act_id,
+                user_id=user["id"],
+                title=title,
+                description=description,
+                material_type=material_type,
+                public_url=public_url,
+                r2_key=r2_key,
+                session_id=session_id,
+                display_order=display_order,
+                is_downloadable=is_downloadable,
+                requires_enrollment=requires_enrollment,
+                due_date=due_date,
+                content_type=content_type,
+                size_bytes=len(file_bytes),
+            )
+        except Exception as exc:
+            await capture_exception(exc, req, env, "api_create_activity_material.db")
+            try:
+                del_fn = getattr(bucket, "delete", None)
+                if callable(del_fn):
+                    del_res = del_fn(r2_key)
+                    if inspect.isawaitable(del_res):
+                        await del_res
+            except Exception:
+                pass
+            return err("Failed to record material metadata", 500)
+
+        return ok({"material": mat}, "Material uploaded successfully")
+
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+
+    title = str(body.get("title") or "").strip()[:200]
+    if not title:
+        return err("title is required", 400)
+
+    ext_url = str(body.get("external_url") or "").strip()[:2000]
+    if not ext_url:
+        return err("external_url or multipart file upload is required", 400)
+    parsed_ext = urlparse(ext_url)
+    if parsed_ext.scheme not in ("http", "https") or not parsed_ext.hostname:
+        return err("external_url must be a valid http or https URL", 400)
+
+    session_id = str(body.get("session_id") or "").strip()
+    if session_id:
+        ses = await env.DB.prepare(
+            "SELECT id FROM sessions WHERE id=? AND activity_id=? LIMIT 1"
+        ).bind(session_id, act_id).first()
+        if not ses:
+            return err("Session not found for this activity", 404)
+
+    raw_order = body.get("display_order")
+    if isinstance(raw_order, bool):
+        return err("display_order must be an integer", 400)
+    try:
+        display_order = int(raw_order or 0)
+    except (TypeError, ValueError):
+        return err("display_order must be an integer", 400)
+
+    description = str(body.get("description") or "").strip()[:2000]
+    material_type = str(body.get("material_type") or "link").strip()[:40] or "link"
+    requires_enrollment = 1 if body.get("requires_enrollment", True) else 0
+    is_downloadable = 1 if body.get("is_downloadable", True) else 0
+    due_date = str(body.get("due_date") or "").strip()[:40] or None
+
+    try:
+        mat = await _insert_activity_material_record(
+            env,
+            act_id=act_id,
+            user_id=user["id"],
+            title=title,
+            description=description,
+            material_type=material_type,
+            external_url=ext_url,
+            session_id=session_id,
+            display_order=display_order,
+            is_downloadable=is_downloadable,
+            requires_enrollment=requires_enrollment,
+            due_date=due_date,
+        )
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_create_activity_material.link_db")
+        return err("Failed to record material link", 500)
+
+    return ok({"material": mat}, "Material added successfully")
+
+
+async def api_get_activity_material(activity_ref: str, material_id: str, req, env):
+    """GET /api/activities/:id/materials/:file_id — stream an activity material from R2."""
+    act = await env.DB.prepare(
+        "SELECT id FROM activities WHERE id=? OR slug=? LIMIT 1"
+    ).bind(activity_ref, activity_ref).first()
+    if not act:
+        return err("Activity not found", 404)
+
+    row = await env.DB.prepare(
+        "SELECT id, title, file_r2_key, legacy_metadata FROM activity_materials WHERE id=? AND activity_id=? LIMIT 1"
+    ).bind(material_id, act.id).first()
+    return await _stream_material_row(row, req, env, default_attachment=False)
+
+
+async def api_delete_activity_material(activity_ref: str, material_id: str, req, env):
+    """DELETE /api/activities/:id/materials/:file_id — delete material row and R2 object (host only)."""
+    user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+    act, error_resp = await _require_activity_host(env, user, activity_ref)
+    if error_resp:
+        return error_resp
+
+    row = await env.DB.prepare(
+        "SELECT id, file_r2_key FROM activity_materials WHERE id=? AND activity_id=? LIMIT 1"
+    ).bind(material_id, act.id).first()
+    if not row:
+        return err("Material not found", 404)
+
+    del_res = await env.DB.prepare(
+        "DELETE FROM activity_materials WHERE id=? AND activity_id=?"
+    ).bind(material_id, act.id).run()
+    meta = getattr(del_res, "meta", None)
+    changes = (meta.get("changes") if isinstance(meta, dict) else getattr(meta, "changes", None)) if meta is not None else None
+    if changes == 0:
+        return err("Material not found", 404)
+
+    r2_key = getattr(row, "file_r2_key", None) or ""
+    if r2_key:
+        bucket = getattr(env, "MY_BUCKET", None) or getattr(env, "R2", None)
+        del_fn = getattr(bucket, "delete", None) if bucket is not None else None
+        if callable(del_fn):
+            try:
+                res = del_fn(str(r2_key).lstrip("/"))
+                if inspect.isawaitable(res):
+                    await res
+            except Exception as exc:
+                await capture_exception(exc, req, env, "api_delete_activity_material.r2_delete")
+
+    return ok({"id": material_id, "deleted": True}, "Material deleted")
+
+
 async def api_get_public_profile(username: str, _req, env):
     """GET /api/users/:username — return a user's public profile (only if is_profile_public=1)."""
     enc    = env.ENCRYPTION_KEY
@@ -14851,7 +17251,7 @@ async def _dispatch(request, env):
         return Response("", status=302, headers={"Location": location, **_CORS})
 
     if path.startswith("/media/") and method == "GET":
-        return await serve_r2_media(path, env)
+        return await serve_r2_media(path, env, request)
 
     m_classroom_transcripts = re.fullmatch(r"/api/classroom/([A-Za-z0-9_:-]+)/transcripts", path)
     if m_classroom_transcripts and method == "GET":
@@ -14971,11 +17371,69 @@ async def _dispatch(request, env):
             if method == "DELETE":
                 return await api_delete_review(ref, request, env)
 
+        m_act_mats = re.fullmatch(r"/api/activities/([A-Za-z0-9_-]+)/materials", path)
+        if m_act_mats and method == "GET":
+            return await api_list_activity_materials(m_act_mats.group(1), request, env)
+        if m_act_mats and method == "POST":
+            return await api_create_activity_material(m_act_mats.group(1), request, env)
+
+        m_act_mat_item = re.fullmatch(r"/api/activities/([A-Za-z0-9_-]+)/materials/([A-Za-z0-9_-]+)", path)
+        if m_act_mat_item and method == "GET":
+            return await api_get_activity_material(m_act_mat_item.group(1), m_act_mat_item.group(2), request, env)
+        if m_act_mat_item and method == "DELETE":
+            return await api_delete_activity_material(m_act_mat_item.group(1), m_act_mat_item.group(2), request, env)
+
         m_act_quizzes = re.fullmatch(r"/api/activities/([A-Za-z0-9_-]+)/quizzes", path)
         if m_act_quizzes and method == "POST":
             return await api_create_quiz(request, env, m_act_quizzes.group(1))
         if m_act_quizzes and method == "GET":
             return await api_list_activity_quizzes(request, env, m_act_quizzes.group(1))
+
+        m_act_assess = re.fullmatch(r"/api/activities/([A-Za-z0-9_-]+)/assessments", path)
+        if m_act_assess and method == "POST":
+            return await api_create_assessment(request, env, m_act_assess.group(1))
+        if m_act_assess and method == "GET":
+            return await api_list_assessments(request, env, m_act_assess.group(1))
+
+        m_assess_res_item = re.fullmatch(r"/api/assessments/([A-Za-z0-9_-]+)/resources/([A-Za-z0-9_-]+)", path)
+        if m_assess_res_item and method == "GET":
+            return await api_download_assessment_resource(request, env, m_assess_res_item.group(1), m_assess_res_item.group(2))
+        if m_assess_res_item and method == "DELETE":
+            return await api_delete_assessment_resource(request, env, m_assess_res_item.group(1), m_assess_res_item.group(2))
+
+        m_assess_res = re.fullmatch(r"/api/assessments/([A-Za-z0-9_-]+)/resources", path)
+        if m_assess_res and method == "POST":
+            return await api_upload_assessment_resource(request, env, m_assess_res.group(1))
+
+        m_assess = re.fullmatch(r"/api/assessments/([A-Za-z0-9_-]+)", path)
+        if m_assess and method == "GET":
+            return await api_get_assessment(request, env, m_assess.group(1))
+        if m_assess and method == "PATCH":
+            return await api_update_assessment(request, env, m_assess.group(1))
+        if m_assess and method == "DELETE":
+            return await api_delete_assessment(request, env, m_assess.group(1))
+
+        m_act_subs = re.fullmatch(r"/api/activities/([A-Za-z0-9_-]+)/submissions", path)
+        if m_act_subs and method == "GET":
+            return await api_activity_submissions(request, env, m_act_subs.group(1))
+
+        m_act_elig = re.fullmatch(r"/api/activities/([A-Za-z0-9_-]+)/eligibility", path)
+        if m_act_elig and method == "GET":
+            return await api_activity_eligibility(request, env, m_act_elig.group(1))
+
+        m_sub_file = re.fullmatch(r"/api/assessments/([A-Za-z0-9_-]+)/submissions/([A-Za-z0-9_-]+)/file", path)
+        if m_sub_file and method == "GET":
+            return await api_download_submission_file(request, env, m_sub_file.group(1), m_sub_file.group(2))
+
+        m_sub_list = re.fullmatch(r"/api/assessments/([A-Za-z0-9_-]+)/submissions", path)
+        if m_sub_list and method == "POST":
+            return await api_submit_assessment(request, env, m_sub_list.group(1))
+        if m_sub_list and method == "GET":
+            return await api_list_assessment_submissions(request, env, m_sub_list.group(1))
+
+        m_sub_grade = re.fullmatch(r"/api/submissions/([A-Za-z0-9_-]+)/grade", path)
+        if m_sub_grade and method == "PATCH":
+            return await api_grade_submission(request, env, m_sub_grade.group(1))
 
         m = re.fullmatch(r"/api/activities/([A-Za-z0-9_-]+)", path)
         if m and method == "GET":
@@ -15004,6 +17462,16 @@ async def _dispatch(request, env):
 
         if path == "/api/profile/avatar" and method in ("POST", "DELETE"):
             return await (api_upload_avatar(request, env) if method == "POST" else api_remove_avatar(request, env))
+
+        if path == "/api/uploads/presigned-url" and method == "POST":
+            return await api_create_presigned_upload_url(request, env)
+
+        if path == "/api/uploads/complete" and method == "POST":
+            return await api_complete_upload(request, env)
+
+        m_mat_dl = re.fullmatch(r"/api/materials/([A-Za-z0-9_-]+)/download", path)
+        if m_mat_dl and method == "GET":
+            return await api_download_material(m_mat_dl.group(1), request, env)
 
         if path == "/api/profile/password" and method == "POST":
             return await api_change_password(request, env)
@@ -15896,5 +18364,6 @@ async def on_scheduled(event, env, ctx):
         result = await run_scheduled_reminders(env)
         await _retry_session_jobs(env)
         print(json.dumps({"level": "info", "where": "on_scheduled", "result": result}))
+        await _delete_pending_files(env, 200)
     except Exception as exc:
         await capture_exception(exc, None, env, "on_scheduled")
