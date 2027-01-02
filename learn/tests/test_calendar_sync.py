@@ -459,6 +459,17 @@ class SqliteD1:
     def prepare(self, sql):
         return SqliteStatement(self.conn, sql)
 
+    async def batch(self, statements):
+        """All or nothing, like D1."""
+        self.conn.execute("BEGIN")
+        try:
+            results = [await statement.run() for statement in statements]
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
+        self.conn.execute("COMMIT")
+        return results
+
 
 @pytest.fixture
 async def feed_env():

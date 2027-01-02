@@ -7,11 +7,11 @@ unknown API paths (404), and static-file serving.
 
 import asyncio
 import json
+
+import pytest
 import xml.etree.ElementTree as ET
 from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import urlparse
-
-import pytest
 
 from tests.helpers import (
     MockDB,
@@ -226,6 +226,7 @@ class TestStaticFileServing:
     async def test_missing_file_renders_404_template_without_raw_tags(self):
         from unittest.mock import MagicMock
         env = make_env()
+
         async def mock_get(key, *args, **kwargs):
             if key == "404.html":
                 return "{% extends 'base.html' %}{% block content %}Path: {{ requested_path }}{% endblock %}"
@@ -379,6 +380,7 @@ class TestInitAndSeedRouting:
         assert r.status == 200
         assert _parse(r)["success"] is True
         assert seeded == {"init": True, "key": "test-encryption-key"}
+
 
 # Study groups redirection
 class TestStudyGroupRedirection:
@@ -1032,3 +1034,18 @@ class TestSeoSitemapAndRobots:
         assert env.DB._idx == 1
         paths = _parse_sitemap_paths(r.body, "https", "learn.alphaonelabs.com")
         assert "/activity/intro-to-rust" in paths
+
+
+async def test_jwks_route_dispatches_correctly():
+    req = MockRequest(
+        method="GET",
+        url="http://localhost/.well-known/jwks.json",
+    )
+
+    env = make_env()
+    env.CREDENTIAL_PUBLIC_JWKS = ""
+
+    response = await worker._dispatch(req, env)
+
+    assert response.status == 200
+    assert json.loads(response.body) == {"keys": []}

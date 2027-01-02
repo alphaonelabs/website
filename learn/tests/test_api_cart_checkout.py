@@ -533,7 +533,6 @@ class TestApiCreateCheckout:
             slug="free-meetup",
             image_url="",
         )
-
         mock_enroll_stmt = make_stmt()
         mock_enroll_stmt.bind.return_value.run = AsyncMock(
             return_value=MockRow(meta={"changes": 1})
@@ -551,6 +550,13 @@ class TestApiCreateCheckout:
         ]))
 
         r = await worker.api_create_checkout(self._req(headers=_user_headers()), env)
+        assert mock_enroll_stmt.bind.called
+        bind_args = mock_enroll_stmt.bind.call_args.args
+        assert len(bind_args) == 6
+        assert bind_args[1] == "act-free-1"
+        assert bind_args[2] == "usr-1"
+        assert bind_args[3:5] == ("participant", "active")
+        assert bind_args[5] == "usr-1"
         assert r.status == 200
         data = _parse(r)
         assert data["success"] is True
@@ -928,6 +934,7 @@ class TestApiCompleteCheckout:
         r, emit_mock = await self._complete(MockDB([
             make_stmt(all_results=[row]),  # 1. SELECT cart items with their activities
             _enroll_stmt(changes=0),       # 2. INSERT OR IGNORE INTO enrollments (ignored)
+            make_stmt(first=MockRow(id="usr-1")),  # 3. the account still exists
         ]), "act-paid")
         assert r.status == 200
         assert _parse(r)["data"]["enrolled"] == 0
@@ -1033,6 +1040,8 @@ class TestApiCompleteCheckout:
             CREATE TABLE activity_checkout_sessions
                 (user_id, guest_id, owner_kind, stripe_session_id, status, completed_at, amount_total);
             CREATE TABLE enrollments (id, activity_id, user_id, role, status, UNIQUE (activity_id, user_id));
+            CREATE TABLE users (id, name, password_hash);
+            INSERT INTO users VALUES ('usr-1', '', 'x'), ('usr-2', '', 'x');
             INSERT INTO activities VALUES ('act-paid', 'Paid', 'published', 'host-1', 0, 0);
             INSERT INTO activity_cart_items VALUES ('cart-guest', 'act-paid', 4900);
         """)
@@ -1050,6 +1059,9 @@ class TestApiCompleteCheckout:
                 rows = conn.execute(self.sql, self.args)
                 names = [column[0] for column in rows.description]
                 return MockRow(results=[MockRow(**dict(zip(names, row))) for row in rows])
+
+            async def first(self):
+                return ((await self.all()).results or [None])[0]
 
             async def run(self):
                 await sleep(0)
@@ -1160,8 +1172,8 @@ class TestApiStripeWebhook:
         r, db, (enroll_paid, enroll_free, cart, checkout) = await self._send(payload, self._sign(payload))
         assert r.status == 200
         db.batch.assert_awaited_once()
-        assert enroll_paid.bind.call_args.args[1:] == ("act-paid", "usr-1", "participant", "active")
-        assert enroll_free.bind.call_args.args[1:] == ("act-free", "usr-1", "participant", "active")
+        assert enroll_paid.bind.call_args.args[1:] == ("act-paid", "usr-1", "participant", "active", "usr-1")
+        assert enroll_free.bind.call_args.args[1:] == ("act-free", "usr-1", "participant", "active", "usr-1")
         assert cart.bind.call_args.args == ("cart-1", "usr-1")
         assert checkout.bind.call_args.args == (4900, "cs_test_1", "usr-1")
         self.notify.assert_awaited_once()  # the host hears about webhook enrollments too

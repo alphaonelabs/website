@@ -61,8 +61,14 @@ class SqliteD1:
         return Stmt(self.db, sql)
 
     async def batch(self, stmts):
-        for s in stmts:
-            await s.run()
+        self.db.execute("BEGIN")
+        try:
+            results = [await s.all() for s in stmts]
+        except Exception:
+            self.db.execute("ROLLBACK")
+            raise
+        self.db.execute("COMMIT")
+        return results
 
 
 def enc(value):
@@ -618,7 +624,19 @@ async def test_account_deletion_refunds_upcoming_sessions_only(env, stripe):
     env.DB.db.execute("INSERT INTO mentorship_bookings (id,mentor_id,learner_id,start_ts,end_ts,topic,objectives,"
                       "status,price_cents,payment_status,payment_intent)"
                       " VALUES ('past','mentor','amy',1,3601,'','','confirmed',2500,'paid','pi_past')")
-    await worker.mentorship.release(worker, None, env, "mentor")
+    # the parts of the real schema that deleting an account needs
+    for column in ("username_hash", "email_hash", "username", "email", "role", "email_verified",
+                   "google_sub_hash", "google_sub"):
+        env.DB.db.execute(f"ALTER TABLE users ADD COLUMN {column}")
+    env.DB.db.executescript(
+        "CREATE TABLE activity_carts (id TEXT, user_id TEXT);"
+        "CREATE TABLE credentials (user_id TEXT, certificate_id TEXT);"
+        "CREATE TABLE enrollments (user_id TEXT);"
+        "CREATE TABLE activity_reviews (user_id TEXT);"
+        "CREATE TABLE calendar_feed_tokens (user_id TEXT);")
+    status, _ = await call(env, "DELETE", "/api/profile", "mentor", {"confirmation": "DELETE"})
+    assert status == 200
+    assert env.DB.db.execute("SELECT password_hash FROM users WHERE id='mentor'").fetchone()[0].startswith("deleted:")
     assert stripe.refunds == ["pi_cs_test_1"]
     assert dict(env.DB.db.execute("SELECT id,status FROM mentorship_bookings")) == {bid: "cancelled", "past": "completed"}
 

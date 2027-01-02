@@ -105,6 +105,11 @@ class MockDB:
         self.prepare_calls = []
         self.queries = []
 
+    async def batch(self, statements):
+        """Ordered execution stub. It does NOT roll back earlier statements if a later
+        one raises, unlike D1. Do not use it to assert rollback behaviour."""
+        return [await stmt.run() for stmt in statements]
+
     def prepare(self, sql):
         self.queries.append(sql)
         if self._idx < len(self._stmts):

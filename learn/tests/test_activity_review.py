@@ -59,6 +59,19 @@ class FakeD1:
     def prepare(self, sql):
         return _Stmt(self, sql)
 
+    async def batch(self, statements):
+        """All or nothing, like D1."""
+        try:
+            results = [
+                SimpleNamespace(results=self.conn.execute(stmt.sql, stmt.args).fetchall())
+                for stmt in statements
+            ]
+        except Exception:
+            self.conn.rollback()
+            raise
+        self.conn.commit()
+        return results
+
 
 class FakeReq:
     def __init__(self, method="GET", url="https://x.test/api/activities/a1/reviews",
