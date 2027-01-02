@@ -281,20 +281,28 @@ function drawPlaceholder(id) {
 function simPendulum() {
   const W = canvas.width, H = canvas.height;
   const pivotX = W / 2, pivotY = 60;
+  const maxBobRadius = 18;
+  const maxLength = state.experiment.parameters.find((param) => param.id === 'length').max;
+  const edgePadding = 8;
+  const drawingRadius = Math.min(pivotX, H - pivotY) - maxBobRadius - edgePadding;
+  const pixelsPerMeter = Math.min(130, drawingRadius / maxLength);
   let angle, angularVel = 0, t = 0;
 
   function loop() {
     const L = state.params.length || 1.0;
     const g = state.params.gravity || 9.81;
     const initAngle = ((state.params.angle || 15) * Math.PI) / 180;
+    // Keep the bob below the bracket even at the highest point of a short swing.
+    const bobR = Math.min(maxBobRadius, L * pixelsPerMeter * Math.cos(initAngle) - 2);
+    const highlightScale = bobR / maxBobRadius;
 
     // Simple pendulum approximation (small angle)
     const omega = Math.sqrt(g / L);
     const period = (2 * Math.PI) / omega;
     angle = initAngle * Math.cos(omega * t);
 
-    const bobX = pivotX + L * 130 * Math.sin(angle);
-    const bobY = pivotY + L * 130 * Math.cos(angle);
+    const bobX = pivotX + L * pixelsPerMeter * Math.sin(angle);
+    const bobY = pivotY + L * pixelsPerMeter * Math.cos(angle);
 
     // Clear
     ctx.fillStyle = C.bg;
@@ -312,22 +320,23 @@ function simPendulum() {
     ctx.lineTo(bobX, bobY);
     ctx.stroke();
 
-    // Bob
-    const bobR = 18;
-    const grad = ctx.createRadialGradient(bobX - 4, bobY - 4, 2, bobX, bobY, bobR);
-    grad.addColorStop(0, C.accentHi);
-    grad.addColorStop(1, C.accentDeep);
-    ctx.beginPath();
-    ctx.arc(bobX, bobY, bobR, 0, Math.PI * 2);
-    ctx.fillStyle = grad;
-    ctx.fill();
-
     // Angle arc
     ctx.strokeStyle = accentA(0.3);
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.arc(pivotX, pivotY, 50, Math.PI / 2 - initAngle, Math.PI / 2 + initAngle);
     ctx.stroke();
+
+    // Bob
+    const grad = ctx.createRadialGradient(
+      bobX - 4 * highlightScale, bobY - 4 * highlightScale, 2 * highlightScale, bobX, bobY, bobR,
+    );
+    grad.addColorStop(0, C.accentHi);
+    grad.addColorStop(1, C.accentDeep);
+    ctx.beginPath();
+    ctx.arc(bobX, bobY, bobR, 0, Math.PI * 2);
+    ctx.fillStyle = grad;
+    ctx.fill();
 
     const currentAngleDeg = ((angle * 180) / Math.PI).toFixed(1);
     setOverlayStats([`θ = ${currentAngleDeg}°`, `T = ${period.toFixed(2)} s`]);
