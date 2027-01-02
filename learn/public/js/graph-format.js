@@ -43,21 +43,39 @@
     return /^-0(?:\.0+)?$/.test(text) ? text.slice(1) : text;
   }
 
+  /**
+   * Exponential form that keeps the precision the smallest distinguishable
+   * increment (`unit`) calls for, instead of a fixed two-digit mantissa that
+   * collapses neighbouring values into the same string.
+   */
+  function significantLabel(value, unit) {
+    if (!Number.isFinite(value)) return "";
+    if (value === 0) return "0";
+    if (!(unit > 0) || !Number.isFinite(unit)) return String(value);
+    var digits = clamp(Math.ceil(Math.log10(Math.abs(value) / unit)) + 1, 1, 15);
+    return value.toExponential(digits - 1);
+  }
+
   /** Format one tick label at a precision derived from the grid step. */
   function formatAxisLabel(value, step) {
     if (!Number.isFinite(value)) return "";
-    var text = stripNegativeZero(value.toFixed(decimalsForStep(step)));
-    if (text.length > MAX_LABEL_CHARS) {
-      var exponential = value.toExponential(2);
-      if (exponential.length < text.length) text = exponential;
-    }
+    var needed = Number.isFinite(step) && step > 0 ? Math.ceil(-Math.log10(step)) : 0;
+    if (needed > MAX_DECIMALS) return significantLabel(value, step);
+    var text = stripNegativeZero(value.toFixed(clamp(needed, 0, MAX_DECIMALS)));
+    if (text.length > MAX_LABEL_CHARS) return significantLabel(value, step);
     return text;
   }
 
   /** Format the two ends of the visible range, never collapsing them into one value. */
   function formatRange(min, max) {
     if (!Number.isFinite(min) || !Number.isFinite(max)) return ["", ""];
-    var decimals = decimalsForSpan(Math.abs(max - min));
+    var span = Math.abs(max - min);
+    if (span > 0 && Math.ceil(-Math.log10(span)) + 2 > MAX_DECIMALS) {
+      // Below the fixed-point limit, fall back to exponential so the two ends
+      // cannot both print as zero.
+      return [significantLabel(min, span / 100), significantLabel(max, span / 100)];
+    }
+    var decimals = decimalsForSpan(span);
     var low = stripNegativeZero(min.toFixed(decimals));
     var high = stripNegativeZero(max.toFixed(decimals));
     while (low === high && decimals < MAX_DECIMALS) {
@@ -70,6 +88,7 @@
 
   global.GraphFormat = {
     MAX_DECIMALS: MAX_DECIMALS,
+    significantLabel: significantLabel,
     decimalsForStep: decimalsForStep,
     decimalsForSpan: decimalsForSpan,
     formatAxisLabel: formatAxisLabel,
