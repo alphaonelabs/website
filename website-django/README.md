@@ -1,5 +1,8 @@
 # Alpha One Labs Education Platform
 
+> [!IMPORTANT]
+> **The Django site is retired and no longer accepts pull requests.** This folder is kept only for reference, and PRs that change it will be closed. To contribute, please work on our live platform in [`learn/`](../learn) and start with the [contributing guide](../CONTRIBUTING.md).
+
 A modern, feature-rich education platform built with Django and Tailwind CSS that enables seamless learning experiences through course creation, peer connections, study groups, and interactive forums.
 
 ## Project Overview

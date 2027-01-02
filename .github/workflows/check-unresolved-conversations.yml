@@ -1,13 +1,16 @@
 name: Check Unresolved PR Conversations
 
 on:
-  pull_request_review:
-    types: [submitted, dismissed]
-  pull_request_target:
-    types: [synchronize, opened, reopened]
+  workflow_run:
+    workflows: [Pull Request Event]
+    types: [completed]
 
 permissions:
   pull-requests: write
+
+concurrency:
+  group: unresolved-conversations-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
 
 jobs:
   check-unresolved-conversations:
@@ -20,9 +23,22 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
             const repo = context.repo;
-            const prNumber = context.payload.pull_request
-              ? context.payload.pull_request.number
-              : context.payload.review.pull_request_url.split('/').pop();
+            const run = context.payload.workflow_run;
+            if (!run.head_repository) {
+              console.log('The head repository no longer exists. Nothing to do.');
+              return;
+            }
+            const { data: [pr] } = await github.rest.pulls.list({
+              owner: repo.owner,
+              repo: repo.repo,
+              state: 'open',
+              head: `${run.head_repository.owner.login}:${run.head_branch}`,
+            });
+            if (!pr) {
+              console.log(`No open PR for ${run.head_branch}. Nothing to do.`);
+              return;
+            }
+            const prNumber = pr.number;
 
             // Fetch unresolved review threads via GraphQL
             const query = `
@@ -81,13 +97,7 @@ jobs:
               const message = `${markerText}
             ## 💬 Unresolved Review Conversations
 
-            Hi @${context.payload.pull_request
-                ? context.payload.pull_request.user.login
-                : (await github.rest.pulls.get({
-                    owner: repo.owner,
-                    repo: repo.repo,
-                    pull_number: parseInt(prNumber),
-                  })).data.user.login}! 👋
+            Hi @${pr.user.login}! 👋
 
             This pull request currently has **${unresolvedCount} unresolved review ${conversationWord}**.
 
