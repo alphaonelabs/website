@@ -54,7 +54,7 @@ class TestApiListActivities:
         return MockRow(
             id=aid,
             title=title,
-            description=_enc("A great course"),
+            description="plain:A great course",
             type=atype,
             format=fmt,
             schedule_type=sched,
@@ -826,7 +826,7 @@ async def _setup_populated_sqlite_env():
         db.conn.execute(
             "INSERT INTO activities (id, title, description, type, format, schedule_type, host_id, status, slug)"
             " VALUES (?, ?, ?, 'course', 'self_paced', 'ongoing', ?, 'published', ?)",
-            (aid, f"Activity {i}", _enc(f"Description {i}"), host_id, aid),
+            (aid, f"Activity {i}", f"plain:Description {i}", host_id, aid),
         )
         # Attach 2 tags to most activities, 0 tags to every 10th activity
         if i % 10 != 0:
@@ -913,8 +913,8 @@ class TestQueryCountAndBatchDecrypt:
 
             assert r.status == 200
             assert len(db.queries) == 1
-            # 50 unique descriptions + 5 unique host names = 55 decryptions (not 100)
-            assert len(decrypt_calls) == 55
+            # Only the 5 unique host names: public descriptions are not encrypted
+            assert len(decrypt_calls) == 5
         finally:
             db.conn.close()
 

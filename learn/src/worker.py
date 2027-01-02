@@ -231,6 +231,11 @@ async def _get_aes_crypto_key(secret: str) -> object:
     return crypto_key
 
 
+# Text anyone can read is stored with this mark instead of being encrypted. Encrypted values
+# never start with it, and the decrypt functions hand the text back as it is.
+_PLAIN_MARK = "plain:"
+
+
 async def encrypt_aes(plaintext: str, secret: str) -> str:
     """
     AES-256-GCM encryption using js.crypto.subtle (Web Crypto API).
@@ -263,6 +268,8 @@ async def decrypt_aes(ciphertext: str, secret: str) -> str:
     """
     if not ciphertext:
         return ""
+    if ciphertext.startswith(_PLAIN_MARK):
+        return ciphertext[len(_PLAIN_MARK):]
     if not ciphertext.startswith("v1:"):
         return _decrypt_xor(ciphertext, secret)
     try:
@@ -290,6 +297,8 @@ async def decrypt_aes_with_key(ciphertext: str, crypto_key: object, secret: str)
     """
     if not ciphertext:
         return ""
+    if ciphertext.startswith(_PLAIN_MARK):
+        return ciphertext[len(_PLAIN_MARK):]
     if not ciphertext.startswith("v1:"):
         return _decrypt_xor(ciphertext, secret)
     try:
@@ -323,19 +332,22 @@ async def _batch_decrypt_aes(values, secret: str) -> Dict[str, str]:
     """Decrypt unique non-empty ciphertexts concurrently in a single edge pass."""
     unique = []
     seen = set()
+    plain = {}
     for val in values:
         s = val or ""
-        if s and s not in seen:
+        if s.startswith(_PLAIN_MARK):
+            plain[s] = s[len(_PLAIN_MARK):]
+        elif s and s not in seen:
             seen.add(s)
             unique.append(s)
     if not unique:
-        return {}
+        return plain
     has_v1 = any(s.startswith("v1:") for s in unique)
     crypto_key = await _get_aes_crypto_key(secret) if has_v1 else None
     decrypted = await asyncio.gather(
         *(decrypt_aes_with_key(s, crypto_key, secret) for s in unique)
     )
-    return dict(zip(unique, decrypted))
+    return {**plain, **dict(zip(unique, decrypted))}
 
 
 def _decrypt_xor(ciphertext: str, secret: str) -> str:
@@ -2323,7 +2335,7 @@ async def seed_db(env, enc_key: str):
                 "(id,title,description,type,format,schedule_type,host_id)"
                 " VALUES (?,?,?,?,?,?,?)"
             ).bind(
-                act_id, title, await encrypt_aes(desc, enc_key),
+                act_id, title, await _activity_text(desc, None, enc_key),
                 atype, fmt, sched, host_id
             ).run()
         except Exception:
@@ -3329,6 +3341,56 @@ def _build_activity_list_query(
     return sql, binds
 
 
+_PUBLIC_ACTIVITY_STATUSES = ("published", "waitlist")
+_PUBLIC_TEXT_FIELDS = ("description", "learning_objectives", "prerequisites")
+_PUBLIC_TEXT_BATCH = 40
+
+
+async def _activity_text(text: str, status: Optional[str], enc: str) -> str:
+    """Return activity text as it should be stored: encrypted only while the activity is not public."""
+    if not text:
+        return ""
+    if (status or "published") in _PUBLIC_ACTIVITY_STATUSES:
+        return _PLAIN_MARK + text
+    return await encrypt_aes(text, enc)
+
+
+async def _store_public_text(env, rows) -> None:
+    """Stop encrypting the text of some of these public activities. Never raises.
+
+    Decrypting every activity for each list is what made Cloudflare stop the Worker."""
+    ids = [
+        row.id for row in rows
+        if (getattr(row, "status", None) or "published") in _PUBLIC_ACTIVITY_STATUSES
+        and row.description and not row.description.startswith(_PLAIN_MARK)
+    ][:_PUBLIC_TEXT_BATCH]
+    if not ids:
+        return
+    try:
+        found = await env.DB.prepare(
+            "SELECT id,description,learning_objectives,prerequisites FROM activities"
+            f" WHERE id IN ({','.join('?' * len(ids))})"
+        ).bind(*ids).all()
+        old = [
+            (row.id, field, getattr(row, field, None) or "")
+            for row in found.results or [] for field in _PUBLIC_TEXT_FIELDS
+        ]
+        old = [item for item in old if item[2] and not item[2].startswith(_PLAIN_MARK)]
+        text = await _batch_decrypt_aes((value for _, _, value in old), env.ENCRYPTION_KEY)
+        updates = [
+            # the last condition keeps an edit or a change to draft that happened meanwhile
+            env.DB.prepare(
+                f"UPDATE activities SET {field}=? WHERE id=? AND {field}=?"
+                " AND COALESCE(status,'published') IN ('published','waitlist')"
+            ).bind(_PLAIN_MARK + text[value], act_id, value)
+            for act_id, field, value in old if text[value] != "[decryption error]"
+        ]
+        if updates:
+            await env.DB.batch(updates)
+    except Exception as exc:
+        print(json.dumps({"level": "warn", "where": "store_public_text", "error": str(exc)}))
+
+
 async def _serialize_activity_rows(rows, enc: str, *, search: str = "") -> list:
     """Batch-decrypt descriptions and host names and serialize activity rows."""
     if not rows:
@@ -3430,6 +3492,7 @@ async def _activity_list_payload(req, env):
 
     rows = list(res.results or [])
     activities = await _serialize_activity_rows(rows, enc, search=search or "")
+    await _store_public_text(env, rows)
 
     total = len(activities)
     if page_size:
@@ -3531,7 +3594,7 @@ async def api_create_activity(req, env):
             " VALUES (?,?,?,?,?,?,?,?,?,?)"
         ).bind(
             act_id, title,
-            await encrypt_aes(description, enc) if description else "",
+            await _activity_text(description, None, enc),
             atype, fmt, schedule_type, user["id"], slug,
             price_cents, price_currency,
         ).run()
@@ -3798,7 +3861,7 @@ async def api_update_activity(activity_ref: str, req, env):
 
     try:
         act = await env.DB.prepare(
-            "SELECT id,host_id,slug FROM activities WHERE id=? OR slug=? LIMIT 1"
+            "SELECT id,host_id,slug,status FROM activities WHERE id=? OR slug=? LIMIT 1"
         ).bind(activity_ref, activity_ref).first()
     except Exception as exc:
         await capture_exception(exc, req, env, "api_update_activity.lookup")
@@ -3828,7 +3891,7 @@ async def api_update_activity(activity_ref: str, req, env):
             if len(value) > limit:
                 return err(f"{field} must be at most {limit} characters")
             sets.append(f"{field}=?")
-            binds.append(await encrypt_aes(value, enc) if value else "")
+            binds.append(await _activity_text(value, getattr(act, "status", None), enc))
 
     for field, allowed in (
         ("type", _ACTIVITY_TYPES),
@@ -10449,6 +10512,7 @@ async def _server_list_activities(env, *, limit: int = 1000, atype: str = "", fm
 
     rows = list(res.results or [])
     activities = await _serialize_activity_rows(rows, enc, search=search or "")
+    await _store_public_text(env, rows)
     return {"activities": activities, "pagination": {"page": 1, "page_size": limit, "total": len(activities), "total_pages": 1}}
 
 
