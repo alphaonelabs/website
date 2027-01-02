@@ -5364,12 +5364,21 @@ async def api_submit_survey(req, env, survey_id: str):
         ).bind(response_id, survey_id, user["id"])
     ]
     for question_id, choice_id, text_value in to_insert:
-        enc_text = await encrypt_aes(text_value, env.ENCRYPTION_KEY) if text_value is not None else None
-        stmts.append(
-            env.DB.prepare(
-                "INSERT INTO survey_answers (id,response_id,question_id,choice_id,text_value) VALUES (?,?,?,?,?)"
-            ).bind(new_id(), response_id, question_id, choice_id, enc_text)
-        )
+        if text_value is not None:
+            enc_text = await encrypt_aes(text_value, env.ENCRYPTION_KEY)
+            stmts.append(
+                env.DB.prepare(
+                    "INSERT INTO survey_answers (id,response_id,question_id,choice_id,text_value)"
+                    " VALUES (?,?,?,NULL,?)"
+                ).bind(new_id(), response_id, question_id, enc_text)
+            )
+        else:
+            stmts.append(
+                env.DB.prepare(
+                    "INSERT INTO survey_answers (id,response_id,question_id,choice_id,text_value)"
+                    " VALUES (?,?,?,?,NULL)"
+                ).bind(new_id(), response_id, question_id, choice_id)
+            )
 
     async def run():
         await env.DB.batch(stmts)
