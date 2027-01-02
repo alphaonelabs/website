@@ -27,6 +27,7 @@ main = _main()
 def no_worker(monkeypatch):
     monkeypatch.syspath_prepend(str(SRC))
     monkeypatch.delitem(sys.modules, "worker", raising=False)
+    monkeypatch.setitem(sys.modules, "compiled_modules", None)  # ignore a file left by a local build
     yield
     sys.modules.pop("worker", None)
 
@@ -84,3 +85,57 @@ def test_failed_load_is_not_kept(no_worker, monkeypatch):
     with pytest.raises(RuntimeError):
         main.load_worker()
     assert "worker" not in sys.modules
+
+
+# --- modules compiled before the deploy ---
+
+def _build():
+    spec = importlib.util.spec_from_file_location("compile_worker", SRC.parent / "scripts" / "compile_worker.py")
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    return script.build()
+
+
+@pytest.fixture
+def compiled(no_worker, monkeypatch):
+    saved = ModuleType("compiled_modules")
+    exec(_build(), saved.__dict__)
+    monkeypatch.setitem(sys.modules, "compiled_modules", saved)
+    monkeypatch.setattr(sys, "meta_path", list(sys.meta_path))
+    for name in list(saved.HASHES):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    yield saved
+    for name in saved.HASHES:
+        sys.modules.pop(name, None)
+
+
+def test_compiled_modules_are_used_and_match_the_source(compiled, monkeypatch):
+    monkeypatch.setattr(main, "_run_in_parts", lambda *a: pytest.fail("compiled the source again"))
+    loaded = main.load_worker()
+    assert main.load_worker() is loaded is sys.modules["worker"]
+    assert isinstance(loaded.__loader__, main.CompiledModules)
+    assert isinstance(loaded.mentorship.__loader__, main.CompiledModules)
+    whole = compile((SRC / "worker.py").read_text(encoding="utf-8"), "worker.py", "exec", dont_inherit=True)
+    assert loaded.__loader__.modules["worker"] == whole
+
+
+@pytest.mark.parametrize("field,value", [
+    ("MAGIC", b"another Python"),
+    ("HASHES", {"worker": b"older source"}),
+    ("DATA", b"damaged"),
+])
+def test_source_is_compiled_when_the_compiled_modules_do_not_fit(compiled, field, value):
+    setattr(compiled, field, value)
+    loaded = main.load_worker()
+    assert not isinstance(loaded.__loader__, main.CompiledModules)
+    assert callable(loaded.on_fetch)
+
+
+def test_failed_load_of_compiled_modules_can_be_retried(compiled, monkeypatch):
+    hooks = list(sys.meta_path)
+    with monkeypatch.context() as patch:
+        patch.setattr(main.CompiledModules, "exec_module", lambda *a: (_ for _ in ()).throw(RuntimeError("boom")))
+        with pytest.raises(RuntimeError):
+            main.load_worker()
+    assert sys.meta_path == hooks
+    assert callable(main.load_worker().on_fetch)

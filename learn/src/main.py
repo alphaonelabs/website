@@ -1,16 +1,22 @@
 """Entry point named in wrangler.toml.
 
 Cloudflare refuses a deploy when a Worker needs more than about a second of CPU to start,
-and compiling worker.py alone can take that long. So this file stays tiny and loads
-worker.py on the first request instead. Keep top-level imports of our own modules out.
+so this file stays tiny and loads worker.py on the first request instead. Keep top-level
+imports of our own modules out.
 
-worker.py is also too big to compile in one go: that needs so much memory that Cloudflare
-fails some requests with error 1101. So it is compiled and run one part at a time.
+Compiling our modules takes about half a second, and the Free plan allows a request 10 ms.
+So scripts/compile_worker.py compiles them before a deploy, into compiled_modules.py. When
+that file is missing or doesn't fit, worker.py is compiled here, one part at a time: doing it
+in one go needs so much memory that Cloudflare fails some requests with error 1101.
 """
 
+import base64
+import marshal
 import re
 import sys
-from importlib.util import find_spec, module_from_spec
+import zlib
+from importlib import import_module
+from importlib.util import MAGIC_NUMBER, find_spec, module_from_spec, source_hash, spec_from_loader
 
 from workers import DurableObject
 
@@ -47,10 +53,53 @@ def _run_in_parts(source, filename, namespace):
         raise error
 
 
+class CompiledModules:
+    """Import hook for the modules in compiled_modules.py."""
+
+    def __init__(self, modules):
+        self.modules = modules  # {name: code object}
+
+    def find_spec(self, name, path=None, target=None):
+        return spec_from_loader(name, self, origin=f"{name}.py") if name in self.modules else None
+
+    def create_module(self, spec):
+        return None
+
+    def exec_module(self, module):
+        exec(self.modules[module.__name__], module.__dict__)
+
+
+def _compiled_modules():
+    """The modules compiled before the deploy, or {} unless they fit this Python and our source."""
+    try:
+        import compiled_modules as saved
+        if saved.MAGIC != MAGIC_NUMBER:
+            return {}
+        for name, expected in saved.HASHES.items():
+            source = find_spec(name).loader.get_source(name)
+            if source_hash(source.encode("utf-8")) != expected:
+                return {}
+        return marshal.loads(zlib.decompress(base64.b64decode(saved.DATA)))
+    except Exception as exc:
+        print(f"compiled_modules not used: {type(exc).__name__}: {exc}")
+        return {}
+
+
 def load_worker():
-    """Like import_module("worker"), with a much lower memory peak."""
+    """Like import_module("worker"), but without compiling it when possible."""
     module = sys.modules.get("worker")
-    if module is None:
+    if module is not None:
+        return module
+    compiled = _compiled_modules()
+    if "worker" in compiled:
+        hook = CompiledModules(compiled)
+        sys.meta_path.insert(0, hook)
+        try:
+            module = import_module("worker")
+        except BaseException:
+            sys.meta_path.remove(hook)  # so that the next request can try again
+            raise
+    else:
         spec = find_spec("worker")
         module = module_from_spec(spec)
         sys.modules["worker"] = module

@@ -42,9 +42,6 @@ Static HTML pages (public/) are served via Workers Sites (KV binding).
 
 import asyncio
 import base64
-from email.parser import BytesParser
-from email.policy import default as _email_default_policy
-import html as _html
 import datetime
 import hashlib
 import heapq
@@ -202,14 +199,32 @@ def _derive_key(secret: str) -> bytes:
     return hashlib.sha256(secret.encode("utf-8")).digest()
 
 
-def _derive_aes_key_bytes(secret: str) -> bytes:
+async def _pbkdf2(digest: str, secret: bytes, salt: bytes, iterations: int) -> bytes:
+    """PBKDF2-HMAC with the platform's own crypto: in Python it takes about 20 times longer,
+    far more than Cloudflare's Free plan allows one request."""
+    if iterations <= 100_000:  # Cloudflare refuses more
+        try:
+            key = await js.crypto.subtle.importKey(
+                "raw", to_js(secret, create_pyproxies=False), "PBKDF2", False, to_js(["deriveBits"]))
+            algo = to_js({
+                "name": "PBKDF2", "hash": {"sha256": "SHA-256", "sha1": "SHA-1"}[digest],
+                "salt": salt, "iterations": iterations,
+            }, dict_converter=js.Object.fromEntries)
+            bits = await js.crypto.subtle.deriveBits(algo, key, hashlib.new(digest).digest_size * 8)
+            return bytes(js.Uint8Array.new(bits))
+        except Exception as exc:
+            print(json.dumps({"level": "warn", "where": "_pbkdf2", "error": str(exc)}))
+    return hashlib.pbkdf2_hmac(digest, secret, salt, iterations)
+
+
+async def _derive_aes_key_bytes(secret: str) -> bytes:
     """Derive a 32-byte AES-256 key via PBKDF2-SHA256 with a fixed domain salt.
 
     Note: 100k iterations are intentional for key hardening. For high-throughput
     paths, callers can cache the derived key bytes for the duration of a request.
     """
     salt = hashlib.sha256(b"aol-edu-aes-salt-v1" + secret.encode()).digest()
-    return hashlib.pbkdf2_hmac("sha256", secret.encode("utf-8"), salt, 100_000)
+    return await _pbkdf2("sha256", secret.encode("utf-8"), salt, 100_000)
 
 
 async def _import_aes_key(key_bytes: bytes) -> object:
@@ -225,7 +240,7 @@ async def _get_aes_crypto_key(secret: str) -> object:
     cached = _AES_CRYPTO_KEY_CACHE.get(secret)
     if cached is not None:
         return cached
-    key_bytes = _derive_aes_key_bytes(secret)
+    key_bytes = await _derive_aes_key_bytes(secret)
     crypto_key = await _import_aes_key(key_bytes)
     _AES_CRYPTO_KEY_CACHE[secret] = crypto_key
     return crypto_key
@@ -389,20 +404,20 @@ def _user_salt(username: str) -> bytes:
     return hashlib.sha256(_PEPPER + username.encode("utf-8")).digest()
 
 
-def hash_password(password: str, username: str) -> str:
+async def make_password_hash(password: str, username: str) -> str:
     """PBKDF2-SHA256 with a random salt: pbkdf2_sha256$iterations$salt$hash.
 
     ``username`` is unused; it is kept so existing callers don't change.
     """
     salt = secrets.token_hex(16)
-    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), _PBKDF2_IT)
+    dk = await _pbkdf2("sha256", password.encode("utf-8"), salt.encode("utf-8"), _PBKDF2_IT)
     encoded = base64.b64encode(dk).decode("ascii")
     return f"pbkdf2_sha256${_PBKDF2_IT}${salt}${encoded}"
 
 
-def _legacy_hash_password(password: str, username: str) -> str:
+async def _legacy_hash_password(password: str, username: str) -> str:
     """Old format: Base64 PBKDF2-SHA256 with salt derived from username + pepper."""
-    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), _user_salt(username), _PBKDF2_IT)
+    dk = await _pbkdf2("sha256", password.encode("utf-8"), _user_salt(username), _PBKDF2_IT)
     return base64.b64encode(dk).decode("ascii")
 
 
@@ -411,15 +426,15 @@ def is_legacy_password_hash(stored: str) -> bool:
     return bool(stored) and "$" not in stored
 
 
-def verify_password(password: str, stored: str, username: str) -> bool:
-    if _verify_django_password(password, stored):
+async def check_password(password: str, stored: str, username: str) -> bool:
+    if await _verify_django_password(password, stored):
         return True
     if not is_legacy_password_hash(stored):
         return False
-    return _hmac.compare_digest(_legacy_hash_password(password, username), stored)
+    return _hmac.compare_digest(await _legacy_hash_password(password, username), stored)
 
 
-def _verify_django_password(password: str, stored: str) -> bool:
+async def _verify_django_password(password: str, stored: str) -> bool:
     """Verify legacy Django PBKDF2 password hashes preserved during migration."""
     if not stored or "$" not in stored:
         return False
@@ -432,7 +447,7 @@ def _verify_django_password(password: str, stored: str) -> bool:
         else:
             return False
         iterations = int(iterations_raw)
-        dk = hashlib.pbkdf2_hmac(
+        dk = await _pbkdf2(
             digest, password.encode("utf-8"), salt.encode("utf-8"), iterations
         )
         calculated = base64.b64encode(dk).decode("ascii").strip()
@@ -2236,7 +2251,7 @@ async def seed_db(env, enc_key: str):
                 await encrypt_aes(display,  enc_key),
                 await encrypt_aes(uname,    enc_key),
                 await encrypt_aes(email,    enc_key),
-                hash_password(pw, uname),
+                await make_password_hash(pw, uname),
                 await encrypt_aes(role,     enc_key),
                 1,
             ).run()
@@ -2473,7 +2488,7 @@ async def api_register(req, env):
             await encrypt_aes(name,     enc),
             await encrypt_aes(username, enc),
             await encrypt_aes(email,    enc),
-            hash_password(password, username),
+            await make_password_hash(password, username),
             await encrypt_aes(role, enc),
             0,
         ).run()
@@ -2566,7 +2581,7 @@ async def api_login(req, env):
     if not stored_username or stored_username == "[decryption error]":
         return err("Invalid username or password", 401)
 
-    if not verify_password(password, password_hash, stored_username):
+    if not await check_password(password, password_hash, stored_username):
         return err("Invalid username or password", 401)
 
     if not row.email_verified:
@@ -2581,7 +2596,7 @@ async def api_login(req, env):
 
     if is_legacy_password_hash(password_hash):
         try:
-            new_hash = hash_password(password, stored_username)
+            new_hash = await make_password_hash(password, stored_username)
             await env.DB.prepare("UPDATE users SET password_hash=? WHERE id=? AND password_hash=?").bind(
                 new_hash, user_id, password_hash
             ).run()
@@ -2880,7 +2895,7 @@ async def api_google_oauth_callback(req, env):
             ).bind(uid, blind_index(username, enc), email_hash,
                 await encrypt_aes((claims.get("name") or username)[:160], enc),
                 await encrypt_aes(username, enc), await encrypt_aes(email, enc),
-                hash_password(_base64url_encode(os.urandom(48)), username), await encrypt_aes("member", enc),
+                await make_password_hash(_base64url_encode(os.urandom(48)), username), await encrypt_aes("member", enc),
                 sub_hash, await encrypt_aes(claims["sub"], enc)).run()
             try:
                 await _ensure_user_profile(env, uid, enc, referred_by_user_id)
@@ -3151,7 +3166,7 @@ async def api_reset_password(req, env):
     if password_error:
         return err(password_error)
 
-    new_hash = hash_password(new_password, username)
+    new_hash = await make_password_hash(new_password, username)
 
     try:
         await env.DB.prepare(
@@ -4512,7 +4527,7 @@ async def api_activity_waitlist(activity_ref, req, env):
     ).bind(act.id, act.host_id).all()
 
     enc = env.ENCRYPTION_KEY
-    key = await _import_aes_key(_derive_aes_key_bytes(enc))
+    key = await _get_aes_crypto_key(enc)
     learners = []
     total = 0
     for row in rows.results or []:
@@ -4534,7 +4549,7 @@ async def api_open_activity(activity_ref, req, env):
         return err("This class is no longer in the waiting room", 409)
 
     try:
-        key = await _import_aes_key(_derive_aes_key_bytes(env.ENCRYPTION_KEY))
+        key = await _get_aes_crypto_key(env.ENCRYPTION_KEY)
         publish = env.DB.prepare(
             "UPDATE activities SET status='published' WHERE id=? AND host_id=? AND status='waitlist'"
         ).bind(act.id, act.host_id)
@@ -5020,7 +5035,7 @@ async def api_change_password(req, env):
     if new_password == current_password:
         return err("New password must be different from your current password")
 
-    if not verify_password(current_password, row.password_hash, username):
+    if not await check_password(current_password, row.password_hash, username):
         return err("Current password is incorrect", 400)
 
     # Per-account cooldown so the inbox can't be flooded with confirmation emails.
@@ -5053,7 +5068,7 @@ async def api_change_password(req, env):
             " (id,user_id,token_hash,new_password_hash,expires_at) VALUES (?,?,?,?,?)"
         ).bind(
             new_id(), user["id"], token_hash,
-            hash_password(new_password, username), expires_at,
+            await make_password_hash(new_password, username), expires_at,
         ).run()
     except Exception as exc:
         await capture_exception(exc, req, env, "api_change_password.store_request")
@@ -8114,7 +8129,7 @@ _SITEMAP_STATIC_PAGES = (
 
 
 def _xml_escape(value: Any) -> str:
-    return _html.escape(str(value or ""), quote=True).replace("&#x27;", "&apos;")
+    return _escape_text(str(value or ""), quote=True).replace("&#x27;", "&apos;")
 
 
 def _sitemap_lastmod(raw_value: Any, fallback_date: str) -> str:
@@ -8359,6 +8374,12 @@ async def render_404(req, env, requested_path: str = ""):
         status=404,
         headers={"Content-Type": "text/html; charset=utf-8", "Cache-Control": "public, max-age=60, s-maxage=300", **_CORS},
     )
+
+
+def _escape_text(text: str, quote: bool = True) -> str:
+    """Same as html.escape. Loading the html module would make every cold start slower."""
+    text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return text.replace('"', "&quot;").replace("'", "&#x27;") if quote else text
 
 
 def _html_escape(value: Any) -> str:
@@ -9442,7 +9463,7 @@ async def _legacy_ensure_user_exists(env, enc: str, user_id: str, label: str = "
         await encrypt_aes(label, enc),
         await encrypt_aes(username, enc),
         await encrypt_aes(email, enc),
-        hash_password(str(uuid.uuid4()), username),
+        await make_password_hash(str(uuid.uuid4()), username),
         await encrypt_aes("host", enc),
         1,
     ).run()
@@ -10801,7 +10822,7 @@ def _render_activity_social_meta_html(req, payload: Optional[Dict[str, Any]]) ->
     meta = _activity_social_details(req, payload)
 
     def esc(v: Any) -> str:
-        return _escape_template_braces(_html.escape(str(v or ""), quote=True))
+        return _escape_template_braces(_escape_text(str(v or ""), quote=True))
 
     tags = [
         f'<link rel="canonical" href="{esc(meta["canonical_url"])}" />',
@@ -10869,7 +10890,7 @@ def _build_activity_og_svg(req, payload: Dict[str, Any]) -> str:
     meta = _activity_social_details(req, payload)
 
     def svg_esc(v: Any) -> str:
-        return _html.escape(str(v or ""), quote=True)
+        return _escape_text(str(v or ""), quote=True)
 
     font_display = "'Barlow Condensed', 'Arial Narrow', Impact, 'Arial Black', sans-serif"
     font_body = "Inter, system-ui, -apple-system, 'Segoe UI', Arial, sans-serif"
@@ -15716,6 +15737,10 @@ async def _parse_multipart_material(req):
                 raw_bytes = raw_text.encode("latin-1") if isinstance(raw_text, str) else bytes(raw_text or b"")
 
     header_bytes = f"Content-Type: {ct_header}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8")
+    # Imported here because loading them takes longer than starting the rest of the site.
+    from email.parser import BytesParser
+    from email.policy import default as _email_default_policy
+
     msg = BytesParser(policy=_email_default_policy).parsebytes(header_bytes + raw_bytes)
     if not msg.is_multipart():
         raise ValueError("Invalid multipart payload")
@@ -17394,9 +17419,9 @@ async def api_submit_feedback(request, env):
     admin_email = (getattr(env, "ADMIN_EMAIL", "") or getattr(env, "EMAIL_FROM", "") or "").strip()
     if admin_email:
         subject = f"[Alpha One Labs] New Feedback from {name}"
-        safe_name = _html.escape(name)
-        safe_email = _html.escape(email)
-        safe_description = _html.escape(description)
+        safe_name = _escape_text(name)
+        safe_email = _escape_text(email)
+        safe_description = _escape_text(description)
         html = f"""
         <h2 style="color:#7a6418">New Feedback Received</h2>
         <table style="border-collapse:collapse;width:100%;max-width:600px">
@@ -17720,7 +17745,7 @@ async def api_list_notifications(req, env):
         ).bind(user["id"], limit, offset).all()
 
     enc = env.ENCRYPTION_KEY
-    key_bytes = _derive_aes_key_bytes(enc)
+    key_bytes = await _derive_aes_key_bytes(enc)
     crypto_key = await _import_aes_key(key_bytes)
     notifications = []
     for r in rows.results or []:

@@ -41,18 +41,18 @@ class TestDeriveKey:
 # ---------------------------------------------------------------------------
 
 class TestDeriveAesKeyBytes:
-    def test_returns_32_bytes(self):
-        assert len(worker._derive_aes_key_bytes("secret")) == 32
+    async def test_returns_32_bytes(self):
+        assert len(await worker._derive_aes_key_bytes("secret")) == 32
 
-    def test_deterministic(self):
-        assert worker._derive_aes_key_bytes("hello") == worker._derive_aes_key_bytes("hello")
+    async def test_deterministic(self):
+        assert await worker._derive_aes_key_bytes("hello") == await worker._derive_aes_key_bytes("hello")
 
-    def test_different_from_derive_key(self):
+    async def test_different_from_derive_key(self):
         # Uses PBKDF2 not SHA-256 directly
-        assert worker._derive_aes_key_bytes("same") != worker._derive_key("same")
+        assert await worker._derive_aes_key_bytes("same") != worker._derive_key("same")
 
-    def test_different_secrets_differ(self):
-        assert worker._derive_aes_key_bytes("a") != worker._derive_aes_key_bytes("b")
+    async def test_different_secrets_differ(self):
+        assert await worker._derive_aes_key_bytes("a") != await worker._derive_aes_key_bytes("b")
 
 
 # ---------------------------------------------------------------------------
