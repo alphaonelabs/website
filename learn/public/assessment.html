@@ -1,0 +1,185 @@
+{% extends "base.html" %}
+{% block title %}Assessment - Alpha One Labs{% endblock %}
+{% block meta_description %}Take a quiz or submit an assignment for a course.{% endblock %}
+{% block body_class %}min-h-screen flex flex-col bg-white text-gray-900 dark:bg-black dark:text-gray-100{% endblock %}
+{% block content %}
+<main class="flex-1 w-full">
+  <div class="max-w-3xl mx-auto px-4 md:px-6 py-10">
+    <a id="back-link" href="/dashboard" class="inline-flex items-center text-sm font-semibold text-teal-700 dark:text-teal-300 hover:underline mb-6"><i class="fas fa-arrow-left mr-2"></i>Back to assessments</a>
+    <h1 id="title" class="text-3xl font-extrabold mb-1">Assessment</h1>
+    <p id="facts" class="text-sm text-gray-500 dark:text-gray-400 mb-4">Loading…</p>
+    <div id="page-error" class="hidden mb-6 p-4 rounded-lg border border-red-200 bg-red-50 text-red-700 text-sm dark:border-red-800 dark:bg-red-900/30 dark:text-red-300" role="alert"></div>
+    <div id="message" class="hidden mb-6 p-4 rounded-lg border border-teal-200 bg-teal-50 text-teal-800 text-sm dark:border-teal-800 dark:bg-teal-900/30 dark:text-teal-200" role="status" aria-live="polite"></div>
+    <p id="description" class="whitespace-pre-wrap mb-4"></p>
+    <ul id="resources" class="mb-6 space-y-1.5"></ul>
+    <div id="work"></div>
+    <section id="history"></section>
+  </div>
+</main>
+<script>
+(function () {
+  const token = localStorage.getItem('edu_token');
+  const id = new URLSearchParams(location.search).get('id');
+  const $ = function (name) { return document.getElementById(name); };
+  const INPUT = 'w-full rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-900 px-3 py-2 text-sm';
+  const CARD = 'rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-5';
+  const base = '/api/assessments/' + encodeURIComponent(id || '');
+  let item = null, questions = [];
+
+  function esc(v) {
+    return String(v === undefined || v === null ? '' : v)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+  function showError(msg) { $('page-error').textContent = msg; $('page-error').classList.remove('hidden'); }
+  function showMessage(msg) { $('message').textContent = msg; $('message').classList.remove('hidden'); }
+  function when(s) {
+    const d = s ? new Date(String(s).replace(' ', 'T') + 'Z') : null;
+    return d && !isNaN(d) ? d.toLocaleString() : (s || '');
+  }
+
+  async function api(path, opts) {
+    opts = opts || {};
+    const headers = { Authorization: 'Bearer ' + token };
+    if (opts.body) headers['Content-Type'] = 'application/json';
+    const res = await fetch(path, Object.assign({}, opts, { headers: headers }));
+    let body = {};
+    try { body = await res.json(); } catch (e) { /* no json */ }
+    if (!res.ok) throw new Error(body.error || 'Request failed (' + res.status + ')');
+    return body;
+  }
+
+  async function download(path, name) {
+    const res = await fetch(path, { headers: { Authorization: 'Bearer ' + token } });
+    if (!res.ok) throw new Error('Download failed');
+    const url = URL.createObjectURL(await res.blob());
+    const link = document.createElement('a');
+    link.href = url; link.download = name;
+    document.body.appendChild(link); link.click(); link.remove();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+  }
+
+  function readAsDataUrl(file) {
+    return new Promise(function (resolve, reject) {
+      const r = new FileReader();
+      r.onload = function () { resolve(String(r.result)); };
+      r.onerror = function () { reject(new Error('Could not read the file')); };
+      r.readAsDataURL(file);
+    });
+  }
+
+  function fileButton(path, name) {
+    return '<button type="button" data-path="' + esc(path) + '" data-name="' + esc(name) + '" class="text-sm text-teal-700 dark:text-teal-300 hover:underline text-left"><i class="fas fa-download mr-1.5"></i>' + esc(name) + '</button>';
+  }
+
+  function questionHtml(q, n) {
+    let options = (q.options || []).map(function (o) { return o && typeof o === 'object' ? o.text : o; });
+    if (!options.length && q.question_type === 'true_false') options = ['True', 'False'];
+    const field = options.length
+      ? options.map(function (o) {
+          return '<label class="flex items-center gap-2 text-sm py-1"><input type="radio" name="q-' + n + '" value="' + esc(o) + '">' + esc(o) + '</label>';
+        }).join('')
+      : '<input type="text" name="q-' + n + '" maxlength="1000" aria-label="Your answer" class="' + INPUT + '">';
+    return '<fieldset class="' + CARD + '"><legend class="font-semibold px-1">Question ' + (n + 1) + '</legend><p class="mb-2 whitespace-pre-wrap">' + esc(q.prompt) + '</p>' + field + '</fieldset>';
+  }
+
+  function formHtml() {
+    const fields = item.kind === 'quiz'
+      ? questions.map(questionHtml).join('')
+      : '<div class="' + CARD + ' space-y-4">' +
+          '<div><label class="block text-sm font-medium mb-1" for="file">Your work (' + esc(item.allowed_file_types.join(', ')) + ', 8 MB at most)</label>' +
+          '<input id="file" type="file" accept="' + esc(item.allowed_file_types.map(function (t) { return '.' + t; }).join(',')) + '" class="text-sm"></div>' +
+          '<div><label class="block text-sm font-medium mb-1" for="notes">Notes for your instructor (optional)</label>' +
+          '<textarea id="notes" rows="3" maxlength="2000" class="' + INPUT + '"></textarea></div></div>';
+    return '<form id="form" class="space-y-4" novalidate>' + fields +
+      '<button type="submit" class="bg-teal-600 hover:bg-teal-700 text-white font-medium py-2 px-5 rounded disabled:opacity-60">Submit</button></form>';
+  }
+
+  function historyHtml(subs) {
+    if (!subs.length) return '';
+    return '<h2 class="text-lg font-bold mt-8 mb-3">Your submissions</h2><div class="space-y-3">' + subs.map(function (s) {
+      const result = s.status === 'graded'
+        ? (s.passed ? 'Passed' : 'Not passed') + ': ' + s.score + '/' + s.max_score + ' (' + s.percent + '%)'
+        : 'Waiting to be graded';
+      return '<article class="' + CARD + '"><p class="text-xs text-gray-500 dark:text-gray-400">Attempt ' + esc(s.attempt_no) + ' &middot; ' + esc(when(s.submitted_at)) + (s.is_late ? ' &middot; Late' : '') + '</p>' +
+        '<p class="font-semibold">' + esc(result) + '</p>' +
+        (s.feedback ? '<p class="text-sm mt-1 whitespace-pre-wrap">' + esc(s.feedback) + '</p>' : '') +
+        (s.has_file ? '<p class="mt-1">' + fileButton(base + '/submissions/' + encodeURIComponent(s.id) + '/file', s.file_name) + '</p>' : '') + '</article>';
+    }).join('') + '</div>';
+  }
+
+  async function load() {
+    item = (await api(base)).assessment;
+    const subs = (await api(base + '/submissions')).submissions || [];
+    $('title').textContent = item.title;
+    $('description').textContent = item.description || '';
+    $('back-link').href = '/assessments?activity=' + encodeURIComponent(item.activity_id);
+    const left = item.max_attempts ? Math.max(0, item.max_attempts - subs.length) : null;
+    $('facts').textContent = [
+      item.kind === 'quiz' ? 'Quiz' : 'Assignment', 'Pass mark ' + item.pass_mark + '%',
+      left === null ? 'Unlimited attempts' : left + ' of ' + item.max_attempts + ' attempts left',
+      item.due_at ? 'Due ' + when(item.due_at) : 'No deadline'
+    ].join(' · ');
+    $('resources').innerHTML = (item.resources || []).map(function (r) {
+      return '<li>' + fileButton(base + '/resources/' + encodeURIComponent(r.id), r.file_name) + '</li>';
+    }).join('');
+    $('history').innerHTML = historyHtml(subs);
+
+    let blocked = '';
+    if (subs.some(function (s) { return s.passed; })) blocked = 'You have passed this assessment.';
+    else if (subs.some(function (s) { return s.status === 'submitted'; })) blocked = 'Your submission is waiting to be graded.';
+    else if (left === 0) blocked = 'You have used all your attempts.';
+    if (blocked) { $('work').innerHTML = '<p class="' + CARD + '">' + esc(blocked) + '</p>'; return; }
+    if (item.kind === 'quiz') {
+      questions = (await api('/api/quizzes/' + encodeURIComponent(item.quiz_id))).quiz.questions || [];
+    }
+    $('work').innerHTML = formHtml();
+  }
+
+  async function collect() {
+    if (item.kind === 'quiz') {
+      const answers = {};
+      questions.forEach(function (q, n) {
+        const el = document.querySelector('input[type="text"][name="q-' + n + '"], input[name="q-' + n + '"]:checked');
+        answers[q.id] = el ? el.value.trim() : '';
+      });
+      const missing = Object.values(answers).filter(function (a) { return !a; }).length;
+      if (missing && !confirm(missing + ' unanswered. Submit anyway?')) return null;
+      return { answers: answers };
+    }
+    const file = $('file').files[0];
+    if (!file) throw new Error('Choose a file to submit.');
+    if (file.size > 8 * 1024 * 1024) throw new Error('File must be 8 MB or smaller');
+    return { file_name: file.name, file_data: await readAsDataUrl(file), notes: $('notes').value };
+  }
+
+  document.addEventListener('submit', async function (e) {
+    if (e.target.id !== 'form') return;
+    e.preventDefault();
+    $('page-error').classList.add('hidden');
+    const btn = e.target.querySelector('button[type="submit"]');
+    btn.disabled = true;
+    try {
+      const body = await collect();
+      if (!body) { btn.disabled = false; return; }
+      const d = (await api(base + '/submissions', { method: 'POST', body: JSON.stringify(body) })).data;
+      showMessage(d.status === 'graded'
+        ? (d.passed ? 'Passed' : 'Not passed') + ' with ' + d.percent + '%.'
+        : 'Submitted. Your instructor will grade it.');
+      await load();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch (err) { showError(err.message); btn.disabled = false; }
+  });
+
+  document.addEventListener('click', function (e) {
+    const btn = e.target.closest('[data-path]');
+    if (btn) download(btn.dataset.path, btn.dataset.name).catch(function (err) { showError(err.message); });
+  });
+
+  (async function () {
+    if (!token) { sessionStorage.setItem('post_login_redirect', '/assessment' + location.search); location.href = '/login'; return; }
+    if (!id) { showError('No assessment was specified.'); $('facts').textContent = ''; return; }
+    try { await load(); } catch (err) { showError(err.message); $('facts').textContent = ''; }
+  })();
+})();
+</script>
+{% endblock %}

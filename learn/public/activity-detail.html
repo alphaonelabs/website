@@ -1,8 +1,9 @@
 {% extends "base.html" %}
-{% block title %}Activity Details - Alpha One Labs{% endblock %}
-{% block meta_description %}Alpha One Labs activity details, sessions, creator, classroom, and checkout.{% endblock %}
+{% block title %}{% activity_meta field="title" %}{% endblock %}
+{% block meta_description %}{% activity_meta field="description" %}{% endblock %}
 {% block body_class %}min-h-screen flex flex-col bg-white text-gray-900 dark:bg-black dark:text-gray-100 overflow-x-hidden{% endblock %}
 {% block head %}
+{% activity_social_meta %}
 <style>
   .ad-page { color: var(--a1-text); }
   .ad-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 28px; }
@@ -85,13 +86,14 @@
           <div id="calendar-export-actions" class="p-4 border-t border-gray-300 dark:border-gray-700">
             <p class="a1s-eyebrow mb-3">Sync &amp; export</p>
             <div class="flex flex-col sm:flex-row gap-2">
-              <a id="btn-export-ics" href="#" download class="a1-btn a1-btn--sm flex-1">
+              <a id="btn-export-ics" href="#" download class="aria-disabled:opacity-50 a1-btn a1-btn--sm flex-1">
                 <i class="fas fa-file-arrow-down" aria-hidden="true"></i>Export .ics
               </a>
               <a id="btn-google-calendar" href="#" target="_blank" rel="noopener noreferrer" class="a1-btn a1-btn--sm flex-1">
                 <i class="fab fa-google" aria-hidden="true"></i>Google Calendar
               </a>
             </div>
+            <p id="export-ics-error" role="alert" class="hidden mt-3 text-sm text-red-600 dark:text-red-400"></p>
           </div>
         </div>
       </aside>
@@ -417,6 +419,31 @@
     return `https://calendar.google.com/calendar/render?${params.toString()}`;
   }
 
+  async function downloadActivityIcs(button, url, slug) {
+    if (button.getAttribute('aria-disabled') === 'true') return;
+    const error = document.getElementById('export-ics-error');
+    button.setAttribute('aria-disabled', 'true');
+    error.classList.add('hidden');
+    error.textContent = '';
+    try {
+      const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` }, cache: 'no-store' });
+      if (!res.ok) throw new Error('Export failed');
+      const objectUrl = URL.createObjectURL(await res.blob());
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = `activity-${slug}.ics`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    } catch (_error) {
+      error.textContent = 'Could not export the calendar. Please try again.';
+      error.classList.remove('hidden');
+    } finally {
+      button.removeAttribute('aria-disabled');
+    }
+  }
+
   function renderSessions(data) {
     const sessCard = document.getElementById('sessions-card');
     const ul = document.getElementById('sessions-list');
@@ -427,17 +454,25 @@
     }
     sessCard.classList.remove('hidden');
 
-    const icsUrl = `/api/activities/${encodeURIComponent(data.slug || data.id)}/calendar.ics` + (token ? `?token=${encodeURIComponent(token)}` : '');
+    const activityRef = data.activity.slug || data.activity.id;
+    const icsUrl = `/api/activities/${encodeURIComponent(activityRef)}/calendar.ics`;
     const icsBtn = document.getElementById('btn-export-ics');
     if (icsBtn) {
       icsBtn.href = icsUrl;
+      // A plain link cannot send the login header that unlocks session details.
+      icsBtn.onclick = token ? (event) => {
+        event.preventDefault();
+        downloadActivityIcs(icsBtn, icsUrl, activityRef);
+      } : null;
     }
 
     const firstSession = data.sessions[0];
+    const { title, description } = data.activity;
+    const activityUrl = `${window.location.origin}/activity/${encodeURIComponent(activityRef)}`;
     const gcalBtn = document.getElementById('btn-google-calendar');
     if (gcalBtn && firstSession) {
-      const gcalTitle = `${data.title || 'Activity'} - ${firstSession.title || 'Session'}`;
-      const gcalDetails = `${data.description ? data.description.slice(0, 300) : ''}\n\nView on Alpha One Labs: ${window.location.origin}/activity/${encodeURIComponent(data.slug || data.id)}`;
+      const gcalTitle = `${title || 'Activity'} - ${firstSession.title || 'Session'}`;
+      const gcalDetails = `${description ? description.slice(0, 300) : ''}\n\nView on Alpha One Labs: ${activityUrl}`;
       const gcalLoc = firstSession.location || 'Alpha One Labs';
       gcalBtn.href = formatGoogleCalendarUrl(gcalTitle, firstSession.start_time, firstSession.end_time, gcalDetails, gcalLoc);
     }
@@ -445,10 +480,10 @@
     ul.innerHTML = data.sessions.map(s => {
       const locked = !data.is_enrolled && !data.is_host;
       const sessionGcalUrl = s.start_time ? formatGoogleCalendarUrl(
-        `${data.title || 'Activity'} - ${s.title || 'Session'}`,
+        `${title || 'Activity'} - ${s.title || 'Session'}`,
         s.start_time,
         s.end_time,
-        `${s.description || (data.description ? data.description.slice(0, 200) : '')}\n\n${window.location.origin}/activity/${encodeURIComponent(data.slug || data.id)}`,
+        `${s.description || (description ? description.slice(0, 200) : '')}\n\n${activityUrl}`,
         locked ? '' : (s.location || '')
       ) : '';
 
