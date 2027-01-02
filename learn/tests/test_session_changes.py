@@ -402,3 +402,50 @@ def test_failed_save_reopens_a_dialog_closed_with_escape():
     save = page.split("async function saveSession(", 1)[1].split("} finally {", 1)[0]
     on_error = save.split("} catch (err) {", 1)[1]
     assert "if (!dialog.open) dialog.showModal();" in on_error.split("showDialogError(", 1)[0]
+
+
+async def test_retry_schedule_is_separate_from_daily_work(db, monkeypatch):
+    from types import SimpleNamespace
+
+    env = make_env(db=db)
+    retry = AsyncMock()
+    reminders = AsyncMock(return_value={"sent": 0})
+    cleanup = AsyncMock()
+    monkeypatch.setattr(worker, "_retry_session_jobs", retry)
+    monkeypatch.setattr(worker, "run_scheduled_reminders", reminders)
+    monkeypatch.setattr(worker, "_delete_pending_files", cleanup)
+    await worker.on_scheduled(SimpleNamespace(cron="*/5 * * * *"), env, None)
+    retry.assert_awaited_once_with(env)
+    reminders.assert_not_awaited()
+    cleanup.assert_not_awaited()
+    await worker.on_scheduled(SimpleNamespace(cron="0 13 * * *"), env, None)
+    retry.assert_awaited_once_with(env)
+    reminders.assert_awaited_once_with(env)
+    cleanup.assert_awaited_once_with(env, 200)
+
+
+async def test_old_backlog_gets_an_attempt_before_expiry(db, emails, monkeypatch):
+    _add_learner(db, "learner")
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "_deliver_session_job", AsyncMock())
+        assert (await _cancel(db)).status == 200
+    payload = db.con.execute("SELECT payload FROM session_notification_jobs").fetchone()[0]
+    for i in range(20):
+        db.insert("session_notification_jobs", id=str(i), payload=payload)
+    db.con.execute("UPDATE session_notification_jobs SET created_at=datetime('now','-8 days')")
+    env = make_env(db=db)
+    await worker._retry_session_jobs(env)
+    assert len(emails) == 20
+    await worker._retry_session_jobs(env)
+    assert len(emails) == 21
+
+
+async def test_large_activity_batches_notifications_and_delivery_records(db, emails, monkeypatch):
+    for i in range(53):
+        _add_learner(db, f"user-{i}")
+    batch = AsyncMock(wraps=db.batch)
+    monkeypatch.setattr(db, "batch", batch)
+    assert (await _cancel(db)).status == 200
+    assert len(emails) == len(_notes(db)) == 53
+    # Skip the initial transaction that cancels the session and queues the job.
+    assert [len(call.args[0]) for call in batch.await_args_list[1:]] == [50, 3, 10, 10, 10, 10, 10, 3]

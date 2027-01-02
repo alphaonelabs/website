@@ -5497,12 +5497,13 @@ async def _save_session_change(env, update, session_id: str, reset_reminders: bo
     return True
 
 
-async def _deliver_session_job(env, job_id):
-    """Lease a job. Failed attempts become eligible again on the next cron run."""
+async def _deliver_session_job(env, job_id, *, retry=False):
+    """Lease a job and allow another attempt after 15 minutes on failure."""
+    job = None
     try:
         job = await env.DB.prepare(
             "UPDATE session_notification_jobs SET available_at=datetime('now','+15 minutes')"
-            " WHERE id=? AND available_at<=datetime('now') RETURNING payload"
+            " WHERE id=? AND available_at<=datetime('now') RETURNING payload,available_at"
         ).bind(job_id).first()
         if not job:
             return
@@ -5523,19 +5524,21 @@ async def _deliver_session_job(env, job_id):
         await env.DB.prepare("DELETE FROM session_notification_jobs WHERE id=?").bind(job_id).run()
     except Exception as exc:
         print(json.dumps({"where": "_deliver_session_job", "error": type(exc).__name__}))
+        # Expire only after a failed retry, never while queued or leased by another worker.
+        if retry and job:
+            await env.DB.prepare(
+                "DELETE FROM session_notification_jobs WHERE id=? AND available_at=?"
+                " AND created_at<datetime('now','-7 days')"
+            ).bind(job_id, job.available_at).run()
 
 
 async def _retry_session_jobs(env):
-    # Give up after a week, so an address that always fails is not retried for ever.
-    await env.DB.prepare(
-        "DELETE FROM session_notification_jobs WHERE created_at<datetime('now','-7 days')"
-    ).run()
     jobs = await env.DB.prepare(
         "SELECT id FROM session_notification_jobs WHERE available_at<=datetime('now')"
         " ORDER BY available_at LIMIT 20"
     ).all()
     for job in jobs.results or []:
-        await _deliver_session_job(env, job.id)
+        await _deliver_session_job(env, job.id, retry=True)
 
 
 def _session_event_payload(session, env, req) -> dict:
@@ -17954,13 +17957,16 @@ async def _notify_session_learners(env, p: dict, type_: str, title: str, message
     ).bind(p["activity_id"], p["host_id"], job_id).all()
     learners = list(rows.results or [])
     enc = env.ENCRYPTION_KEY
-    for learner in learners:
-        # A stable ID makes the in-app write idempotent if email needs retrying.
-        await env.DB.prepare(
-            "INSERT INTO notifications (id,user_id,type,title,message,related_id)"
-            " VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING"
-        ).bind(f"{job_id}:{learner.user_id}", learner.user_id, type_, await encrypt_aes(title, enc),
-               await encrypt_aes(message[:1].upper() + message[1:], enc), p["session_id"]).run()
+    # Stable IDs make each batch safe to replay after a partial failure.
+    for i in range(0, len(learners), 50):
+        statements = []
+        for learner in learners[i:i + 50]:
+            statements.append(env.DB.prepare(
+                "INSERT INTO notifications (id,user_id,type,title,message,related_id)"
+                " VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING"
+            ).bind(f"{job_id}:{learner.user_id}", learner.user_id, type_, await encrypt_aes(title, enc),
+                   await encrypt_aes(message[:1].upper() + message[1:], enc), p["session_id"]))
+        await env.DB.batch(statements)
 
     link = p["frontend_url"] + "/activity/" + quote(str(p["activity_ref"]), safe="")
 
@@ -17980,20 +17986,22 @@ async def _notify_session_learners(env, p: dict, type_: str, title: str, message
         if not await _send_email(email, subject, html, env):
             raise RuntimeError("Email delivery failed")
 
-    async def deliver(learner):
-        await send(learner)
-        await env.DB.prepare(
-            "INSERT OR IGNORE INTO session_notification_deliveries (job_id,user_id) VALUES (?,?)"
-        ).bind(job_id, learner.user_id).run()
-
     failed = False
     for i in range(0, len(learners), _SESSION_EMAIL_GROUP_SIZE):
         group = learners[i:i + _SESSION_EMAIL_GROUP_SIZE]
-        for result in await asyncio.gather(*(deliver(row) for row in group), return_exceptions=True):
-            if isinstance(result, Exception):
+        results = await asyncio.gather(*(send(row) for row in group), return_exceptions=True)
+        delivered = []
+        for learner, result in zip(group, results):
+            if isinstance(result, BaseException):
                 failed = True
                 print(json.dumps({"level": "error", "where": "_notify_session_learners.email",
                                   "error": type(result).__name__}))
+            else:
+                delivered.append(env.DB.prepare(
+                    "INSERT OR IGNORE INTO session_notification_deliveries (job_id,user_id) VALUES (?,?)"
+                ).bind(job_id, learner.user_id))
+        if delivered:
+            await env.DB.batch(delivered)
     if failed:
         raise RuntimeError("Incomplete session notifications")
 
@@ -18381,8 +18389,10 @@ async def run_scheduled_reminders(env):
 async def on_scheduled(event, env, ctx):
     try:
         init_sentry(env)
+        if event.cron == "*/5 * * * *":
+            await _retry_session_jobs(env)
+            return
         result = await run_scheduled_reminders(env)
-        await _retry_session_jobs(env)
         print(json.dumps({"level": "info", "where": "on_scheduled", "result": result}))
         await _delete_pending_files(env, 200)
     except Exception as exc:
