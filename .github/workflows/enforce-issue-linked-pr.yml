@@ -74,6 +74,18 @@ jobs:
               return;
             }
 
+            // The reminder is posted once and removed when an open issue is linked
+            const heading = '🚨 Missing Open Issue Link';
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner: repo.owner,
+              repo: repo.repo,
+              issue_number: prNumber,
+              per_page: 100,
+            });
+            const previousComment = comments.find(comment =>
+              comment.user?.login === 'github-actions[bot]' && comment.body.includes(heading)
+            );
+
             // Check linked issues in the Development section using GraphQL
             try {
               const query = `
@@ -109,67 +121,57 @@ jobs:
                   for (const issue of openIssues) {
                     console.log(`- #${issue.number}: ${issue.title}`);
                   }
+                  if (previousComment) {
+                    await github.rest.issues.deleteComment({
+                      owner: repo.owner,
+                      repo: repo.repo,
+                      comment_id: previousComment.id,
+                    });
+                    console.log(`Removed the missing link reminder from PR #${prNumber}`);
+                  }
                   return;
                 } else {
-                  console.log(`All linked issues are closed. PRs must link to an open issue.`);
+                  console.log(`All linked issues are closed. PRs should link to an open issue.`);
                 }
               } else {
                 console.log(`No issues linked via the Development section`);
               }
             } catch (error) {
-              // A failed lookup doesn't mean there's no linked issue, so don't close the PR.
-              core.warning(`Could not check linked issues for PR #${prNumber}: ${error.message}`);
+              // A failed lookup doesn't mean there's no linked issue, so don't remind anyone.
+              core.warning(`Could not check or update the issue link reminder for PR #${prNumber}: ${error.message}`);
               return;
             }
 
-            // If no valid open issues are linked via Development section, comment and close
-            const { data: comments } = await github.rest.issues.listComments({
-              owner: repo.owner,
-              repo: repo.repo,
-              issue_number: prNumber,
-            });
-
-            const botUserName = 'github-actions[bot]';
-            const previousComment = comments.find(comment =>
-              comment.user.login === botUserName &&
-              comment.body.includes('🚨 Missing Open Issue Link')
-            );
+            // No open issue is linked: remind the author, but leave the PR open
+            const message = [
+              `## ${heading}`,
+              '',
+              `Hi @${pr.user.login}! This pull request isn't linked to an **open issue** yet.`,
+              '',
+              '**How to fix this:** add a line like `Fixes #123` to the description, using the number of the open issue this PR solves. If there is no issue yet, please open one first.',
+              '',
+              'Your PR stays open. This reminder is removed the next time you push after linking an issue.',
+              '',
+              'Thank you!',
+            ].join('\n');
 
             if (!previousComment) {
-              const message = `
-              ## 🚨 Missing Open Issue Link
-
-              This pull request does not reference any **open GitHub issue via the Development section**.
-
-              PRs must be linked to an open issue using GitHub’s "Development" section (on the right sidebar).
-
-              **How to fix this:**
-              - Go to the PR page.
-              - Use the "Link issue" option in the Development section.
-              - Select an appropriate open issue.
-
-              This PR will be automatically closed. You can reopen it after linking an open issue.
-
-              Thank you!
-              `;
-
               await github.rest.issues.createComment({
                 owner: repo.owner,
                 repo: repo.repo,
                 issue_number: prNumber,
-                body: message
+                body: message,
               });
-
-              console.log(`Commented on PR #${prNumber} about missing Development section link`);
+              console.log(`Reminded PR #${prNumber} about the missing issue link`);
+            } else if (previousComment.body !== message) {
+              // Older reminders said the PR would be closed
+              await github.rest.issues.updateComment({
+                owner: repo.owner,
+                repo: repo.repo,
+                comment_id: previousComment.id,
+                body: message,
+              });
+              console.log(`Updated the missing link reminder on PR #${prNumber}`);
             } else {
-              console.log(`Already commented about missing link, skipping duplicate comment`);
+              console.log(`Already reminded PR #${prNumber}, skipping duplicate comment`);
             }
-
-            await github.rest.pulls.update({
-              owner: repo.owner,
-              repo: repo.repo,
-              pull_number: prNumber,
-              state: 'closed'
-            });
-
-            console.log(`Closed PR #${prNumber} due to missing Development section link`);
