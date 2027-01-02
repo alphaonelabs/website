@@ -5071,17 +5071,18 @@ async def api_delete_account(req, env):
             "UPDATE credentials SET user_id=NULL, certificate_id=NULL WHERE user_id=?"
         ).bind(uid)
         drop_enrollments = env.DB.prepare("DELETE FROM enrollments WHERE user_id=?").bind(uid)
+        revoke_feed = env.DB.prepare("DELETE FROM calendar_feed_tokens WHERE user_id=?").bind(uid)
 
         # 2. One transaction. Unlink and enrollment removal commit together with
         #    the anonymization; an issuance that races in later fails the
         #    enrollment guard in _insert_credential.
         try:
-            await env.DB.batch([unlink, drop_enrollments, anonymize])
+            await env.DB.batch([unlink, drop_enrollments, revoke_feed, anonymize])
         except Exception as batch_exc:
             # Only a deployment that never ran /api/init lacks the credentials table.
             if not (_is_no_such_table_error(batch_exc) and "credentials" in str(batch_exc)):
                 raise
-            await env.DB.batch([drop_enrollments, anonymize])
+            await env.DB.batch([drop_enrollments, revoke_feed, anonymize])
 
         # 3. Best-effort cleanup after the commit; failures are logged, never fatal.
         async def best_effort(sql: str, *args) -> None:
@@ -5110,7 +5111,6 @@ async def api_delete_account(req, env):
             "DELETE FROM activity_checkout_sessions WHERE user_id=?",
             "DELETE FROM feedback_messages WHERE user_id=?",
             "DELETE FROM user_profiles WHERE user_id=?",
-            "DELETE FROM calendar_feed_tokens WHERE user_id=?",
             "UPDATE activities SET status='archived' WHERE host_id=? AND status <> 'archived'",
         ):
             await best_effort(sql, uid)

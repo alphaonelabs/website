@@ -112,9 +112,10 @@ async def test_critical_changes_commit_in_one_batch_before_any_other_write() -> 
     assert resp.status == 200
 
     assert len(db.batch_attempts) == 1
-    unlink, enrollments, anonymize = db.batch_attempts[0]
+    unlink, enrollments, feed, anonymize = db.batch_attempts[0]
     assert unlink == (UNLINK_SQL, ("u1",))
     assert enrollments == (ENROLLMENTS_SQL, ("u1",))
+    assert feed == ("DELETE FROM calendar_feed_tokens WHERE user_id=?", ("u1",))
     assert anonymize[0].startswith("UPDATE users SET username_hash")
     assert anonymize[1][-1] == "u1"
 
@@ -152,9 +153,9 @@ async def test_missing_credentials_table_retries_without_unlink() -> None:
     first, second = db.batch_attempts
     assert [sql for sql, _ in first][:2] == [UNLINK_SQL, ENROLLMENTS_SQL]
     assert first[0][1] == ("u1",) and first[1][1] == ("u1",)
-    assert len(first) == 3
+    assert len(first) == 4
     assert [sql for sql, _ in second][0] == ENROLLMENTS_SQL
-    assert len(second) == 2 and second[1][0].startswith("UPDATE users SET username_hash")
+    assert len(second) == 3 and second[2][0].startswith("UPDATE users SET username_hash")
 
 
 async def test_other_missing_table_is_not_swallowed() -> None:
