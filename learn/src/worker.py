@@ -7202,7 +7202,7 @@ async def _authorize_material_access(env, req, r2_key: str):
         return False, err("Download is disabled for this material", 403), "private, no-store", True
 
     enr = await env.DB.prepare(
-        "SELECT id FROM enrollments WHERE activity_id=? AND user_id=? AND status='active' LIMIT 1"
+        "SELECT id FROM enrollments WHERE activity_id=? AND user_id=? AND status IN ('active','completed') LIMIT 1"
     ).bind(mat_row.activity_id, user["id"]).first()
     if not enr:
         return False, err("Enrollment required to access this material", 403), "private, no-store", True
@@ -13782,7 +13782,7 @@ async def api_list_activity_materials(activity_ref: str, req, env):
     is_enrolled = False
     if user and not is_host:
         enr = await env.DB.prepare(
-            "SELECT id FROM enrollments WHERE activity_id=? AND user_id=? AND status='active' LIMIT 1"
+            "SELECT id FROM enrollments WHERE activity_id=? AND user_id=? AND status IN ('active','completed') LIMIT 1"
         ).bind(act_id, user["id"]).first()
         is_enrolled = enr is not None
 
