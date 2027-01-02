@@ -129,6 +129,16 @@
           <div id="act-action" class="mt-6"></div>
         </section>
 
+        <section id="waiting-room" class="hidden a1s-panel">
+          <div class="a1s-panel__head"><h2 class="a1s-h3">Waiting room</h2></div>
+          <div class="a1s-panel__body space-y-3">
+            <p id="waiting-status" class="a1s-muted text-sm" aria-live="polite"></p>
+            <ul id="waiting-list" class="a1s-list max-h-[50vh] overflow-y-auto"></ul>
+            <button type="button" id="open-class" class="a1-btn a1-btn--primary">Open this class</button>
+            <p id="open-status" class="text-sm" aria-live="polite"></p>
+          </div>
+        </section>
+
         <div id="member-card" class="hidden a1s-callout">
           <h2 class="a1s-callout__title">Your participation</h2>
           <div id="enr-details" class="flex flex-wrap items-center gap-3 text-sm"></div>
@@ -173,7 +183,7 @@
           <div class="pt-6">
             <div id="welcome-card" class="a1s-callout mb-8">
               <h2 class="a1s-callout__title">Welcome</h2>
-              <p id="welcome-text" class="text-sm leading-relaxed m-0">Loading welcome message...</p>
+              <p id="welcome-text" aria-live="polite" class="text-sm leading-relaxed m-0">Loading welcome message...</p>
             </div>
             <div class="ad-prose space-y-8">
               <div>
@@ -457,6 +467,13 @@
 
     renderSessions(data);
     renderAction(data);
+    const room = document.getElementById('waiting-room');
+    const showRoom = data.is_host && a.status === 'waitlist';
+    room.classList.toggle('hidden', !showRoom);
+    if (showRoom && room.dataset.activity !== a.id) {
+      room.dataset.activity = a.id;
+      loadWaitingRoom(a);
+    }
     loadActivityContacts(data);
   }
 
@@ -796,6 +813,77 @@
     }
   }
 
+  async function waitingRoomRequest(activity, action, method) {
+    const ref = encodeURIComponent(activity.slug || activity.id);
+    const res = await fetch('/api/activities/' + ref + '/' + action, {
+      method, headers: { Authorization: 'Bearer ' + token }
+    });
+    const body = await res.json();
+    if (!res.ok) throw new Error(body.error || 'Waiting room request failed.');
+    return body.data;
+  }
+
+  async function loadWaitingRoom(activity) {
+    const list = document.getElementById('waiting-list');
+    list.innerHTML = '';
+    setText('waiting-status', 'Loading waiting room…');
+    try {
+      const { learners, total } = await waitingRoomRequest(activity, 'waitlist', 'GET');
+      setText('waiting-status', total
+        ? total + ' waiting.' + (total > 200 ? ' Showing the first 200.' : '')
+        : 'No learners are waiting yet.');
+      list.innerHTML = learners.map(learner =>
+        '<li class="py-3" style="overflow-wrap:anywhere">' +
+          '<strong>' + esc(learner.name) + '</strong> ' +
+          '<span class="a1s-muted text-sm">Joined ' + esc(new Date(learner.joined_at.replace(' ', 'T') + 'Z').toLocaleString()) + '</span>' +
+          (learner.message ? '<p class="text-sm whitespace-pre-wrap">' + esc(learner.message) + '</p>' : '') +
+        '</li>'
+      ).join('');
+    } catch (err) {
+      setText('waiting-status', 'Could not load the waiting room. ' + err.message);
+    }
+  }
+
+  document.getElementById('open-class').addEventListener('click', async event => {
+    if (!window.confirm("Open this class? Everyone waiting will be invited. This can't be undone here.")) return;
+    const button = event.currentTarget;
+    button.disabled = true;
+    setText('open-status', 'Opening class and sending invitations…');
+    try {
+      await waitingRoomRequest(currentActivity, 'open', 'POST');
+      window.location.reload();
+    } catch (err) {
+      setText('open-status', err.message);
+      button.disabled = false;
+    }
+  });
+
+  let interestPending = false;
+
+  async function updateInterest(event) {
+    if (interestPending) return;
+    interestPending = true;
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      if (button.id === 'detail-express-interest') {
+        await expressInterest();
+        return;
+      }
+      const result = await waitingRoomRequest(currentActivity, 'interest', 'DELETE');
+      currentActivity.interest_count = result.interest_count;
+      currentActivityData.user_interested = false;
+      currentActivityData.interest = null;
+      renderActivity(currentActivityData);
+      setText('welcome-text', 'You left the waiting room. You can join again at any time.');
+    } catch (err) {
+      setText('welcome-text', err.message);
+    } finally {
+      interestPending = false;
+      button.disabled = false;
+    }
+  }
+
   function renderAction(data) {
     const a = data.activity;
     const action = document.getElementById('act-action');
@@ -822,10 +910,9 @@
     if (a.status === 'waitlist') {
       if (token) {
         action.innerHTML = data.user_interested
-          ? waitingRoomJoinedHtml()
+          ? '<div class="ad-actions">' + waitingRoomJoinedHtml() + '</div>'
           : waitingRoomButtonHtml('Join waiting room', 'a1-btn--primary');
-        const btn = document.getElementById('detail-express-interest');
-        if (btn) btn.addEventListener('click', expressInterest);
+        bindWaitingRoomAction();
       } else {
         action.innerHTML = loginWaitingRoomHtml();
       }
@@ -838,17 +925,24 @@
         (data.user_interested ? waitingRoomJoinedHtml() : (token ? waitingRoomButtonHtml('Join waiting room', '') : loginWaitingRoomHtml())) +
       '</div>';
     document.getElementById('detail-add-to-cart').addEventListener('click', () => addToCart(a.id, true));
-    const waitBtn = document.getElementById('detail-express-interest');
-    if (waitBtn) waitBtn.addEventListener('click', expressInterest);
+    bindWaitingRoomAction();
     welcome.textContent = 'Add this activity to your cart to checkout. Free activities are supported too.';
   }
 
   function waitingRoomButtonHtml(label, classes) {
-    return '<button id="detail-express-interest" class="a1-btn ' + (classes || '') + '"><i class="fas fa-hand" aria-hidden="true"></i>' + esc(label || 'Join waiting room') + '</button>';
+    return '<button type="button" id="detail-express-interest" class="a1-btn ' + (classes || '') + '"><i class="fas fa-hand" aria-hidden="true"></i>' + esc(label || 'Join waiting room') + '</button>';
   }
 
   function waitingRoomJoinedHtml() {
-    return '<span class="a1-tag"><i class="fas fa-check" aria-hidden="true"></i>Waiting room joined</span>';
+    return '<span class="a1-tag"><i class="fas fa-check" aria-hidden="true"></i>Waiting room joined</span>' +
+      '<button type="button" id="leave-waiting-room" class="a1-btn">Leave waiting room</button>';
+  }
+
+  function bindWaitingRoomAction() {
+    const join = document.getElementById('detail-express-interest');
+    const leave = document.getElementById('leave-waiting-room');
+    if (join) join.addEventListener('click', updateInterest);
+    if (leave) leave.addEventListener('click', updateInterest);
   }
 
   function loginWaitingRoomHtml() {
