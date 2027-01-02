@@ -6,7 +6,7 @@ Alpha One Labs is an education platform designed to facilitate both learning and
 
 ## Tech Stack
 
-- Frontend: HTML,Tailwind CSS 
+- Frontend: HTML,Tailwind CSS
 - Backend: Python (Cloudflare Worker)
 - Database: Cloudflare D1 (SQLite)
 
@@ -181,6 +181,13 @@ Open the local Worker URL:
 ```bash
 http://localhost:8787
 ```
+
+### Graphing Calculator
+
+At `/calculator`, expand **Table of Values** to compare active functions over up to 500 x-values. Hover, tap or focus a row to highlight its points. Use ↑ and ↓ to change rows, ← and → to scroll columns, and **Export CSV** to save the values.
+
+Run the calculator tests from `learn/` with `node --test tests/calculator-table.test.js`.
+
 ## API Endpoints
 
 ### Authentication
