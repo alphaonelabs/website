@@ -349,6 +349,17 @@ class TestSessionChangeReminders:
         assert await self._remind(db) == 1
         assert await self._remind(db) == 0
 
+    async def test_moved_session_between_daily_runs(self, db, emails):
+        from types import SimpleNamespace
+
+        await self._setup(db)
+        assert (await _patch(db, {"start_time": self._soon(db, "+1 hour")})).status == 200
+        before = len(emails)
+        for _ in range(2):
+            await worker.on_scheduled(SimpleNamespace(cron="2-59/5 * * * *"), make_env(db=db), None)
+        assert len(emails) == before + 1
+        assert await self._remind(db) == 0
+
     async def test_unmoved_session_is_not_reminded_again(self, db, emails):
         await self._setup(db)
         assert (await _patch(db, {"location": "Room 2", "title": "New"})).status == 200
@@ -448,7 +459,7 @@ async def test_large_activity_batches_notifications_and_delivery_records(db, ema
     assert (await _cancel(db)).status == 200
     assert len(emails) == len(_notes(db)) == 53
     # Skip the initial transaction that cancels the session and queues the job.
-    assert [len(call.args[0]) for call in batch.await_args_list[1:]] == [50, 3, 10, 10, 10, 10, 10, 3]
+    assert [len(call.args[0]) for call in batch.await_args_list[1:]] == [50, 50, 6, 10, 10, 10, 10, 10, 3]
 
 
 async def test_expired_job_is_removed_after_failed_final_retry(db, monkeypatch):
@@ -463,3 +474,21 @@ async def test_expired_job_is_removed_after_failed_final_retry(db, monkeypatch):
     await worker._retry_session_jobs(make_env(db=db))
     assert send.await_count == 2
     assert db.con.execute("SELECT count(*) FROM session_notification_jobs").fetchone()[0] == 0
+
+
+async def test_email_retry_preserves_deleted_notification(db, monkeypatch):
+    _add_learner(db, "learner")
+    send = AsyncMock(side_effect=[False, True])
+    monkeypatch.setattr(worker, "_send_email", send)
+    assert (await _cancel(db)).status == 200
+    assert len(_notes(db)) == 1
+    db.con.execute("DELETE FROM notifications")
+    db.con.execute("UPDATE session_notification_jobs SET available_at=datetime('now')")
+    await worker._retry_session_jobs(make_env(db=db))
+    assert send.await_count == 2
+    assert not _notes(db)
+
+
+def test_unscheduled_session_has_no_calendar_slot():
+    event = {"uid": "session-ses-1@alphaonelabs.com", "start_time": "", "end_time": "2030-01-01 11:00"}
+    assert "BEGIN:VEVENT" not in worker._generate_vcalendar([event])
