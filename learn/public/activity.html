@@ -308,6 +308,7 @@
     </main>
 
   </div>
+<script src="/js/session-time.js"></script>
 <script>
     const API = '';
     const token = localStorage.getItem('edu_token');
@@ -955,7 +956,7 @@
           const locked = !data.is_enrolled && !data.is_host;
           return '<li class="px-6 py-4 hover:bg-gray-50 dark:hover:bg-gray-700/50 transition">' +
             '<p class="font-semibold text-gray-800 dark:text-gray-200 text-sm">' + esc(s.title || 'Session') + '</p>' +
-            (s.start_time ? '<p class="text-xs text-gray-500 dark:text-gray-400 mt-1.5">📅 ' + esc(s.start_time) + (s.end_time ? ' – ' + esc(s.end_time) : '') + '</p>' : '') +
+            (s.start_time ? '<p class="text-xs text-gray-500 dark:text-gray-400 mt-1.5">📅 ' + esc(SessionTime.format(s.start_time, s.end_time)) + '</p>' : '') +
             (locked ? '<p class="text-xs text-gray-400 dark:text-gray-500 mt-1.5">🔒 Join to see location and details</p>' :
               (s.location ? '<p class="text-xs text-teal-600 dark:text-teal-400 mt-1.5">📍 ' + esc(s.location) + '</p>' : '') +
               (s.description ? '<p class="text-xs text-gray-500 dark:text-gray-400 mt-1.5">' + esc(s.description) + '</p>' : '')) +

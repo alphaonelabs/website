@@ -252,6 +252,7 @@
     </form>
   </dialog>
 </main>
+<script src="/js/session-time.js"></script>
 <script>
   const API = '';
   const token = localStorage.getItem('edu_token');
@@ -460,20 +461,10 @@
   }
 
   function formatGoogleCalendarUrl(title, startStr, endStr, details, location) {
-    function toGCalDate(s) {
-      if (!s) return '';
-      const d = new Date(s);
-      if (isNaN(d.getTime())) return '';
-      return d.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
-    }
-    const start = toGCalDate(startStr);
-    let end = toGCalDate(endStr);
-    if (!end && start) {
-      const d = new Date(startStr);
-      d.setHours(d.getHours() + 1);
-      end = d.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
-    }
-    const dates = (start && end) ? `${start}/${end}` : '';
+    const stamp = date => date.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+    const start = SessionTime.parseCalendar(startStr);
+    const end = SessionTime.parseCalendar(endStr) || (start && new Date(start.getTime() + 3600000));
+    const dates = start ? stamp(start) + '/' + stamp(end) : '';
     const params = new URLSearchParams({
       action: 'TEMPLATE',
       text: title || 'Activity Session',
@@ -571,7 +562,7 @@
             '<p class="font-extrabold text-sm m-0">' + esc(s.title || 'Session') + '</p>' +
             (labels ? '<div class="flex flex-wrap gap-2 mt-2">' + labels + '</div>' : '') +
             (s.cancel_reason ? '<p class="ad-session-meta ad-session-reason">Reason: ' + esc(s.cancel_reason) + '</p>' : '') +
-            (s.start_time ? '<p class="ad-session-meta"><i class="far fa-clock" aria-hidden="true"></i>' + esc(s.start_time) + (s.end_time ? ' - ' + esc(s.end_time) : '') + '</p>' : '') +
+            (s.start_time ? '<p class="ad-session-meta"><i class="far fa-clock" aria-hidden="true"></i>' + esc(SessionTime.format(s.start_time, s.end_time)) + '</p>' : '') +
             (locked ? '<p class="ad-session-meta"><i class="fas fa-lock" aria-hidden="true"></i>Join to see location and details</p>' :
               (s.location ? '<p class="ad-session-meta"><i class="fas fa-location-dot" aria-hidden="true"></i>' + esc(s.location) + '</p>' : '') +
               (s.description ? '<p class="ad-session-meta">' + esc(s.description) + '</p>' : '')) +
@@ -595,12 +586,6 @@
   let editInitial = {};
   let dialogSaving = false;
 
-  // "2030-01-31 18:30Z" -> value for a datetime-local input, plus the offset the input cannot hold.
-  function splitSessionTime(value) {
-    const match = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?)(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?$/.exec(value || '');
-    return match ? { local: match[1] + 'T' + match[2], offset: (match[3] || '').replace(/^([+-]\d{2})(\d{2})$/, '$1:$2') } : { local: '', offset: '' };
-  }
-
   function showDialogError(dialog, message) {
     const el = dialog.querySelector('[data-dialog-error]');
     el.textContent = message;
@@ -612,8 +597,8 @@
     fields.title.value = session.title || '';
     fields.description.value = session.description || '';
     fields.location.value = session.location || '';
-    fields.start_time.value = splitSessionTime(session.start_time).local;
-    fields.end_time.value = splitSessionTime(session.end_time).local;
+    fields.start_time.value = SessionTime.toLocalInput(session.start_time);
+    fields.end_time.value = SessionTime.toLocalInput(session.end_time);
     // Read back what the inputs hold: browsers normalise times and line breaks.
     editInitial = {};
     ['title', 'description', 'start_time', 'end_time', 'location'].forEach(name => { editInitial[name] = fields[name].value; });
@@ -633,12 +618,18 @@
     Object.keys(editInitial).forEach(name => {
       const value = editForm.elements[name].value;
       if (value === editInitial[name]) return;
-      const isTime = name === 'start_time' || name === 'end_time';
-      const paired = name === 'start_time' ? 'end_time' : 'start_time';
-      changes[name] = isTime && value
-        ? value.replace('T', ' ') + splitSessionTime(dialogSession[name] || dialogSession[paired]).offset
-        : value.trim();
+      changes[name] = value.trim();
     });
+    // The server compares start and end, so send both in UTC when either changed.
+    if ('start_time' in changes || 'end_time' in changes) {
+      ['start_time', 'end_time'].forEach(name => {
+        const value = editForm.elements[name].value;
+        const stored = dialogSession[name] || '';
+        const changed = name in changes;
+        if (!changed && stored && !value) return; // a stored value the input cannot show: leave it alone
+        changes[name] = changed || SessionTime.isLegacy(stored) ? SessionTime.toUtc(value) : stored;
+      });
+    }
     return changes;
   }
 
@@ -657,16 +648,17 @@
       });
       const body = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(body.error || 'Could not save the session. Please try again.');
-      dialog.close();
-      await refreshSessions(doneMessage);
     } catch (err) {
       if (!dialog.open) dialog.showModal(); // Chrome lets a second Escape close it while saving
       showDialogError(dialog, err instanceof TypeError ? 'Could not reach the server. Please try again.' : err.message);
+      return;
     } finally {
       dialogSaving = false;
       submit.disabled = false;
       submit.textContent = label;
     }
+    dialog.close();
+    await refreshSessions(doneMessage);
   }
 
   document.getElementById('sessions-list').addEventListener('click', e => {
@@ -687,6 +679,10 @@
     e.preventDefault();
     if (dialogSaving) return;
     const changes = editedSessionFields();
+    if (changes.start_time === null || changes.end_time === null) {
+      showDialogError(editDialog, 'That time does not exist in your time zone. Choose another time.');
+      return;
+    }
     if (!Object.keys(changes).length) {
       showDialogError(editDialog, 'Nothing has changed yet.');
       return;

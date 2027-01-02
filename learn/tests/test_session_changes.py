@@ -299,8 +299,9 @@ class TestSessionChangeReminders:
 
     async def test_equivalent_utc_times_keep_reminders(self, db, emails):
         await self._setup(db)
+        db.con.execute("UPDATE sessions SET start_time=start_time||'Z'")
         start = db.rows("SELECT start_time FROM sessions")[0][0]
-        assert (await _patch(db, {"start_time": start.replace(" ", "T") + "Z"})).status == 200
+        assert (await _patch(db, {"start_time": start.replace(" ", "T").replace("Z", "+00:00")})).status == 200
         assert db.rows("SELECT sequence FROM sessions")[0][0] == 0
         assert await self._remind(db) == 0
 
@@ -342,6 +343,34 @@ class TestSessionChangeReminders:
         assert self._kept(db) == {"n-other", "n-info"}
         assert await self._remind(db) == 0
         assert db.rows("SELECT id FROM notifications WHERE type='session_reminder' AND related_id='ses-1'") == []
+
+    @pytest.mark.parametrize("change", ["start_time='2030-05-01 10:00'", "status='cancelled'"])
+    async def test_stale_reminder_claim(self, db, emails, monkeypatch, change):
+        _add_learner(db, "user-1")
+        db.con.execute("UPDATE sessions SET start_time=?", (self._soon(db, "+2 hours"),))
+        prepare = db.prepare
+
+        def race(sql):
+            if sql.startswith("INSERT INTO notifications"):
+                db.con.execute("UPDATE sessions SET " + change)
+            return prepare(sql)
+
+        monkeypatch.setattr(db, "prepare", race)
+        assert await self._remind(db) == 0
+        assert not db.rows("SELECT id FROM notifications")
+        assert not emails
+
+    async def test_stale_edit_preserves_reminder(self, db, emails, monkeypatch):
+        await self._setup(db)
+        batch = db.batch
+
+        async def race(stmts):
+            db.con.execute("UPDATE sessions SET sequence=sequence+1, end_time=?", (self._soon(db, "+3 hours"),))
+            return await batch(stmts)
+
+        monkeypatch.setattr(db, "batch", race)
+        assert (await _patch(db, {"start_time": self._soon(db, "+5 hours")})).status == 409
+        assert await self._remind(db) == 0
 
     async def test_reset_and_update_are_one_transaction(self, db, emails):
         await self._setup(db)
