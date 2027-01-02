@@ -100,9 +100,12 @@ class TestGetProfile:
         env = make_env(db=MockDB([*_ensure_profile_stmts(), make_stmt(first=row)]))
         r   = await worker.api_profile(self._req(), env)
         assert r.status == 200
+        assert r.headers.get("Cache-Control") == "private, no-store"
+        assert r.headers.get("Vary") == "Authorization"
         d   = _parse(r)["profile"]
         assert d["username"]        == "alice"
         assert d["name"]            == "Alice Smith"
+        assert d["role"]            == "member"
         assert d["bio"]             == "Love coding!"
         assert d["expertise"]       == "Python, Django"
         assert d["github_username"] == "alice-gh"
