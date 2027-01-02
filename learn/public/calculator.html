@@ -511,10 +511,62 @@ function draw() {
 
 function niceStep(range, maxTicks) {
   const raw = range / maxTicks;
+  if (!(raw > 0) || !Number.isFinite(raw)) return 0;
   const mag = Math.pow(10, Math.floor(Math.log10(raw)));
   const r   = raw / mag;
   const step = r < 1.5 ? 1 : r < 3.5 ? 2 : r < 7.5 ? 5 : 10;
   return step * mag * gridSizeMul;
+}
+
+function* gridTicks(min, max, step) {
+  if (!(step > 0) || !Number.isFinite(step) || !Number.isFinite(max)) return;
+  // Multiply by the tick index to avoid drift. At extreme zoom even the index can stall.
+  // Division can round just above an integer, so check the lower candidate too.
+  const first = Math.floor(min / step);
+  let previous = -Infinity;
+  // At most 12 target ticks, doubled on the fine grid and rounded to a nice step.
+  for (let offset = 0; offset < 48; offset++) {
+    let value = (first + offset) * step;
+    // Remove multiplication noise near an edge before checking the exact bounds.
+    // Never round across a significant fraction of a grid interval.
+    const tolerance = Math.min(Math.abs(value) * Number.EPSILON * 2, step / 4);
+    if (Math.abs(value - min) <= tolerance || Math.abs(value - max) <= tolerance) {
+      const rounded = Number(tickFormatter(step)(value));
+      if (Math.abs(rounded - value) <= tolerance) value = rounded;
+    }
+    if (!Number.isFinite(value) || value > max) break;
+    if (value === previous || value < min) continue;
+    yield value;
+    previous = value;
+  }
+}
+
+function tickFormatter(step) {
+  if (!(step > 0) || !Number.isFinite(step)) return () => '';
+  // niceStep and the fine grid produce mantissas like 2.5. Normalize binary noise first.
+  const [mantissa, exponent] = step.toExponential(1).split('e');
+  const place = Number(exponent) - (mantissa.endsWith('.0') ? 0 : 1);
+  return value => {
+    if (Math.abs(value) < step / 2 || value === 0) return '0';
+    const digits = Math.max(1, Math.floor(Math.log10(Math.abs(value))) - place + 1);
+    return formatCoordinate(value, digits);
+  };
+}
+
+function formatCoordinate(value, digits) {
+  // Use the shortest round-trip representation near the precision limit.
+  const rounded = digits >= 16 ? value : Number(value.toPrecision(digits));
+  if (!Number.isFinite(rounded)) return String(value);
+  return Math.abs(rounded) >= 1e9 ? rounded.toExponential() : String(rounded);
+}
+
+function formatRange(min, max) {
+  const span = max - min;
+  if (!(span > 0) || !Number.isFinite(span)) return `[${min}, ${max}]`;
+  const scale = Math.max(Math.abs(min), Math.abs(max));
+  // Keep at least one digit beyond the leading digit of the visible span.
+  const digits = Math.max(4, 2 + Math.floor(Math.log10(scale)) - Math.floor(Math.log10(span)));
+  return `[${formatCoordinate(min, digits)}, ${formatCoordinate(max, digits)}]`;
 }
 
 function drawGrid(w, h, dark) {
@@ -524,42 +576,44 @@ function drawGrid(w, h, dark) {
   ctx.strokeStyle = dark ? 'rgba(255,255,255,0.055)' : 'rgba(0,0,0,0.065)';
   ctx.lineWidth   = 1;
 
-  const x0 = Math.ceil(V.xMin / xStep) * xStep;
-  for (let x = x0; x <= V.xMax + xStep * 0.01; x += xStep) {
+  for (const x of gridTicks(V.xMin, V.xMax, xStep)) {
     const { px } = toPixel(x, 0);
     ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, h); ctx.stroke();
   }
-  const y0 = Math.ceil(V.yMin / yStep) * yStep;
-  for (let y = y0; y <= V.yMax + yStep * 0.01; y += yStep) {
+  for (const y of gridTicks(V.yMin, V.yMax, yStep)) {
     const { py } = toPixel(0, y);
     ctx.beginPath(); ctx.moveTo(0, py); ctx.lineTo(w, py); ctx.stroke();
   }
 
   // Tick labels
   const origin = toPixel(0, 0);
-  const lx = Math.min(Math.max(origin.px + 5, 5), w - 36);
+  const formatX = tickFormatter(xStep);
+  const formatY = tickFormatter(yStep);
   const ly = Math.min(Math.max(origin.py + 4, 4), h - 14);
 
   ctx.fillStyle = dark ? 'rgba(156,163,175,0.85)' : 'rgba(115,115,115,0.85)';
   ctx.font = '10.5px system-ui,sans-serif';
 
+  let rightEdge = 0;
   ctx.textAlign = 'center'; ctx.textBaseline = 'top';
-  for (let x = x0; x <= V.xMax + xStep * 0.01; x += xStep) {
-    if (Math.abs(x) < xStep * 0.01) continue;
+  for (const x of gridTicks(V.xMin, V.xMax, xStep)) {
+    if (x === 0) continue;
     const { px } = toPixel(x, 0);
-    ctx.fillText(fmtNum(x), px, ly);
+    const label = formatX(x);
+    const half = ctx.measureText(label).width / 2;
+    if (px - half < rightEdge || px + half > w) continue;
+    ctx.fillText(label, px, ly);
+    rightEdge = px + half + 4;
   }
   ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
-  for (let y = y0; y <= V.yMax + yStep * 0.01; y += yStep) {
-    if (Math.abs(y) < yStep * 0.01) continue;
+  for (const y of gridTicks(V.yMin, V.yMax, yStep)) {
+    if (y === 0) continue;
     const { py } = toPixel(0, y);
-    ctx.fillText(fmtNum(y), lx, py);
+    if (py < 6 || py > h - 6) continue;
+    const label = formatY(y);
+    const lx = Math.min(Math.max(origin.px - 5, ctx.measureText(label).width + 3), w - 3);
+    ctx.fillText(label, lx, py);
   }
-}
-
-function fmtNum(n) {
-  const s = parseFloat(n.toPrecision(5)).toString();
-  return s.length > 8 ? n.toExponential(1) : s;
 }
 
 function drawAxes(w, h, dark) {
@@ -628,8 +682,7 @@ function drawCurves(w, h) {
 function updateInfoBar() {
   const el = document.getElementById('view-range');
   if (el) {
-    const f = v => parseFloat(v.toPrecision(4));
-    el.textContent = `x [${f(V.xMin)}, ${f(V.xMax)}]  y [${f(V.yMin)}, ${f(V.yMax)}]`;
+    el.textContent = `x ${formatRange(V.xMin, V.xMax)}  y ${formatRange(V.yMin, V.yMax)}`;
   }
 }
 
@@ -1063,11 +1116,11 @@ function drawFs(w, h) {
     const xStep = niceStep(V.xMax - V.xMin, 12), yStep = niceStep(V.yMax - V.yMin, 9);
     fsCtx.strokeStyle = dark ? 'rgba(255,255,255,0.055)' : 'rgba(0,0,0,0.065)';
     fsCtx.lineWidth = 1;
-    for (let x = Math.ceil(V.xMin/xStep)*xStep; x <= V.xMax; x += xStep) {
+    for (const x of gridTicks(V.xMin, V.xMax, xStep)) {
       const { px } = fsPx(x, 0);
       fsCtx.beginPath(); fsCtx.moveTo(px,0); fsCtx.lineTo(px,h); fsCtx.stroke();
     }
-    for (let y = Math.ceil(V.yMin/yStep)*yStep; y <= V.yMax; y += yStep) {
+    for (const y of gridTicks(V.yMin, V.yMax, yStep)) {
       const { py } = fsPx(0, y);
       fsCtx.beginPath(); fsCtx.moveTo(0,py); fsCtx.lineTo(w,py); fsCtx.stroke();
     }
