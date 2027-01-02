@@ -400,6 +400,7 @@
 
 {% block scripts %}
 <!-- math.js -->
+<script src="/js/graph-format.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/mathjs/13.0.0/math.min.js"></script>
 <script>
 'use strict';
@@ -547,19 +548,19 @@ function drawGrid(w, h, dark) {
   for (let x = x0; x <= V.xMax + xStep * 0.01; x += xStep) {
     if (Math.abs(x) < xStep * 0.01) continue;
     const { px } = toPixel(x, 0);
-    ctx.fillText(fmtNum(x), px, ly);
+    const label = GraphFormat.formatAxisLabel(x, xStep);
+    const half = ctx.measureText(label).width / 2;
+    if (px - half < 0 || px + half > w) continue;
+    ctx.fillText(label, px, ly);
   }
   ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
   for (let y = y0; y <= V.yMax + yStep * 0.01; y += yStep) {
     if (Math.abs(y) < yStep * 0.01) continue;
     const { py } = toPixel(0, y);
-    ctx.fillText(fmtNum(y), lx, py);
+    const label = GraphFormat.formatAxisLabel(y, yStep);
+    if (lx - ctx.measureText(label).width < 0) continue;
+    ctx.fillText(label, lx, py);
   }
-}
-
-function fmtNum(n) {
-  const s = parseFloat(n.toPrecision(5)).toString();
-  return s.length > 8 ? n.toExponential(1) : s;
 }
 
 function drawAxes(w, h, dark) {
@@ -628,8 +629,9 @@ function drawCurves(w, h) {
 function updateInfoBar() {
   const el = document.getElementById('view-range');
   if (el) {
-    const f = v => parseFloat(v.toPrecision(4));
-    el.textContent = `x [${f(V.xMin)}, ${f(V.xMax)}]  y [${f(V.yMin)}, ${f(V.yMax)}]`;
+    const [xMin, xMax] = GraphFormat.formatRange(V.xMin, V.xMax);
+    const [yMin, yMax] = GraphFormat.formatRange(V.yMin, V.yMax);
+    el.textContent = `x [${xMin}, ${xMax}]  y [${yMin}, ${yMax}]`;
   }
 }
 
