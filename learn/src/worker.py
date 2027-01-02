@@ -6,6 +6,8 @@ API Routes
   POST /api/seed              – seed sample data          [admin]
   POST /api/register          – register a new user
   POST /api/login             – authenticate -> signed token
+  POST /api/quizzes/:id/attempts – start a learner quiz attempt
+  PUT  /api/quiz-attempts/:id/answers/:question_id – save a learner answer
   GET  /api/activities        – list activities (?type=&format=&q=&tag=)
   POST /api/activities        – create activity              [host]
   GET  /api/activities/:id    – activity + sessions + state
@@ -1594,6 +1596,34 @@ _DDL = [
         FOREIGN KEY (quiz_id) REFERENCES quizzes(id) ON DELETE CASCADE
     )""",
     "CREATE INDEX IF NOT EXISTS idx_quiz_questions_quiz ON quiz_questions(quiz_id)",
+    # Learner quiz attempts
+    """CREATE TABLE IF NOT EXISTS quiz_attempts (
+        id           TEXT PRIMARY KEY,
+        quiz_id      TEXT NOT NULL,
+        activity_id  TEXT NOT NULL,
+        user_id      TEXT NOT NULL,
+        status       TEXT NOT NULL DEFAULT 'in_progress',
+        created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+        FOREIGN KEY (quiz_id) REFERENCES quizzes(id) ON DELETE CASCADE,
+        FOREIGN KEY (activity_id) REFERENCES activities(id) ON DELETE CASCADE,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_quiz_attempts_user ON quiz_attempts(user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_quiz_attempts_quiz ON quiz_attempts(quiz_id)",
+    # Learner quiz answers
+    """CREATE TABLE IF NOT EXISTS quiz_answers (
+        id           TEXT PRIMARY KEY,
+        attempt_id   TEXT NOT NULL,
+        question_id  TEXT NOT NULL,
+        answer_json  TEXT NOT NULL,
+        created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at   TEXT NOT NULL DEFAULT (datetime('now')),
+        UNIQUE (attempt_id, question_id),
+        FOREIGN KEY (attempt_id) REFERENCES quiz_attempts(id) ON DELETE CASCADE,
+        FOREIGN KEY (question_id) REFERENCES quiz_questions(id) ON DELETE CASCADE
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_quiz_answers_attempt ON quiz_answers(attempt_id)",
+    "CREATE INDEX IF NOT EXISTS idx_quiz_answers_question ON quiz_answers(question_id)",
     # Classroom transcripts (persisted, searchable live captions)
     """CREATE TABLE IF NOT EXISTS classroom_transcripts (
         id             TEXT PRIMARY KEY,
@@ -2025,6 +2055,20 @@ async def init_db(env):
             views INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (day, path)
         )""",
+                """CREATE TABLE IF NOT EXISTS activity_reviews (
+            id          TEXT PRIMARY KEY,
+            activity_id TEXT NOT NULL,
+            user_id     TEXT NOT NULL,
+            rating      INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 5),
+            review      TEXT NOT NULL DEFAULT '',
+            created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at  TEXT NOT NULL DEFAULT (datetime('now')),
+            UNIQUE (activity_id, user_id),
+            FOREIGN KEY (activity_id) REFERENCES activities(id) ON DELETE CASCADE,
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_activity_reviews_activity ON activity_reviews(activity_id, created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_activity_reviews_user ON activity_reviews(user_id)",
         # Encrypted session changes survive a failed recipient lookup or delivery.
         """CREATE TABLE IF NOT EXISTS session_notification_jobs (
             id           TEXT PRIMARY KEY,
@@ -3039,6 +3083,25 @@ async def api_reset_password(req, env):
 
 
 _ACTIVITY_LIST_CACHE_SECONDS = 15
+_PUBLIC_ACTIVITY_STATUSES = frozenset({"published", "waitlist"})
+_HOST_SCOPED_LIST_STATUSES = frozenset({"draft", "archived", "all"})
+
+
+def _activity_status_is_public(status) -> bool:
+    """Catalog-visible statuses. draft/archived are host-only."""
+    return (status or "published") in _PUBLIC_ACTIVITY_STATUSES
+
+
+def _empty_activity_list_payload(page: int = 1, page_size=None) -> Dict[str, Any]:
+    return {
+        "activities": [],
+        "pagination": {
+            "page": page,
+            "page_size": page_size or 0,
+            "total": 0,
+            "total_pages": 1,
+        },
+    }
 
 
 async def api_list_activities_cached(req, env):
@@ -3098,6 +3161,14 @@ async def _activity_list_payload(req, env):
     except Exception:
         page_size = None
 
+    # draft/archived/all are host dashboards — never dump every host's private rows.
+    host_scope_id = None
+    if status in _HOST_SCOPED_LIST_STATUSES:
+        user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+        if not user:
+            return _empty_activity_list_payload(page, page_size)
+        host_scope_id = user["id"]
+
     base_q = (
         "SELECT a.id,a.title,a.description,a.type,a.format,a.schedule_type,"
         "a.created_at,a.status,a.slug,a.image_url,a.price_cents,a.price_currency,"
@@ -3114,6 +3185,9 @@ async def _activity_list_payload(req, env):
         join = ""
         clauses = []
         binds = []
+        if host_scope_id:
+            clauses.append("a.host_id=?")
+            binds.append(host_scope_id)
         if tag:
             tag_row = await env.DB.prepare(
                 "SELECT id FROM tags WHERE name=?"
@@ -3429,6 +3503,10 @@ async def api_get_activity(activity_ref: str, req, env):
         ).bind(activity_ref).first()
     if not act:
         return err("Activity not found", 404)
+
+    is_host = bool(user and act.host_uid == user["id"])
+    if not _activity_status_is_public(getattr(act, "status", "published")) and not is_host:
+        return err("Activity not found", 404)
     act_id = act.id
 
     enrollment  = None
@@ -3442,7 +3520,8 @@ async def api_get_activity(activity_ref: str, req, env):
             "SELECT id,role,status FROM enrollments"
             " WHERE activity_id=? AND user_id=?"
         ).bind(act_id, user["id"]).first()
-        is_enrolled = enrollment is not None
+        # A certificate turns "active" into "completed"; only cancelled enrollments lose access.
+        is_enrolled = bool(enrollment and getattr(enrollment, "status", None) in ("active", "completed"))
         completion = await env.DB.prepare(
             "SELECT id,kind,completed_at FROM activity_completions"
             " WHERE activity_id=? AND user_id=? ORDER BY completed_at DESC LIMIT 1"
@@ -3452,9 +3531,7 @@ async def api_get_activity(activity_ref: str, req, env):
             "SELECT id,status,created_at FROM activity_interest"
             " WHERE activity_id=? AND user_id=?"
         ).bind(act_id, user["id"]).first()
-        user_interested = interest is not None
-
-    is_host = bool(user and act.host_uid == user["id"])
+        user_interested = bool(interest and getattr(interest, "status", None) == "interested")
 
     ses_res = await env.DB.prepare(
         "SELECT id,title,description,start_time,end_time,location,created_at,status,cancel_reason,hidden"
@@ -3840,6 +3917,14 @@ async def api_activity_calendar_ics(activity_ref: str, req, env):
             headers={"Content-Type": "text/plain; charset=utf-8", **_CORS},
         )
 
+    is_host = bool(user and act.host_uid == user.get("id"))
+    if not _activity_status_is_public(getattr(act, "status", "published")) and not is_host:
+        return Response(
+            "Activity not found\r\n",
+            status=404,
+            headers={"Content-Type": "text/plain; charset=utf-8", **_CORS},
+        )
+
     act_id = act.id
     act_title = act.title or "Activity"
     act_desc = ""
@@ -3849,7 +3934,6 @@ async def api_activity_calendar_ics(activity_ref: str, req, env):
         except Exception:
             act_desc = act.description
 
-    is_host = bool(user and act.host_uid == user.get("id"))
     is_enrolled = False
     if user and user.get("id") and not is_host:
         enrollment = await env.DB.prepare(
@@ -4882,21 +4966,39 @@ async def api_delete_account(req, env):
     user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
     if not user:
         return err("Authentication required", 401)
+
     body, bad_resp = await parse_json_object(req)
     if bad_resp:
         return bad_resp
+
     confirmation = _legacy_text(body.get("confirmation")).strip().upper()
     if confirmation != "DELETE":
         return err("Type DELETE to confirm account deletion", 400)
+
     enc = env.ENCRYPTION_KEY
     uid = user["id"]
     deleted_label = f"deleted-{uid[:8]}"
     deleted_email = f"deleted-{uid}@alphaonelabs.invalid"
+
     try:
+        # Delete reviews FIRST. If this fails, no other account data
+        # should have been deleted.
+        await _review_db(
+            env,
+            lambda: env.DB.prepare(
+                "DELETE FROM activity_reviews WHERE user_id=?"
+            ).bind(uid).run()
+        )
+
         await env.DB.prepare("DELETE FROM calendar_feed_tokens WHERE user_id=?").bind(uid).run()
-        cart_rows = await env.DB.prepare("SELECT id FROM activity_carts WHERE user_id=?").bind(uid).all()
+        cart_rows = await env.DB.prepare(
+            "SELECT id FROM activity_carts WHERE user_id=?"
+        ).bind(uid).all()
+
         for cart in cart_rows.results or []:
-            await env.DB.prepare("DELETE FROM activity_cart_items WHERE cart_id=?").bind(cart.id).run()
+            await env.DB.prepare(
+                "DELETE FROM activity_cart_items WHERE cart_id=?"
+            ).bind(cart.id).run()
 
         cleanup_sql = [
             "DELETE FROM notification_preferences WHERE user_id=?",
@@ -4914,11 +5016,14 @@ async def api_delete_account(req, env):
             "DELETE FROM feedback_messages WHERE user_id=?",
             "DELETE FROM user_profiles WHERE user_id=?",
         ]
+
         for sql in cleanup_sql:
             try:
                 await env.DB.prepare(sql).bind(uid).run()
             except Exception as cleanup_exc:
-                await capture_exception(cleanup_exc, req, env, "api_delete_account.cleanup")
+                await capture_exception(
+                    cleanup_exc, req, env, "api_delete_account.cleanup"
+                )
                 continue
         try:
             await mentorship.release(SimpleNamespace(**globals()), req, env, uid)
@@ -4945,6 +5050,7 @@ async def api_delete_account(req, env):
             "deleted",
             uid,
         ).run()
+
     except Exception as exc:
         await capture_exception(exc, req, env, "api_delete_account")
         return err("Could not delete account", 500)
@@ -5726,12 +5832,21 @@ async def api_submit_survey(req, env, survey_id: str):
         ).bind(response_id, survey_id, user["id"])
     ]
     for question_id, choice_id, text_value in to_insert:
-        enc_text = await encrypt_aes(text_value, env.ENCRYPTION_KEY) if text_value is not None else None
-        stmts.append(
-            env.DB.prepare(
-                "INSERT INTO survey_answers (id,response_id,question_id,choice_id,text_value) VALUES (?,?,?,?,?)"
-            ).bind(new_id(), response_id, question_id, choice_id, enc_text)
-        )
+        if text_value is not None:
+            enc_text = await encrypt_aes(text_value, env.ENCRYPTION_KEY)
+            stmts.append(
+                env.DB.prepare(
+                    "INSERT INTO survey_answers (id,response_id,question_id,choice_id,text_value)"
+                    " VALUES (?,?,?,NULL,?)"
+                ).bind(new_id(), response_id, question_id, enc_text)
+            )
+        else:
+            stmts.append(
+                env.DB.prepare(
+                    "INSERT INTO survey_answers (id,response_id,question_id,choice_id,text_value)"
+                    " VALUES (?,?,?,?,NULL)"
+                ).bind(new_id(), response_id, question_id, choice_id)
+            )
 
     async def run():
         await env.DB.batch(stmts)
@@ -6088,6 +6203,167 @@ async def api_list_activity_quizzes(req, env, activity_id: str):
     return json_resp({"activity_id": act.id, "quizzes": quizzes})
 
 
+async def api_create_quiz_attempt(req, env, quiz_id: str):
+    """POST /api/quizzes/:id/attempts — Start an attempt for an enrolled learner."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+
+    user_id = user.get("id") if isinstance(user, dict) else getattr(user, "id", None)
+
+    async def run():
+        """Create an attempt after verifying the learner's active enrollment."""
+        quiz = await env.DB.prepare(
+            "SELECT id, activity_id FROM quizzes WHERE id=?"
+        ).bind(quiz_id).first()
+        if not quiz:
+            return None, err("Quiz not found", 404)
+
+        enrollment = await env.DB.prepare(
+            "SELECT id FROM enrollments WHERE activity_id=? AND user_id=? AND status='active'"
+        ).bind(quiz.activity_id, user_id).first()
+        if not enrollment:
+            return None, err("Active enrollment required", 403)
+
+        attempt_id = new_id()
+        await env.DB.prepare(
+            "INSERT INTO quiz_attempts "
+            "(id, quiz_id, activity_id, user_id, status, created_at) "
+            "VALUES (?, ?, ?, ?, 'in_progress', datetime('now'))"
+        ).bind(attempt_id, quiz.id, quiz.activity_id, user_id).run()
+        return {
+            "id": attempt_id,
+            "quiz_id": quiz.id,
+            "activity_id": quiz.activity_id,
+            "user_id": user_id,
+            "status": "in_progress",
+            "created_at": None,
+        }, None
+
+    attempt, error_resp = await _quiz_db(env, run)
+    if error_resp:
+        return error_resp
+
+    created = await env.DB.prepare(
+        "SELECT id, quiz_id, activity_id, user_id, status, created_at "
+        "FROM quiz_attempts WHERE id=?"
+    ).bind(attempt["id"]).first()
+    if created:
+        attempt["created_at"] = created.created_at
+    return ok(attempt, "Quiz attempt created")
+
+
+def _validate_quiz_answer(question_type, options_json, answer):
+    """Validate a learner answer without inspecting or exposing the answer key."""
+    if question_type not in ("multiple_choice", "true_false"):
+        return None, "Unsupported question type"
+    if isinstance(answer, (dict, list)) or answer is None:
+        return None, "answer must be a scalar value"
+    try:
+        options = json.loads(options_json or "[]")
+    except (TypeError, ValueError):
+        return None, "Question options are invalid"
+    if isinstance(options, list):  # older questions store options as {"text": ...}
+        options = [option.get("text") if isinstance(option, dict) else option for option in options]
+    if options == [] and question_type == "true_false":  # created through the API without options
+        options = ["True", "False", True, False]
+    if not isinstance(options, list) or not any(
+        isinstance(option, bool) == isinstance(answer, bool) and option == answer
+        for option in options
+    ):
+        return None, "answer must match one of the question options"
+    return json.dumps(answer, separators=(",", ":")), None
+
+
+async def api_save_quiz_answer(req, env, attempt_id: str, question_id: str):
+    """PUT /api/quiz-attempts/:attempt_id/answers/:question_id — Save an answer."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+    user_id = user.get("id") if isinstance(user, dict) else getattr(user, "id", None)
+
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+    if set(body) != {"answer"}:
+        return err("Only an answer field is accepted", 400)
+
+    async def run():
+        """Validate ownership and persist the answer in one conditional write."""
+        attempt = await env.DB.prepare(
+            "SELECT id, quiz_id, user_id, status FROM quiz_attempts WHERE id=?"
+        ).bind(attempt_id).first()
+        if not attempt:
+            return None, err("Attempt not found", 404)
+        if getattr(attempt, "user_id", None) != user_id:
+            return None, err("Forbidden", 403)
+        if getattr(attempt, "status", None) != "in_progress":
+            return None, err("Only in-progress attempts can be updated", 409)
+
+        question = await env.DB.prepare(
+            "SELECT id, quiz_id, question_type, options_json "
+            "FROM quiz_questions WHERE id=?"
+        ).bind(question_id).first()
+        if not question or getattr(question, "quiz_id", None) != getattr(attempt, "quiz_id", None):
+            return None, err("Question not found for attempt", 404)
+
+        answer_json, validation_error = _validate_quiz_answer(
+            getattr(question, "question_type", None),
+            getattr(question, "options_json", None),
+            body["answer"],
+        )
+        if validation_error:
+            return None, err(validation_error, 400)
+
+        answer_id = new_id()
+        write_result = await env.DB.prepare(
+            "INSERT INTO quiz_answers "
+            "(id, attempt_id, question_id, answer_json, created_at, updated_at) "
+            "SELECT ?, ?, ?, ?, datetime('now'), datetime('now') "
+            "WHERE EXISTS ("
+            "SELECT 1 FROM quiz_attempts "
+            "WHERE id=? AND user_id=? AND status='in_progress'"
+            ") "
+            "ON CONFLICT(attempt_id, question_id) DO UPDATE SET "
+            "answer_json=excluded.answer_json, updated_at=datetime('now') "
+            "WHERE EXISTS ("
+            "SELECT 1 FROM quiz_attempts "
+            "WHERE id=? AND user_id=? AND status='in_progress'"
+            ")"
+        ).bind(
+            answer_id,
+            attempt_id,
+            question_id,
+            answer_json,
+            attempt_id,
+            user_id,
+            attempt_id,
+            user_id,
+        ).run()
+        changes = getattr(getattr(write_result, "meta", None), "changes", None)
+        if changes == 0:
+            return None, err("Only in-progress attempts can be updated", 409)
+        saved = await env.DB.prepare(
+            "SELECT id, attempt_id, question_id, answer_json, created_at, updated_at "
+            "FROM quiz_answers WHERE attempt_id=? AND question_id=?"
+        ).bind(attempt_id, question_id).first()
+        if not saved:
+            return None, err("Failed to save answer", 500)
+        return {
+            "id": saved.id,
+            "attempt_id": saved.attempt_id,
+            "question_id": saved.question_id,
+            "answer": json.loads(saved.answer_json),
+            "created_at": saved.created_at,
+            "updated_at": saved.updated_at,
+        }, None
+
+    answer, error_resp = await _quiz_db(env, run)
+    if error_resp:
+        return error_resp
+    return ok(answer, "Quiz answer saved")
+
+
 async def api_add_quiz_questions(req, env, quiz_id: str):
     """POST /api/quizzes/:id/questions — Add question(s) to a quiz (host only)."""
     user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
@@ -6372,6 +6648,272 @@ async def api_delete_quiz(req, env, quiz_id: str):
 
     await _quiz_db(env, run)
     return ok(None, "Quiz deleted")
+# ---------------------------------------------------------------------------
+# Activity reviews & ratings
+# ---------------------------------------------------------------------------
+
+REVIEW_MAX_LENGTH = 2000
+
+
+async def _review_db(env, fn):
+    """Run a review DB operation, creating missing tables on first use."""
+    try:
+        return await fn()
+    except Exception as exc:
+        if _is_no_such_table_error(exc):
+            await init_db(env)
+            return await fn()
+        raise
+
+
+async def _review_activity(env, activity_ref: str):
+    return await env.DB.prepare(
+        "SELECT id,host_id FROM activities WHERE slug=? OR id=? LIMIT 1"
+    ).bind(activity_ref, activity_ref).first()
+
+
+async def _user_completed_activity(env, activity_id: str, user_id: str) -> bool:
+    """A learner has completed an activity if it was marked complete or the enrollment is completed."""
+    row = await env.DB.prepare(
+        "SELECT id FROM activity_completions WHERE activity_id=? AND user_id=? LIMIT 1"
+    ).bind(activity_id, user_id).first()
+    if row:
+        return True
+    row = await env.DB.prepare(
+        "SELECT id FROM enrollments WHERE activity_id=? AND user_id=? AND status='completed' LIMIT 1"
+    ).bind(activity_id, user_id).first()
+    return bool(row)
+
+
+def _validate_review_body(body: Dict[str, Any]):
+    """Return (rating, text, error_message)."""
+    rating = body.get("rating")
+
+    if (
+        isinstance(rating, bool)
+        or not isinstance(rating, (int, float))
+        or not 1 <= rating <= 5
+        or int(rating) != rating
+    ):
+        return None, None, "rating must be a whole number from 1 to 5"
+
+    text = body.get("review", "")
+    if not isinstance(text, str):
+        return None, None, "review must be text"
+
+    text = text.strip()
+
+    if not text:
+        return None, None, "review cannot be empty"
+
+    if len(text) > REVIEW_MAX_LENGTH:
+        return None, None, "review is too long"
+
+    return int(rating), text, None
+
+
+async def api_list_reviews(activity_ref: str, req, env):
+    """GET /api/activities/:id/reviews — summary, distribution, reviews and the viewer's review state."""
+    user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+    enc = env.ENCRYPTION_KEY
+    act = await _review_activity(env, activity_ref)
+    if not act:
+        return err("Activity not found", 404)
+
+    params = parse_qs(urlparse(req.url).query)
+    limit = _query_int(params, "limit", 10, 1, 50)
+    offset = _query_int(params, "offset", 0, 0, 10_000)
+    user_id = user["id"] if user else ""
+
+    async def run():
+        dist_res = await env.DB.prepare(
+            "SELECT rating, COUNT(*) AS cnt FROM activity_reviews WHERE activity_id=? GROUP BY rating"
+        ).bind(act.id).all()
+        distribution = {str(n): 0 for n in range(1, 6)}
+        for row in dist_res.results or []:
+            distribution[str(int(row.rating))] = int(row.cnt or 0)
+        count = sum(distribution.values())
+        total_stars = sum(int(k) * v for k, v in distribution.items())
+        average = round(total_stars / count, 1) if count else 0
+
+        rows = await env.DB.prepare(
+            "SELECT r.id,r.user_id,r.rating,r.review,r.created_at,r.updated_at,u.name AS name_enc"
+            " FROM activity_reviews r JOIN users u ON u.id=r.user_id"
+            " WHERE r.activity_id=? ORDER BY r.created_at DESC, r.id DESC LIMIT ? OFFSET ?"
+        ).bind(act.id, limit, offset).all()
+
+        reviews = []
+        for r in rows.results or []:
+            name = await decrypt_aes(r.name_enc or "", enc)
+            if not name or name == "[decryption error]":
+                name = "Learner"
+            text = await decrypt_aes(r.review or "", enc)
+            if text == "[decryption error]":
+                text = ""
+            reviews.append({
+                "id": r.id,
+                "reviewer_name": name,
+                "rating": int(r.rating),
+                "review": text,
+                "created_at": r.created_at,
+                "edited": bool(r.updated_at and r.updated_at != r.created_at),
+                "is_own": bool(user_id and r.user_id == user_id),
+            })
+
+        my_review = None
+        can_review = False
+        is_host = bool(user_id and act.host_id == user_id)
+        if user_id:
+            mine = await env.DB.prepare(
+                "SELECT id,rating,review,created_at,updated_at FROM activity_reviews"
+                " WHERE activity_id=? AND user_id=?"
+            ).bind(act.id, user_id).first()
+            if mine:
+                my_text = await decrypt_aes(mine.review or "", enc)
+                my_review = {
+                    "id": mine.id,
+                    "rating": int(mine.rating),
+                    "review": "" if my_text == "[decryption error]" else my_text,
+                }
+            elif not is_host:
+                can_review = await _user_completed_activity(env, act.id, user_id)
+
+        return {
+            "summary": {"average": average, "count": count, "distribution": distribution},
+            "reviews": reviews,
+            "limit": limit,
+            "offset": offset,
+            "has_more": offset + len(reviews) < count,
+            "viewer": {
+                "signed_in": bool(user_id),
+                "is_host": is_host,
+                "can_review": can_review,
+                "my_review": my_review,
+            },
+        }
+
+    return ok(await _review_db(env, run))
+
+
+async def api_create_review(activity_ref: str, req, env):
+    """POST /api/activities/:id/reviews — learners who completed the activity can review it once."""
+    user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+    rating, text, problem = _validate_review_body(body)
+    if problem:
+        return err(problem)
+
+    act = await _review_activity(env, activity_ref)
+    if not act:
+        return err("Activity not found", 404)
+    if act.host_id == user["id"]:
+        return err("You can't review an activity you host", 403)
+
+    async def run():
+        if not await _user_completed_activity(env, act.id, user["id"]):
+            return "not_completed"
+        existing = await env.DB.prepare(
+            "SELECT id FROM activity_reviews WHERE activity_id=? AND user_id=?"
+        ).bind(act.id, user["id"]).first()
+        if existing:
+            return "exists"
+        try:
+            await env.DB.prepare(
+                "INSERT INTO activity_reviews (id,activity_id,user_id,rating,review) VALUES (?,?,?,?,?)"
+            ).bind(
+                new_id(), act.id, user["id"], rating,
+                await encrypt_aes(text, env.ENCRYPTION_KEY),
+            ).run()
+        except Exception as exc:
+            if "UNIQUE" in str(exc).upper():
+                return "exists"  # concurrent double-submit
+            raise
+        return "ok"
+
+    try:
+        result = await _review_db(env, run)
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_create_review")
+        return err("Could not save your review — please try again", 500)
+    if result == "not_completed":
+        return err("Complete this activity before reviewing it", 403)
+    if result == "exists":
+        return err("You have already reviewed this activity. Edit your review instead.", 409)
+    return ok({"activity_id": act.id, "rating": rating}, "Review posted")
+
+
+async def api_update_review(activity_ref: str, req, env):
+    """PUT /api/activities/:id/reviews — edit the caller's own review."""
+    user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+    rating, text, problem = _validate_review_body(body)
+    if problem:
+        return err(problem)
+
+    act = await _review_activity(env, activity_ref)
+    if not act:
+        return err("Activity not found", 404)
+
+    async def run():
+        existing = await env.DB.prepare(
+            "SELECT id FROM activity_reviews WHERE activity_id=? AND user_id=?"
+        ).bind(act.id, user["id"]).first()
+        if not existing:
+            return "missing"
+        await env.DB.prepare(
+            "UPDATE activity_reviews SET rating=?,review=?,updated_at=datetime('now')"
+            " WHERE activity_id=? AND user_id=?"
+        ).bind(rating, await encrypt_aes(text, env.ENCRYPTION_KEY), act.id, user["id"]).run()
+        return "ok"
+
+    try:
+        result = await _review_db(env, run)
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_update_review")
+        return err("Could not update your review — please try again", 500)
+    if result == "missing":
+        return err("You haven't reviewed this activity yet", 404)
+    return ok({"activity_id": act.id, "rating": rating}, "Review updated")
+
+
+async def api_delete_review(activity_ref: str, req, env):
+    """DELETE /api/activities/:id/reviews — delete the caller's own review."""
+    user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+    act = await _review_activity(env, activity_ref)
+    if not act:
+        return err("Activity not found", 404)
+
+    async def run():
+        existing = await env.DB.prepare(
+            "SELECT id FROM activity_reviews WHERE activity_id=? AND user_id=?"
+        ).bind(act.id, user["id"]).first()
+        if not existing:
+            return "missing"
+        await env.DB.prepare(
+            "DELETE FROM activity_reviews WHERE activity_id=? AND user_id=?"
+        ).bind(act.id, user["id"]).run()
+        return "ok"
+
+    try:
+        result = await _review_db(env, run)
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_delete_review")
+        return err("Could not delete your review — please try again", 500)
+    if result == "missing":
+        return err("You haven't reviewed this activity yet", 404)
+    return ok(None, "Review deleted")
+
+
 
 
 LEGACY_FEATURE_GROUPS = {
@@ -8752,10 +9294,13 @@ def _activity_score(activity: Dict[str, Any]) -> int:
     )
 
 
-async def _server_list_activities(env, *, limit: int = 1000, atype: str = "", fmt: str = "", search: str = "", tag: str = "", status: str = "catalog") -> Dict[str, Any]:
+async def _server_list_activities(env, *, limit: int = 1000, atype: str = "", fmt: str = "", search: str = "", tag: str = "", status: str = "catalog", host_id: str = "") -> Dict[str, Any]:
     limit = max(1, min(1000, int(limit or 1000)))
     if status not in {"catalog", "published", "waitlist", "draft", "archived", "all"}:
         status = "catalog"
+    # SSR has no host session for private statuses — never list them publicly.
+    if status in _HOST_SCOPED_LIST_STATUSES and not host_id:
+        return {"activities": [], "pagination": {"page": 1, "page_size": limit, "total": 0, "total_pages": 1}}
     enc = env.ENCRYPTION_KEY
     base_q = (
         "SELECT a.id,a.title,a.description,a.type,a.format,a.schedule_type,"
@@ -8772,6 +9317,9 @@ async def _server_list_activities(env, *, limit: int = 1000, atype: str = "", fm
         join = ""
         clauses = []
         binds = []
+        if host_id:
+            clauses.append("a.host_id=?")
+            binds.append(host_id)
         if tag:
             tag_row = await env.DB.prepare("SELECT id FROM tags WHERE name=?").bind(tag).first()
             if not tag_row:
@@ -8922,6 +9470,24 @@ def _server_activity_card_html(activity: Dict[str, Any], *, home: bool = False) 
     )
 
 
+async def _serve_activity_detail(env, req, activity_ref: str):
+    """Serve the activity page, with status 404 when the activity is missing or not public.
+
+    The body stays the same: page requests carry no token, so the host of a draft
+    relies on the page's own script to load it.
+    """
+    status = 200
+    try:
+        act = await env.DB.prepare(
+            "SELECT status FROM activities WHERE slug=? OR id=? LIMIT 1"
+        ).bind(activity_ref, activity_ref).first()
+        if not act or not _activity_status_is_public(getattr(act, "status", "published")):
+            status = 404
+    except Exception as exc:
+        await capture_exception(exc, req, env, "_serve_activity_detail")
+    return await serve_static("/activity-detail.html", env, req, status=status)
+
+
 async def _server_activity_detail_payload(env, activity_ref: str) -> Optional[Dict[str, Any]]:
     if not activity_ref:
         return None
@@ -8939,6 +9505,8 @@ async def _server_activity_detail_payload(env, activity_ref: str) -> Optional[Di
             return None
         raise
     if not act:
+        return None
+    if not _activity_status_is_public(getattr(act, "status", "published")):
         return None
 
     ses_res = await env.DB.prepare(
@@ -11208,7 +11776,7 @@ async def _render_template_source(source: str, env, req=None, context: Optional[
     return var_re.sub(replace_var, html)
 
 
-async def serve_static(path: str, env, req=None):
+async def serve_static(path: str, env, req=None, status: int = 200):
     if path in ("/", ""):
         key = "index.html"
     else:
@@ -11248,9 +11816,10 @@ async def serve_static(path: str, env, req=None):
             await capture_exception(exc, req, env, "serve_static.template")
     return Response(
         content,
+        status=status,
         headers={
             "Content-Type": mime,
-            "Cache-Control": _static_cache_control(ext, key),
+            "Cache-Control": _static_cache_control(ext, key) if status == 200 else "no-store",
             **_SECURITY_HEADERS,
             **_CORS,
         },
@@ -14281,15 +14850,17 @@ async def _dispatch(request, env):
         return _redirect_to_current_route(request, f"/activity/{m_study_group.group(1)}")
     if method == "GET" and route_path in ("/activity", "/activity.html"):
         activity_query = parse_qs(urlparse(request.url).query)
-        if activity_query.get("slug") or activity_query.get("id"):
-            return await serve_static("/activity-detail.html", env, request)
+        activity_ref = (activity_query.get("slug") or activity_query.get("id") or [""])[0]
+        if activity_ref:
+            return await _serve_activity_detail(env, request, activity_ref)
     m_activity_og = re.fullmatch(r"/activity/([^/]+)/og-image\.(svg|png)", route_path)
     if method in ("GET", "HEAD") and m_activity_og:
         return await render_activity_og_image(
             request, env, unquote(m_activity_og.group(1)), fmt=m_activity_og.group(2)
         )
-    if method == "GET" and re.fullmatch(r"/activity/[^/]+", route_path):
-        return await serve_static("/activity-detail.html", env, request)
+    m_activity_page = re.fullmatch(r"/activity/([^/]+)", route_path)
+    if method == "GET" and m_activity_page:
+        return await _serve_activity_detail(env, request, unquote(m_activity_page.group(1)))
     m_blog_detail = re.fullmatch(r"/blog/([^/]+)", route_path)
     if method == "GET" and m_blog_detail:
         return await render_blog_detail(request, env, unquote(m_blog_detail.group(1)))
@@ -14442,6 +15013,18 @@ async def _dispatch(request, env):
         if m_act_cal and method == "GET":
             return await api_activity_calendar_ics(m_act_cal.group(1), request, env)
 
+        m_act_reviews = re.fullmatch(r"/api/activities/([A-Za-z0-9_-]+)/reviews", path)
+        if m_act_reviews:
+            ref = m_act_reviews.group(1)
+            if method == "GET":
+                return await api_list_reviews(ref, request, env)
+            if method == "POST":
+                return await api_create_review(ref, request, env)
+            if method == "PUT":
+                return await api_update_review(ref, request, env)
+            if method == "DELETE":
+                return await api_delete_review(ref, request, env)
+
         m_act_quizzes = re.fullmatch(r"/api/activities/([A-Za-z0-9_-]+)/quizzes", path)
         if m_act_quizzes and method == "POST":
             return await api_create_quiz(request, env, m_act_quizzes.group(1))
@@ -14534,6 +15117,16 @@ async def _dispatch(request, env):
 
         if path == "/api/quizzes" and method == "GET":
             return await api_list_quizzes(request, env)
+        m_quiz_attempts = re.fullmatch(r"/api/quizzes/([A-Za-z0-9_-]+)/attempts", path)
+        if m_quiz_attempts and method == "POST":
+            return await api_create_quiz_attempt(request, env, m_quiz_attempts.group(1))
+        m_quiz_answer = re.fullmatch(
+            r"/api/quiz-attempts/([A-Za-z0-9_-]+)/answers/([A-Za-z0-9_-]+)", path
+        )
+        if m_quiz_answer and method == "PUT":
+            return await api_save_quiz_answer(
+                request, env, m_quiz_answer.group(1), m_quiz_answer.group(2)
+            )
         m_quiz_questions = re.fullmatch(r"/api/quizzes/([A-Za-z0-9_-]+)/questions", path)
         if m_quiz_questions and method == "POST":
             return await api_add_quiz_questions(request, env, m_quiz_questions.group(1))

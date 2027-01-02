@@ -29,6 +29,19 @@ def _wire_real_static_templates(env):
     getattr(env, "__STATIC_CONTENT").get = AsyncMock(side_effect=_get_asset)
 
 
+class _PageDB(MockDB):
+    """Answers the page's status lookup; every other query follows the listed order."""
+
+    def __init__(self, stmts, act_row):
+        super().__init__(stmts)
+        self._act_row = act_row
+
+    def prepare(self, sql):
+        if sql.startswith("SELECT status FROM activities"):
+            return make_stmt(first=self._act_row)
+        return super().prepare(sql)
+
+
 async def _activity_db(
     *,
     act_id="act-py-1",
@@ -83,7 +96,7 @@ async def _activity_db(
         make_stmt(first=MockRow(cnt=12)),  # enrollments
         make_stmt(first=MockRow(cnt=3)),  # interest
     ])
-    return MockDB(stmts)
+    return _PageDB(stmts, act_row)
 
 
 class TestActivityOpenGraphSSR:
@@ -172,7 +185,7 @@ class TestActivityOpenGraphSSR:
         )
         resp = await worker._dispatch(req, env)
 
-        assert resp.status == 200
+        assert resp.status == 404
         body = resp.body
         assert "<title>Activity Details - Alpha One Labs</title>" in body
         assert '<meta property="og:title" content="Activity Details - Alpha One Labs" />' in body
