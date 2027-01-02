@@ -22,6 +22,11 @@ SECRET = "test-encryption-key"
 JWT = "test-jwt-secret"
 
 
+@pytest.fixture(autouse=True)
+def text_already_converted(monkeypatch):
+    monkeypatch.setattr(worker, "_public_text_stored", True)
+
+
 def _parse(resp):
     return json.loads(resp.body)
 
@@ -54,15 +59,15 @@ class TestApiListActivities:
         return MockRow(
             id=aid,
             title=title,
-            description=_enc("A great course"),
+            description="A great course",
             type=atype,
             format=fmt,
             schedule_type=sched,
             created_at="2024-01-01T00:00:00",
-            host_name_enc=_enc("Alice"),
+            host_name="\x01" + _enc("Alice"),
             participant_count=5,
             session_count=2,
-            tag_names=tag_names,
+            tags=json.loads(tag_names or "[]"),
         )
 
     async def test_returns_activities_list(self):
@@ -77,6 +82,7 @@ class TestApiListActivities:
         assert len(data["activities"]) == 1
         assert data["activities"][0]["title"] == "Python 101"
         assert data["activities"][0]["tags"] == ["Python"]
+        assert data["activities"][0]["host_name"] == "Alice"
         assert env.DB._idx == 1
 
     async def test_empty_db_returns_empty_list(self):
@@ -150,7 +156,7 @@ class TestApiListActivities:
         row = self._activity_row()
 
         failing_stmt = make_stmt()
-        failing_stmt.all.side_effect = Exception("D1_ERROR: no such table: activities: SQLITE_ERROR")
+        failing_stmt.raw.side_effect = Exception("D1_ERROR: no such table: activities: SQLITE_ERROR")
         init_db_stmts = await make_init_db_stmts(worker)
 
         env = make_env(db=MockDB(
@@ -169,7 +175,7 @@ class TestApiListActivities:
 
     async def test_non_missing_table_error_is_raised(self):
         failing_stmt = make_stmt()
-        failing_stmt.all.side_effect = Exception("DB unavailable")
+        failing_stmt.raw.side_effect = Exception("DB unavailable")
         env = make_env(db=MockDB([failing_stmt]))
 
         with pytest.raises(Exception, match="DB unavailable"):
@@ -746,6 +752,9 @@ class _SqliteBoundStmt:
         cur = self._conn.execute(self._sql, self._params)
         return SimpleNamespace(results=[MockRow(**dict(r)) for r in cur.fetchall()])
 
+    async def raw(self):
+        return [list(r) for r in self._conn.execute(self._sql, self._params).fetchall()]
+
     async def first(self):
         cur = self._conn.execute(self._sql, self._params)
         row = cur.fetchone()
@@ -826,7 +835,7 @@ async def _setup_populated_sqlite_env():
         db.conn.execute(
             "INSERT INTO activities (id, title, description, type, format, schedule_type, host_id, status, slug)"
             " VALUES (?, ?, ?, 'course', 'self_paced', 'ongoing', ?, 'published', ?)",
-            (aid, f"Activity {i}", _enc(f"Description {i}"), host_id, aid),
+            (aid, f"Activity {i}", f"plain:Description {i}", host_id, aid),
         )
         # Attach 2 tags to most activities, 0 tags to every 10th activity
         if i % 10 != 0:
@@ -888,12 +897,17 @@ class TestQueryCountAndBatchDecrypt:
         finally:
             db.conn.close()
 
-    async def test_server_list_activities_executes_exactly_one_sql_query(self):
+    async def test_activity_page_executes_exactly_one_sql_query(self):
         db, env = await _setup_populated_sqlite_env()
         try:
-            payload = await worker._server_list_activities(env, limit=50)
+            context = {}
+            req = MockRequest(method="GET", url="http://localhost/activity")
+            data = await worker._render_data_tag("activities_json", {"limit": "1000"}, env, req, context)
+            cards = await worker._render_data_tag("activity_cards", {"limit": "12"}, env, req, context)
             assert len(db.queries) == 1
-            assert len(payload["activities"]) == 50
+            payload = json.loads(data.split(">", 1)[1].rsplit("</script>", 1)[0])
+            assert len(payload["activities"]) == payload["pagination"]["total"] == 50
+            assert cards.count('<a class="a1s-card"') == 12
         finally:
             db.conn.close()
 
@@ -913,8 +927,8 @@ class TestQueryCountAndBatchDecrypt:
 
             assert r.status == 200
             assert len(db.queries) == 1
-            # 50 unique descriptions + 5 unique host names = 55 decryptions (not 100)
-            assert len(decrypt_calls) == 55
+            # Only the 5 unique host names: public descriptions are not encrypted
+            assert len(decrypt_calls) == 5
         finally:
             db.conn.close()
 

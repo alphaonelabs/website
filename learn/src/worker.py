@@ -231,6 +231,11 @@ async def _get_aes_crypto_key(secret: str) -> object:
     return crypto_key
 
 
+# Text anyone can read is stored with this mark instead of being encrypted. Encrypted values
+# never start with it, and the decrypt functions hand the text back as it is.
+_PLAIN_MARK = "plain:"
+
+
 async def encrypt_aes(plaintext: str, secret: str) -> str:
     """
     AES-256-GCM encryption using js.crypto.subtle (Web Crypto API).
@@ -263,6 +268,8 @@ async def decrypt_aes(ciphertext: str, secret: str) -> str:
     """
     if not ciphertext:
         return ""
+    if ciphertext.startswith(_PLAIN_MARK):
+        return ciphertext[len(_PLAIN_MARK):]
     if not ciphertext.startswith("v1:"):
         return _decrypt_xor(ciphertext, secret)
     try:
@@ -290,6 +297,8 @@ async def decrypt_aes_with_key(ciphertext: str, crypto_key: object, secret: str)
     """
     if not ciphertext:
         return ""
+    if ciphertext.startswith(_PLAIN_MARK):
+        return ciphertext[len(_PLAIN_MARK):]
     if not ciphertext.startswith("v1:"):
         return _decrypt_xor(ciphertext, secret)
     try:
@@ -323,19 +332,22 @@ async def _batch_decrypt_aes(values, secret: str) -> Dict[str, str]:
     """Decrypt unique non-empty ciphertexts concurrently in a single edge pass."""
     unique = []
     seen = set()
+    plain = {}
     for val in values:
         s = val or ""
-        if s and s not in seen:
+        if s.startswith(_PLAIN_MARK):
+            plain[s] = s[len(_PLAIN_MARK):]
+        elif s and s not in seen:
             seen.add(s)
             unique.append(s)
     if not unique:
-        return {}
+        return plain
     has_v1 = any(s.startswith("v1:") for s in unique)
     crypto_key = await _get_aes_crypto_key(secret) if has_v1 else None
     decrypted = await asyncio.gather(
         *(decrypt_aes_with_key(s, crypto_key, secret) for s in unique)
     )
-    return dict(zip(unique, decrypted))
+    return {**plain, **dict(zip(unique, decrypted))}
 
 
 def _decrypt_xor(ciphertext: str, secret: str) -> str:
@@ -2323,7 +2335,7 @@ async def seed_db(env, enc_key: str):
                 "(id,title,description,type,format,schedule_type,host_id)"
                 " VALUES (?,?,?,?,?,?,?)"
             ).bind(
-                act_id, title, await encrypt_aes(desc, enc_key),
+                act_id, title, await _activity_text(desc, None, enc_key),
                 atype, fmt, sched, host_id
             ).run()
         except Exception:
@@ -3207,16 +3219,23 @@ async def _edge_cache_get(req):
         return None, None
 
 
-async def _edge_cache_put(key, body: str, headers: Dict[str, str], where: str) -> None:
-    """Keep a response for as long as its Cache-Control header says. Never raises."""
+async def _respond_and_cache(key, body: str, headers: Dict[str, str], where: str, cached_headers=None):
+    """Return the response, and keep a copy for as long as its Cache-Control header says.
+
+    The body goes to the platform as bytes: for a page this big, that is 5 times faster than text.
+    """
     if key is None:
-        return
+        return Response(body, headers=headers)
+    data = to_js(body.encode("utf-8"))
+
+    def response(extra):
+        return js.Response.new(data, to_js({"headers": {**headers, **extra}}, dict_converter=js.Object.fromEntries))
+
     try:
-        await js.caches.default.put(
-            key, js.Response.new(body, to_js({"headers": headers}, dict_converter=js.Object.fromEntries))
-        )
+        await js.caches.default.put(key, response(cached_headers or {}))
     except Exception as exc:
         print(json.dumps({"level": "warn", "where": where + ".cache_put", "error": str(exc)}))
+    return response({})
 
 
 async def api_list_activities_cached(req, env):
@@ -3224,18 +3243,16 @@ async def api_list_activities_cached(req, env):
     hit, key = await _edge_cache_get(req)
     if hit is not None:
         return hit
-    body = json.dumps(await _activity_list_payload(req, env))
-    headers = {"Content-Type": "application/json", **_CORS}
-    await _edge_cache_put(
-        key, body,
-        {**headers, "X-Cache": "HIT", "Cache-Control": f"public, max-age={_ACTIVITY_LIST_CACHE_SECONDS}"},
+    return await _respond_and_cache(
+        key, await _activity_list_response_json(req, env),
+        {"Content-Type": "application/json", **_CORS, "X-Cache": "MISS"},
         "api_list_activities_cached",
+        {"X-Cache": "HIT", "Cache-Control": f"public, max-age={_ACTIVITY_LIST_CACHE_SECONDS}"},
     )
-    return Response(body, headers={**headers, "X-Cache": "MISS"})
 
 
 async def api_list_activities(req, env):
-    return json_resp(await _activity_list_payload(req, env))
+    return Response(await _activity_list_response_json(req, env), headers={"Content-Type": "application/json", **_CORS})
 
 
 def _parse_tag_names(raw: Any) -> list:
@@ -3329,60 +3346,133 @@ def _build_activity_list_query(
     return sql, binds
 
 
-async def _serialize_activity_rows(rows, enc: str, *, search: str = "") -> list:
-    """Batch-decrypt descriptions and host names and serialize activity rows."""
-    if not rows:
-        return []
-    plain_map = await _batch_decrypt_aes(
-        (
-            val
-            for row in rows
-            for val in (
-                getattr(row, "description", "") or "",
-                getattr(row, "host_name_enc", "") or "",
-            )
-        ),
-        enc,
+_PUBLIC_ACTIVITY_STATUSES = ("published", "waitlist")
+_PUBLIC_TEXT_FIELDS = ("description", "learning_objectives", "prerequisites")
+_PUBLIC_TEXT_BATCH = 40
+
+
+async def _activity_text(text: str, status: Optional[str], enc: str) -> str:
+    """Return activity text as it should be stored: encrypted only while the activity is not public."""
+    if not text:
+        return ""
+    if (status or "published") in _PUBLIC_ACTIVITY_STATUSES:
+        return _PLAIN_MARK + text
+    return await encrypt_aes(text, enc)
+
+
+_public_text_stored = False  # True once this copy of the Worker finds nothing left to convert
+
+
+async def _store_public_text(env) -> None:
+    """Stop encrypting the text of some of the public activities. Never raises."""
+    global _public_text_stored
+    if _public_text_stored:
+        return
+    encrypted = " OR ".join(
+        f"({field}<>'' AND substr({field},1,{len(_PLAIN_MARK)})<>'{_PLAIN_MARK}')" for field in _PUBLIC_TEXT_FIELDS
     )
-    activities = []
-    search_l = (search or "").lower()
-    for row in rows:
-        desc = plain_map.get(getattr(row, "description", "") or "", "")
-        host_name = plain_map.get(getattr(row, "host_name_enc", "") or "", "")
-        if search_l and (
-            search_l not in (row.title or "").lower()
-            and search_l not in (desc or "").lower()
-        ):
-            continue
-        raw_tags = getattr(row, "tag_names", None)
-        if raw_tags is None:
-            raw_tags = getattr(row, "tags", None)
-        activities.append({
-            "id":                row.id,
-            "title":             row.title,
-            "description":       desc,
-            "type":              row.type,
-            "format":            row.format,
-            "schedule_type":     row.schedule_type,
-            "status":            getattr(row, "status", "published"),
-            "slug":              getattr(row, "slug", "") or "",
-            "image_url":         getattr(row, "image_url", "") or "",
-            "price_cents":       int(getattr(row, "price_cents", 0) or 0),
-            "price_currency":    getattr(row, "price_currency", "USD") or "USD",
-            "max_students":      getattr(row, "max_students", 0) or 0,
-            "level":             getattr(row, "level", "") or "",
-            "is_featured":       bool(getattr(row, "is_featured", 0)),
-            "host_name":         host_name,
-            "participant_count": int(getattr(row, "participant_count", 0) or 0),
-            "interest_count":    int(getattr(row, "interest_count", 0) or 0),
-            "session_count":     int(getattr(row, "session_count", 0) or 0),
-            "tags":              _parse_tag_names(raw_tags),
-            "created_at":        row.created_at,
-        })
+    try:
+        found = await env.DB.prepare(
+            "SELECT id,description,learning_objectives,prerequisites FROM activities"
+            f" WHERE COALESCE(status,'published') IN ('published','waitlist') AND ({encrypted}) LIMIT ?"
+        ).bind(_PUBLIC_TEXT_BATCH).all()
+        old = [
+            (row.id, field, getattr(row, field, None) or "")
+            for row in found.results or [] for field in _PUBLIC_TEXT_FIELDS
+        ]
+        old = [item for item in old if item[2] and not item[2].startswith(_PLAIN_MARK)]
+        text = await _batch_decrypt_aes((value for _, _, value in old), env.ENCRYPTION_KEY)
+        updates = [
+            # the last condition keeps an edit or a change to draft that happened meanwhile
+            env.DB.prepare(
+                f"UPDATE activities SET {field}=? WHERE id=? AND {field}=?"
+                " AND COALESCE(status,'published') IN ('published','waitlist')"
+            ).bind(_PLAIN_MARK + text[value], act_id, value)
+            for act_id, field, value in old if text[value] != "[decryption error]"
+        ]
+        if updates:
+            await env.DB.batch(updates)
+        else:
+            _public_text_stored = True
+    except Exception as exc:
+        print(json.dumps({"level": "warn", "where": "store_public_text", "error": str(exc)}))
+
+
+# The database puts the character 1, which JSON writes as \u0001, before encrypted values.
+_ENCRYPTED_JSON_RE = re.compile(r'"\\u0001([^"\\]*)"')
+
+
+def _stored_text_sql(column: str) -> str:
+    return (
+        f"CASE WHEN COALESCE({column},'')='' THEN ''"
+        f" WHEN substr({column},1,{len(_PLAIN_MARK)})='{_PLAIN_MARK}' THEN substr({column},{len(_PLAIN_MARK) + 1})"
+        f" ELSE char(1)||{column} END"
+    )
+
+
+_ACTIVITY_JSON_SQL = (
+    "SELECT json_object('id',id,'title',title,"
+    f"'description',{_stored_text_sql('description')},"
+    "'type',type,'format',format,'schedule_type',schedule_type,'status',status,"
+    "'slug',COALESCE(slug,''),'image_url',COALESCE(image_url,''),"
+    "'price_cents',COALESCE(price_cents,0),'price_currency',COALESCE(NULLIF(price_currency,''),'USD'),"
+    "'max_students',COALESCE(max_students,0),'level',COALESCE(level,''),"
+    "'is_featured',json(CASE WHEN is_featured THEN 'true' ELSE 'false' END),"
+    f"'host_name',{_stored_text_sql('host_name_enc')},"
+    "'participant_count',participant_count,'interest_count',interest_count,"
+    "'session_count',session_count,'tags',json(tag_names),'created_at',created_at) FROM ("
+)
+
+
+def _join_rows(rows) -> str:
+    """Join the one value of each row with commas."""
+    if isinstance(rows, list):
+        return ",".join(row[0] for row in rows)
+    return js.Array.prototype.join.call(rows, ",")
+
+
+async def _activity_list_json(env, **filters):
+    """Return (the activities as JSON objects separated by commas, how many there are).
+
+    The database writes the JSON. Reading every field of every activity in Python instead takes
+    several times as long as Cloudflare's Free plan allows a request.
+    """
+    sql, binds = _build_activity_list_query(**filters)
+    stmt = env.DB.prepare(_ACTIVITY_JSON_SQL + sql + ")")
+    rows = await (stmt.bind(*binds) if binds else stmt).raw()
+    text = _join_rows(rows)
+    encrypted = set(_ENCRYPTED_JSON_RE.findall(text))
+    if encrypted:
+        plain = await _batch_decrypt_aes(encrypted, env.ENCRYPTION_KEY)
+        for value in encrypted:  # few: one for each host
+            text = text.replace(f'"\\u0001{value}"', json.dumps(plain[value], ensure_ascii=False))
+    await _store_public_text(env)
+    return text, len(rows)
+
+
+def _first_activities(text: str, count: int) -> list:
+    """Parse only the first activities of a list made by _activity_list_json."""
+    decoder = json.JSONDecoder()
+    activities, pos = [], 0
+    while pos < len(text) and len(activities) < count:
+        activity, pos = decoder.raw_decode(text, pos)
+        activities.append(activity)
+        pos += 1  # the comma
     return activities
 
 
-async def _activity_list_payload(req, env):
+def _search_activities(activities: list, search: str) -> list:
+    search = search.lower()
+    return [a for a in activities if search in (a["title"] or "").lower() or search in a["description"].lower()]
+
+
+def _activity_list_body(text: str, total: int, page_size: Optional[int] = None, page: int = 1) -> str:
+    """The whole answer as JSON text, with every activity on one page."""
+    pagination = {"page": page, "page_size": total if page_size is None else page_size, "total": total, "total_pages": 1}
+    return '{"activities": [' + text + '], "pagination": ' + json.dumps(pagination) + "}"
+
+
+async def _activity_list_response_json(req, env) -> str:
     parsed = urlparse(req.url)
     params = parse_qs(parsed.query)
     atype  = (params.get("type")   or [None])[0]
@@ -3392,7 +3482,6 @@ async def _activity_list_payload(req, env):
     status = (params.get("status") or ["catalog"])[0]
     if status not in {"catalog", "published", "waitlist", "draft", "archived", "all"}:
         status = "catalog"
-    enc    = env.ENCRYPTION_KEY
     page_raw = (params.get("page") or [None])[0]
     page_size_raw = (params.get("page_size") or [None])[0]
     try:
@@ -3409,28 +3498,23 @@ async def _activity_list_payload(req, env):
     if status in _HOST_SCOPED_LIST_STATUSES:
         user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
         if not user:
-            return _empty_activity_list_payload(page, page_size)
+            return json.dumps(_empty_activity_list_payload(page, page_size))
         host_scope_id = user["id"]
 
-    sql, binds = _build_activity_list_query(
-        atype=atype, fmt=fmt, tag=tag, status=status, host_id=host_scope_id,
-    )
-
-    async def fetch_activities():
-        stmt = env.DB.prepare(sql)
-        return await stmt.bind(*binds).all() if binds else await stmt.all()
-
+    filters = {"atype": atype, "fmt": fmt, "tag": tag, "status": status, "host_id": host_scope_id}
     try:
-        res = await fetch_activities()
+        text, total = await _activity_list_json(env, **filters)
     except Exception as e:
         if not _is_no_such_table_error(e):
             raise
         await init_db(env)
-        res = await fetch_activities()
+        text, total = await _activity_list_json(env, **filters)
+    if not search and not page_size:
+        return _activity_list_body(text, total, page=page)
 
-    rows = list(res.results or [])
-    activities = await _serialize_activity_rows(rows, enc, search=search or "")
-
+    activities = json.loads("[" + text + "]")
+    if search:
+        activities = _search_activities(activities, search)
     total = len(activities)
     if page_size:
         total_pages = max(1, (total + page_size - 1) // page_size)
@@ -3441,7 +3525,7 @@ async def _activity_list_payload(req, env):
     else:
         total_pages = 1
 
-    return {
+    return json.dumps({
         "activities": activities,
         "pagination": {
             "page": page,
@@ -3449,7 +3533,7 @@ async def _activity_list_payload(req, env):
             "total": total,
             "total_pages": total_pages,
         },
-    }
+    })
 
 def _parse_price_cents(value):
     """Return (cents, error). Rejects fractional cents, bad types and out-of-range amounts."""
@@ -3531,7 +3615,7 @@ async def api_create_activity(req, env):
             " VALUES (?,?,?,?,?,?,?,?,?,?)"
         ).bind(
             act_id, title,
-            await encrypt_aes(description, enc) if description else "",
+            await _activity_text(description, None, enc),
             atype, fmt, schedule_type, user["id"], slug,
             price_cents, price_currency,
         ).run()
@@ -3798,7 +3882,7 @@ async def api_update_activity(activity_ref: str, req, env):
 
     try:
         act = await env.DB.prepare(
-            "SELECT id,host_id,slug FROM activities WHERE id=? OR slug=? LIMIT 1"
+            "SELECT id,host_id,slug,status FROM activities WHERE id=? OR slug=? LIMIT 1"
         ).bind(activity_ref, activity_ref).first()
     except Exception as exc:
         await capture_exception(exc, req, env, "api_update_activity.lookup")
@@ -3828,7 +3912,7 @@ async def api_update_activity(activity_ref: str, req, env):
             if len(value) > limit:
                 return err(f"{field} must be at most {limit} characters")
             sets.append(f"{field}=?")
-            binds.append(await encrypt_aes(value, enc) if value else "")
+            binds.append(await _activity_text(value, getattr(act, "status", None), enc))
 
     for field, allowed in (
         ("type", _ACTIVITY_TYPES),
@@ -8330,19 +8414,6 @@ async def render_404(req, env, requested_path: str = ""):
     if content:
         try:
             content = await _render_template_source(content, env, req, {"requested_path": requested})
-            if '<div id="site-navbar"></div>' in content or '<div id="site-footer"></div>' in content:
-                navbar = await _load_static_text(env, "partials/navbar.html")
-                footer = await _load_static_text(env, "partials/footer.html")
-                if navbar:
-                    content = content.replace(
-                        '<div id="site-navbar"></div>',
-                        '<div id="site-navbar" data-inline="true">' + navbar + '</div>',
-                    )
-                if footer:
-                    content = content.replace(
-                        '<div id="site-footer"></div>',
-                        '<div id="site-footer" data-inline="true">' + footer + '</div>',
-                    )
         except Exception as exc:
             await capture_exception(exc, req, env, "render_404.template")
             content = None
@@ -10376,7 +10447,11 @@ def _parse_template_attrs(raw: str) -> Dict[str, str]:
 
 
 def _json_for_html(data: Any) -> str:
-    text = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
+    return _json_text_for_html(json.dumps(data, ensure_ascii=False))
+
+
+def _json_text_for_html(text: str) -> str:
+    text = text.replace("</", "<\\/")
     return text.replace("{{", "{\\u007b").replace("{%", "{\\u0025")
 
 
@@ -10421,41 +10496,19 @@ def _activity_score(activity: Dict[str, Any]) -> int:
     )
 
 
-async def _server_list_activities(env, *, limit: int = 1000, atype: str = "", fmt: str = "", search: str = "", tag: str = "", status: str = "catalog", host_id: str = "") -> Dict[str, Any]:
-    limit = max(1, min(1000, int(limit or 1000)))
-    if status not in {"catalog", "published", "waitlist", "draft", "archived", "all"}:
-        status = "catalog"
-    # SSR has no host session for private statuses — never list them publicly.
-    if status in _HOST_SCOPED_LIST_STATUSES and not host_id:
-        return {"activities": [], "pagination": {"page": 1, "page_size": limit, "total": 0, "total_pages": 1}}
-    enc = env.ENCRYPTION_KEY
-    sql, binds = _build_activity_list_query(
-        atype=atype or None,
-        fmt=fmt or None,
-        tag=tag or None,
-        status=status,
-        host_id=host_id or None,
-        featured_first=True,
-        limit=limit,
-    )
-
+async def _server_activity_list_json(env, **filters):
+    """_activity_list_json for pages: an empty list while the tables don't exist."""
     try:
-        stmt = env.DB.prepare(sql)
-        res = await stmt.bind(*binds).all() if binds else await stmt.all()
+        return await _activity_list_json(env, featured_first=True, **filters)
     except Exception as exc:
         if _is_no_such_table_error(exc):
-            return {"activities": [], "pagination": {"page": 1, "page_size": limit, "total": 0, "total_pages": 1}}
+            return "", 0
         raise
-
-    rows = list(res.results or [])
-    activities = await _serialize_activity_rows(rows, enc, search=search or "")
-    return {"activities": activities, "pagination": {"page": 1, "page_size": limit, "total": len(activities), "total_pages": 1}}
 
 
 async def _server_featured_activities(env, limit: int) -> list:
-    payload = await _server_list_activities(env, limit=max(25, limit))
-    activities = payload.get("activities", [])
-    return sorted(activities, key=_activity_score, reverse=True)[:limit]
+    text, _ = await _server_activity_list_json(env, limit=max(25, limit))
+    return sorted(json.loads("[" + text + "]"), key=_activity_score, reverse=True)[:limit]
 
 
 _A1_CARD_CHIP_SVG = (
@@ -12608,12 +12661,19 @@ async def _render_data_tag(name: str, attrs: Dict[str, str], env, req, context: 
     def requested_activity_filter(name: str) -> str:
         return (attrs.get(name) or (parsed_query.get(name) or [""])[0] or "").strip()
 
-    async def cached_activity_list(limit: int, atype: str = "", fmt: str = "", search: str = "", tag: str = "") -> Dict[str, Any]:
-        cache = context.setdefault("_activity_list_cache", {})
-        key = "|".join([str(limit), atype or "", fmt or "", search or "", tag or ""])
-        if key not in cache:
-            cache[key] = await _server_list_activities(env, limit=limit, atype=atype, fmt=fmt, search=search, tag=tag)
-        return cache[key]
+    async def requested_activities():
+        """The list for the page's filters, as (JSON text, count). Both activity tags use it."""
+        if "_activity_list" not in context:
+            text, total = await _server_activity_list_json(
+                env, limit=1000, atype=requested_activity_filter("type"), fmt=requested_activity_filter("format"),
+                tag=requested_activity_filter("tag"),
+            )
+            search = requested_activity_filter("q")
+            if search:
+                found = _search_activities(json.loads("[" + text + "]"), search)
+                text, total = json.dumps(found, ensure_ascii=False)[1:-1], len(found)
+            context["_activity_list"] = text, total
+        return context["_activity_list"]
 
     if name == "featured_activities_json":
         limit = _template_attr_int(attrs, "limit", 3, 1, 12)
@@ -12628,26 +12688,16 @@ async def _render_data_tag(name: str, attrs: Dict[str, str], env, req, context: 
         if activity_ref:
             return '<script id="server-activities-data" type="application/json">' + _json_for_html({"activities": [], "pagination": {"page": 1, "page_size": 0, "total": 0, "total_pages": 1}}) + '</script>'
         limit = _template_attr_int(attrs, "limit", 1000, 1, 1000)
-        payload = await cached_activity_list(
-            limit,
-            requested_activity_filter("type"),
-            requested_activity_filter("format"),
-            requested_activity_filter("q"),
-            requested_activity_filter("tag"),
-        )
-        return '<script id="server-activities-data" type="application/json">' + _json_for_html(payload) + '</script>'
+        text, total = await requested_activities()
+        if total > limit:
+            text, total = json.dumps(_first_activities(text, limit), ensure_ascii=False)[1:-1], limit
+        return ('<script id="server-activities-data" type="application/json">'
+                + _json_text_for_html(_activity_list_body(text, total, limit)) + '</script>')
     if name == "activity_cards":
         if activity_ref:
             return ""
         limit = _template_attr_int(attrs, "limit", 12, 1, 1000)
-        payload = await cached_activity_list(
-            max(limit, 1000),
-            requested_activity_filter("type"),
-            requested_activity_filter("format"),
-            requested_activity_filter("q"),
-            requested_activity_filter("tag"),
-        )
-        activities = payload.get("activities", [])[:limit]
+        activities = _first_activities((await requested_activities())[0], limit)
         if not activities:
             return '<div class="col-span-full a1s-panel p-8 text-center a1s-muted">No activities found yet.</div>'
         return "".join(_server_activity_card_html(a) for a in activities)
@@ -12778,54 +12828,75 @@ async def _load_static_text_uncached(env, normalized: str) -> Optional[str]:
     return None
 
 
-async def _render_template_source(source: str, env, req=None, context: Optional[Dict[str, Any]] = None) -> str:
-    context = context or {}
+_TEMPLATE_CACHE: Dict[str, list] = {}
+
+
+async def _template_parts(source: str, env) -> list:
+    """Split a template into text, ("tag", name, attrs) and ("var", path) parts.
+
+    Extends, blocks, includes, navbar and footer are filled in. That is the same for every
+    request, and it is most of the work of a page, so it is done once per Worker copy.
+    """
+    if source in _TEMPLATE_CACHE:
+        return _TEMPLATE_CACHE[source]
+    complete = True
+
+    async def load(key: str) -> str:
+        nonlocal complete
+        text = await _load_static_text(env, key.lstrip("/"))
+        if text is None:
+            complete = False  # perhaps only this time, so don't keep the result
+        return text or ""
+
     block_re = re.compile(r"{%\s*block\s+([A-Za-z_][\w]*)\s*%}([\s\S]*?){%\s*endblock\s*%}")
     extends_match = re.search(r"{%\s*extends\s+[\"']([^\"']+)[\"']\s*%}", source)
     if extends_match:
-        parent_key = extends_match.group(1).lstrip("/")
-        parent = await _load_static_text(env, parent_key) or ""
         blocks = {m.group(1): m.group(2) for m in block_re.finditer(source)}
-        def replace_parent_block(match):
-            return blocks.get(match.group(1), match.group(2))
-        html = block_re.sub(replace_parent_block, parent)
+        html = block_re.sub(lambda m: blocks.get(m.group(1), m.group(2)), await load(extends_match.group(1)))
     else:
-        html = re.sub(r"{%\s*extends\s+[\"'][^\"']+[\"']\s*%}", "", source)
-        html = block_re.sub(lambda m: m.group(2), html)
+        html = block_re.sub(lambda m: m.group(2), source)
 
     include_re = re.compile(r"{%\s*include\s+[\"']([^\"']+)[\"']\s*%}")
-    while True:
-        match = include_re.search(html)
-        if not match:
-            break
-        include_key = match.group(1).lstrip("/")
-        include = await _load_static_text(env, include_key) or ""
-        html = html[:match.start()] + include + html[match.end():]
+    while match := include_re.search(html):
+        html = html[:match.start()] + await load(match.group(1)) + html[match.end():]
 
-    tag_re = re.compile(r"{%\s*([A-Za-z_][\w]*)\s*([^%]*?)%}")
+    parts = []
     pos = 0
-    while True:
-        match = tag_re.search(html, pos)
-        if not match:
-            break
-        tag_name = match.group(1)
-        if tag_name in {"endblock", "block", "extends", "include"}:
-            replacement = ""
-        else:
-            replacement = await _render_data_tag(tag_name, _parse_template_attrs(match.group(2)), env, req, context)
-        html = html[:match.start()] + replacement + html[match.end():]
-        pos = match.start() + len(replacement)
+    for match in re.finditer(r"{%\s*([A-Za-z_]\w*)\s*([^%]*?)%}|{{\s*([A-Za-z_][\w.]*)\s*}}", html):
+        parts.append(html[pos:match.start()])
+        pos = match.end()
+        if match.group(3):
+            parts.append(("var", match.group(3)))
+        elif match.group(1) not in {"endblock", "block", "extends", "include"}:
+            parts.append(("tag", match.group(1), _parse_template_attrs(match.group(2))))
+    parts.append(html[pos:])
 
-    var_re = re.compile(r"{{\s*([A-Za-z_][\w.]*)\s*}}")
-    def replace_var(match):
-        value: Any = context
-        for part in match.group(1).split('.'):
-            if isinstance(value, dict):
-                value = value.get(part, "")
-            else:
-                value = getattr(value, part, "")
-        return _html_escape(value)
-    return var_re.sub(replace_var, html)
+    for name in ("navbar", "footer"):
+        slot = f'<div id="site-{name}"></div>'
+        if slot in html:
+            partial = await load(f"partials/{name}.html")
+            if partial:
+                filled = f'<div id="site-{name}" data-inline="true">{partial}</div>'
+                parts = [part.replace(slot, filled) if isinstance(part, str) else part for part in parts]
+    if complete and len(_TEMPLATE_CACHE) < 150:
+        _TEMPLATE_CACHE[source] = parts
+    return parts
+
+
+async def _render_template_source(source: str, env, req=None, context: Optional[Dict[str, Any]] = None) -> str:
+    context = context or {}
+    html = []
+    for part in await _template_parts(source, env):
+        if isinstance(part, str):
+            html.append(part)
+        elif part[0] == "tag":
+            html.append(await _render_data_tag(part[1], part[2], env, req, context))
+        else:
+            value: Any = context
+            for key in part[1].split("."):
+                value = value.get(key, "") if isinstance(value, dict) else getattr(value, key, "")
+            html.append(_html_escape(value))
+    return "".join(html)
 
 
 async def serve_static(path: str, env, req=None, status: int = 200):
@@ -12858,19 +12929,6 @@ async def serve_static(path: str, env, req=None, status: int = 200):
     if ext == "html" and isinstance(content, str):
         try:
             content = await _render_template_source(content, env, req, {"path": urlparse(req.url).path if req else path})
-            if '<div id="site-navbar"></div>' in content or '<div id="site-footer"></div>' in content:
-                navbar = await _load_static_text(env, "partials/navbar.html")
-                footer = await _load_static_text(env, "partials/footer.html")
-                if navbar:
-                    content = content.replace(
-                        '<div id="site-navbar"></div>',
-                        '<div id="site-navbar" data-inline="true">' + navbar + '</div>',
-                    )
-                if footer:
-                    content = content.replace(
-                        '<div id="site-footer"></div>',
-                        '<div id="site-footer" data-inline="true">' + footer + '</div>',
-                    )
         except Exception as exc:
             await capture_exception(exc, req, env, "serve_static.template")
             edge_key = None  # don't keep a page that is missing its data
@@ -12880,7 +12938,8 @@ async def serve_static(path: str, env, req=None, status: int = 200):
         **_SECURITY_HEADERS,
         **_CORS,
     }
-    await _edge_cache_put(edge_key, content, headers, "serve_static")
+    if edge_key is not None:  # only when the status is 200
+        return await _respond_and_cache(edge_key, content, headers, "serve_static")
     return Response(content, status=status, headers=headers)
 
 class ClassroomDO(DurableObject):

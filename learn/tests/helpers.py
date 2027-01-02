@@ -74,12 +74,15 @@ def make_stmt(*, first=None, all_results=None):
     """
     all_result = MagicMock()
     all_result.results = list(all_results or [])
+    # for queries whose only column is a JSON object
+    raw_result = [[json.dumps(vars(row), default=str)] for row in all_results or []]
 
     # ---- shared bound object (used when .bind() IS called) ----------------
     bound = MagicMock()
     bound.first = AsyncMock(return_value=first)
     bound.run = AsyncMock(return_value=None)
     bound.all = AsyncMock(return_value=all_result)
+    bound.raw = AsyncMock(return_value=raw_result)
 
     # ---- top-level async methods (used when .bind() is NOT called) ---------
     stmt = MagicMock()
@@ -87,6 +90,7 @@ def make_stmt(*, first=None, all_results=None):
     stmt.first = AsyncMock(return_value=first)
     stmt.run = AsyncMock(return_value=None)
     stmt.all = AsyncMock(return_value=all_result)
+    stmt.raw = AsyncMock(return_value=raw_result)
     return stmt
 
 
