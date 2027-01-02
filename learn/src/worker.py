@@ -2,15 +2,19 @@
 Alpha One Labs – Cloudflare Python Worker (Activities Model)
 =========================================================
 API Routes
-  POST /api/init              – initialise DB schema
+  POST /api/init              – initialise DB schema        [admin]
   POST /api/seed              – seed sample data          [admin]
   POST /api/register          – register a new user
   POST /api/login             – authenticate -> signed token
+  POST /api/quizzes/:id/attempts – start a learner quiz attempt
+  PUT  /api/quiz-attempts/:id/answers/:question_id – save a learner answer
   GET  /api/activities        – list activities (?type=&format=&q=&tag=)
   POST /api/activities        – create activity              [host]
   GET  /api/activities/:id    – activity + sessions + state
   GET  /api/activities/:id/calendar.ics – export course sessions (.ics)
-  GET  /api/calendar/user.ics – student/instructor iCal feed (?token=...)
+  GET  /api/calendar/user.ics – student/instructor iCal feed (?token=<calendar feed token>)
+  GET  /api/calendar/feed     – personal iCal feed URL (created on first use)
+  POST /api/calendar/feed/reset – replace the feed URL and revoke the old one
   POST /api/join              – join an activity
   GET  /api/dashboard         – personal dashboard
   POST /api/sessions          – add a session to activity    [host]
@@ -23,7 +27,9 @@ Security model
   * HMAC-SHA256 blind indexes (username_hash, email_hash) allow O(1) row
     lookups without ever storing plaintext PII in an indexed column.
   * Activity descriptions and session locations/descriptions are encrypted.
-  * Passwords: PBKDF2-SHA256, per-user derived salt (username + global pepper).
+  * Passwords: PBKDF2-SHA256 with a random per-password salt
+    (pbkdf2_sha256$iterations$salt$hash); legacy username + pepper hashes
+    are still accepted and upgraded on login.
   * Auth tokens: HMAC-SHA256 signed, stateless (JWT-lite).
   AES-256-GCM authenticated encryption via js.crypto.subtle.
     96-bit random IV generated per encryption call.
@@ -34,18 +40,27 @@ Security model
 Static HTML pages (public/) are served via Workers Sites (KV binding).
 """
 
+import asyncio
 import base64
+from email.parser import BytesParser
+from email.policy import default as _email_default_policy
 import html as _html
 import datetime
 import hashlib
+import heapq
 import hmac as _hmac
+import inspect
 import json
 import math
 import os
 import re
 import mentorship
+import struct
+import secrets
 import time
 import traceback
+import unicodedata
+import zlib
 from types import SimpleNamespace
 from typing import Any, Dict, Optional
 from urllib.parse import urlparse, parse_qs, urlencode, quote, unquote
@@ -59,11 +74,15 @@ import uuid
 
 _SENTRY_INITIALIZED = False
 _SENTRY_DSN: str = ""
-_AUTH_RATE_LIMIT_STATE: Dict[str, Dict[str, int]] = {}
+_AUTH_RATE_LIMIT_STATE: Dict[str, Dict[str, Any]] = {}
 _AUTH_RATE_LIMIT_WINDOW_SECONDS = 60
 _AUTH_RATE_LIMIT_MAX_ATTEMPTS = 5
+_AUTH_RATE_LIMIT_ACCOUNT_FACTOR = 5
 _AUTH_RATE_LIMIT_MAX_KEYS = 10000
+_AUTH_RATE_LIMIT_SWEEP_INTERVAL = 100
+_AUTH_RATE_LIMIT_SWEEP_CALLS = 0
 _AES_CRYPTO_KEY_CACHE: Dict[str, object] = {}
+_GOOGLE_OAUTH_COOKIE = "__Host-a1_google_oauth"
 
 
 def init_sentry(env):
@@ -78,7 +97,7 @@ def _redact_url(raw_url: str) -> str:
     """Remove secrets from URLs before logging or sending to Sentry."""
     try:
         parsed = urlparse(raw_url)
-        query = re.sub(r"([?&](?:token|access_token)=)[^&]+", r"\1[redacted]", "?" + parsed.query)
+        query = re.sub(r"([?&](?:token|access_token|code|id_token)=)[^&]+", r"\1[redacted]", "?" + parsed.query)
         safe_query = query[1:] if parsed.query else ""
         return parsed._replace(query=safe_query).geturl()
     except Exception:
@@ -300,6 +319,25 @@ def _encrypt_xor(plaintext: str, secret: str) -> str:
     return base64.b64encode(bytes(a ^ b for a, b in zip(data, ks))).decode("ascii")
 
 
+async def _batch_decrypt_aes(values, secret: str) -> Dict[str, str]:
+    """Decrypt unique non-empty ciphertexts concurrently in a single edge pass."""
+    unique = []
+    seen = set()
+    for val in values:
+        s = val or ""
+        if s and s not in seen:
+            seen.add(s)
+            unique.append(s)
+    if not unique:
+        return {}
+    has_v1 = any(s.startswith("v1:") for s in unique)
+    crypto_key = await _get_aes_crypto_key(secret) if has_v1 else None
+    decrypted = await asyncio.gather(
+        *(decrypt_aes_with_key(s, crypto_key, secret) for s in unique)
+    )
+    return dict(zip(unique, decrypted))
+
+
 def _decrypt_xor(ciphertext: str, secret: str) -> str:
     """Legacy XOR stream cipher decryption — kept for backward compatibility."""
     if not ciphertext:
@@ -352,17 +390,33 @@ def _user_salt(username: str) -> bytes:
 
 
 def hash_password(password: str, username: str) -> str:
-    """PBKDF2-SHA256 with per-user derived salt."""
-    dk = hashlib.pbkdf2_hmac(
-        "sha256", password.encode("utf-8"), _user_salt(username), _PBKDF2_IT
-    )
+    """PBKDF2-SHA256 with a random salt: pbkdf2_sha256$iterations$salt$hash.
+
+    ``username`` is unused; it is kept so existing callers don't change.
+    """
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), _PBKDF2_IT)
+    encoded = base64.b64encode(dk).decode("ascii")
+    return f"pbkdf2_sha256${_PBKDF2_IT}${salt}${encoded}"
+
+
+def _legacy_hash_password(password: str, username: str) -> str:
+    """Old format: Base64 PBKDF2-SHA256 with salt derived from username + pepper."""
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), _user_salt(username), _PBKDF2_IT)
     return base64.b64encode(dk).decode("ascii")
+
+
+def is_legacy_password_hash(stored: str) -> bool:
+    """True for old Base64-only hashes, which have no ``$``-separated fields."""
+    return bool(stored) and "$" not in stored
 
 
 def verify_password(password: str, stored: str, username: str) -> bool:
     if _verify_django_password(password, stored):
         return True
-    return _hmac.compare_digest(hash_password(password, username), stored or "")
+    if not is_legacy_password_hash(stored):
+        return False
+    return _hmac.compare_digest(_legacy_hash_password(password, username), stored)
 
 
 def _verify_django_password(password: str, stored: str) -> bool:
@@ -665,34 +719,411 @@ def _unauthorized_basic(realm: str = "Alpha One Labs Admin"):
     )
 
 
+class SimpleRequest:
+    """Internal lightweight request wrapper for Durable Object calls."""
+    def __init__(self, method="GET", url="http://localhost/", headers=None, body=None):
+        self.method = method
+        self.url = url
+        self.headers = dict(headers or {})
+        self._body = body
+
+    async def text(self):
+        if self._body is None:
+            return ""
+        if isinstance(self._body, bytes):
+            return self._body.decode("utf-8")
+        return str(self._body)
+
+    def get(self, key, default=None):
+        return self.headers.get(key, default)
+
+
+class RateLimiterDO(DurableObject):
+    """Durable Object actor tracking sliding-window attempt counters."""
+    MAX_KEYS = 10000
+
+    def __init__(self, ctx=None, env=None):
+        super().__init__(ctx, env)
+        # key -> list of float timestamps
+        self.windows: dict[str, list[float]] = {}
+        self._max_window: int = 60
+
+    async def on_alarm(self, *_args):  # the name the Python runtime calls
+        """Delete expired counters, including ones saved before this object was last restarted."""
+        storage = getattr(self.ctx, "storage", None)
+        now = time.time()
+        if storage:
+            self._max_window = max(self._max_window, int(await storage.get("max_window") or 0))
+        cutoff = now - self._max_window
+        for key, ts in list(self.windows.items()):
+            if not ts or float(ts[-1]) <= cutoff:
+                self.windows.pop(key, None)
+        if not storage:
+            return
+
+        remaining, page = False, {"prefix": "rl:", "limit": 500}
+        while True:
+            rows = await storage.list(**page)
+            rows = rows.to_py() if hasattr(rows, "to_py") else rows
+            for name, stored in rows.items():
+                ts = json.loads(stored)
+                if ts and float(ts[-1]) > cutoff:
+                    remaining = True
+                else:
+                    await storage.delete(name)
+            if len(rows) < page["limit"]:
+                break
+            page["startAfter"] = name
+        if remaining:
+            await storage.setAlarm(int((now + self._max_window) * 1000))
+
+    async def check_limit(
+        self,
+        key: str,
+        max_attempts: int = 5,
+        window_seconds: int = 60,
+        now: float | None = None,
+    ) -> dict:
+        if now is None:
+            now = time.time()
+        now = float(now)
+        if int(window_seconds) > self._max_window:
+            self._max_window = int(window_seconds)
+            if self.ctx and hasattr(self.ctx, "storage"):
+                await self.ctx.storage.put("max_window", self._max_window)
+        cutoff = now - window_seconds
+
+        if key not in self.windows and self.ctx and hasattr(self.ctx, "storage"):
+            stored = await self.ctx.storage.get(f"rl:{key}")
+            if stored:
+                self.windows[key] = json.loads(stored) if isinstance(stored, str) else list(stored)
+
+        timestamps = [float(t) for t in self.windows.get(key, []) if float(t) > cutoff]
+        if not timestamps and key in self.windows:
+            self.windows.pop(key, None)
+            if self.ctx and hasattr(self.ctx, "storage"):
+                try:
+                    await self.ctx.storage.delete(f"rl:{key}")
+                except (AttributeError, RuntimeError, TypeError, ValueError, KeyError, OSError):
+                    pass
+
+        if len(self.windows) >= self.MAX_KEYS and key not in self.windows:
+            for k, ts in list(self.windows.items()):
+                if not [t for t in ts if t > cutoff]:
+                    self.windows.pop(k, None)
+                    if self.ctx and hasattr(self.ctx, "storage"):
+                        try:
+                            await self.ctx.storage.delete(f"rl:{k}")
+                        except (AttributeError, RuntimeError, TypeError, ValueError, KeyError, OSError):
+                            pass
+            if len(self.windows) >= self.MAX_KEYS:
+                oldest_k = min(
+                    self.windows.items(),
+                    key=lambda item: item[1][0] if item[1] else 0.0,
+                )[0]
+                self.windows.pop(oldest_k, None)
+                if self.ctx and hasattr(self.ctx, "storage"):
+                    try:
+                        await self.ctx.storage.delete(f"rl:{oldest_k}")
+                    except (AttributeError, RuntimeError, TypeError, ValueError, KeyError, OSError):
+                        pass
+
+        if len(timestamps) >= max_attempts:
+            oldest = timestamps[0]
+            retry_after = max(1, math.ceil(window_seconds - (now - oldest)))
+            self.windows[key] = timestamps
+            return {
+                "allowed": False,
+                "retry_after": retry_after,
+                "count": len(timestamps),
+            }
+
+        timestamps.append(now)
+        self.windows[key] = timestamps
+
+        if self.ctx and hasattr(self.ctx, "storage"):
+            await self.ctx.storage.put(f"rl:{key}", json.dumps(timestamps))
+            if hasattr(self.ctx.storage, "getAlarm") and hasattr(self.ctx.storage, "setAlarm"):
+                try:
+                    alarm_time = await self.ctx.storage.getAlarm()
+                    if alarm_time is None or alarm_time < now * 1000:  # none, or one that failed
+                        await self.ctx.storage.setAlarm(int((now + window_seconds) * 1000))
+                except (AttributeError, RuntimeError, TypeError, ValueError, KeyError, OSError):
+                    pass
+
+        return {
+            "allowed": True,
+            "retry_after": 0,
+            "count": len(timestamps),
+            "remaining": max(0, max_attempts - len(timestamps)),
+        }
+
+    async def reset(self, key: str | None = None) -> dict:
+        if key:
+            self.windows.pop(key, None)
+            if self.ctx and hasattr(self.ctx, "storage"):
+                await self.ctx.storage.delete(f"rl:{key}")
+        else:
+            self.windows.clear()
+            if self.ctx and hasattr(self.ctx, "storage"):
+                await self.ctx.storage.deleteAll()
+        return {"success": True}
+
+    async def on_fetch(self, request):
+        try:
+            url = getattr(request, "url", "")
+            method = getattr(request, "method", "POST")
+            parsed = urlparse(url)
+            path = parsed.path
+
+            if path == "/reset":
+                qs = parse_qs(parsed.query)
+                key = (qs.get("key") or [None])[0]
+                res = await self.reset(key)
+                return Response(
+                    json.dumps(res),
+                    status=200,
+                    headers={"Content-Type": "application/json", **_CORS},
+                )
+
+            key = ""
+            max_attempts = 5
+            window_seconds = 60
+            now_val = None
+
+            if method == "POST":
+                try:
+                    text = await request.text()
+                    body = json.loads(text) if text else {}
+                except json.JSONDecodeError:
+                    return Response(
+                        json.dumps({"error": "Invalid JSON body"}),
+                        status=400,
+                        headers={"Content-Type": "application/json", **_CORS},
+                    )
+                except (AttributeError, RuntimeError, TypeError, ValueError, KeyError, OSError) as exc:
+                    print(f"[RateLimiterDO.on_fetch.body] error={exc!r}")
+                    body = {}
+                if not isinstance(body, dict):
+                    return Response(
+                        json.dumps({"error": "Request body must be a JSON object"}),
+                        status=400,
+                        headers={"Content-Type": "application/json", **_CORS},
+                    )
+                key = str(body.get("key", ""))
+                max_attempts = int(body.get("max_attempts", 5))
+                window_seconds = int(body.get("window_seconds", 60))
+                if "now" in body and body["now"] is not None:
+                    now_val = float(body["now"])
+            else:
+                qs = parse_qs(parsed.query)
+                key = (qs.get("key") or [""])[0]
+                if "max_attempts" in qs:
+                    max_attempts = int(qs["max_attempts"][0])
+                if "window_seconds" in qs:
+                    window_seconds = int(qs["window_seconds"][0])
+                if "now" in qs:
+                    now_val = float(qs["now"][0])
+
+            res = await self.check_limit(key, max_attempts, window_seconds, now_val)
+            headers = {"Content-Type": "application/json", **_CORS}
+            if not res["allowed"]:
+                headers["Retry-After"] = str(res["retry_after"])
+                return Response(
+                    json.dumps({"error": "Too many requests", **res}),
+                    status=429,
+                    headers=headers,
+                )
+            return Response(json.dumps(res), status=200, headers=headers)
+        except (AttributeError, RuntimeError, TypeError, ValueError, KeyError, OSError) as e:
+            return Response(
+                json.dumps({"error": str(e)}),
+                status=500,
+                headers={"Content-Type": "application/json", **_CORS},
+            )
+
+    fetch = on_fetch
+
+
 def _too_many_requests(retry_after: int):
     headers = {"Content-Type": "application/json", **_CORS, "Retry-After": str(retry_after)}
     return Response(json.dumps({"error": "Too many requests"}), status=429, headers=headers)
 
 
 def _auth_rate_limit_env_value(env, name: str, default: int) -> int:
-    try:
-        env_dict = getattr(env, "__dict__", None)
-        if isinstance(env_dict, dict) and name in env_dict:
-            return int(env_dict[name])
-    except Exception:
-        pass
+    env_dict = getattr(env, "__dict__", None)
+    if isinstance(env_dict, dict) and name in env_dict:
+        val = env_dict[name]
+        if isinstance(val, (int, str, float)):
+            try:
+                return int(val)
+            except (ValueError, TypeError):
+                return default
 
+    val = getattr(env, name, None)
+    if val is None or not isinstance(val, (int, str, float)):
+        return default
     try:
-        return int(getattr(env, name))
-    except Exception:
+        return int(val)
+    except (ValueError, TypeError):
         return default
 
 
-def _check_auth_rate_limit(req, env, route: str):
+async def _eval_rate_limit(
+    env,
+    key: str,
+    max_attempts: int,
+    window_seconds: int,
+    now: float,
+) -> Response | None:
+    # 1. Durable Object check (RATE_LIMITER_DO)
+    do_binding = None
+    if hasattr(env, "RATE_LIMITER_DO"):
+        val = getattr(env, "RATE_LIMITER_DO", None)
+        if not (type(val).__name__ == "MagicMock" and "RATE_LIMITER_DO" not in getattr(env, "__dict__", {})):
+            do_binding = val
+
+    if do_binding and hasattr(do_binding, "idFromName") and hasattr(do_binding, "get"):
+        try:
+            do_id = do_binding.idFromName("auth_rate_limiter")
+            stub = do_binding.get(do_id)
+            if hasattr(stub, "check_limit") and callable(stub.check_limit):
+                # Positional only: keyword arguments do not survive a Durable Object RPC call.
+                res = await stub.check_limit(key, max_attempts, window_seconds, now)
+                if hasattr(res, "to_py"):
+                    res = res.to_py()
+                if not res.get("allowed", True):
+                    return _too_many_requests(int(res.get("retry_after", 1)))
+                return None
+            elif hasattr(stub, "fetch") and callable(stub.fetch):
+                payload = json.dumps({
+                    "key": key,
+                    "max_attempts": max_attempts,
+                    "window_seconds": window_seconds,
+                    "now": now,
+                })
+                req = SimpleRequest(
+                    method="POST",
+                    url="http://rate-limiter/check",
+                    headers={"Content-Type": "application/json"},
+                    body=payload,
+                )
+                res = await stub.fetch(req)
+                if getattr(res, "status", 200) == 429:
+                    ra = 1
+                    if hasattr(res, "headers"):
+                        hdr_ra = res.headers.get("Retry-After")
+                        if hdr_ra and str(hdr_ra).isdigit():
+                            ra = int(hdr_ra)
+                    return _too_many_requests(ra)
+                if getattr(res, "status", 200) != 200:
+                    raise RuntimeError(f"DO returned status {getattr(res, 'status', 200)}")
+                return None
+        except Exception as exc:  # JsException included: fall back, never fail the login
+            print(f"[rate_limit.do_error] {exc!r}")
+
+    # 2. Best-effort KV fallback (RATE_LIMIT_KV or AUTH_RATE_LIMIT_KV).
+    # Cloudflare KV lacks atomic compare-and-swap, so concurrent requests across
+    # isolates may race when the Durable Object is unavailable.
+    kv_binding = None
+    for kv_name in ("RATE_LIMIT_KV", "AUTH_RATE_LIMIT_KV"):
+        if hasattr(env, kv_name):
+            val = getattr(env, kv_name)
+            if not (type(val).__name__ == "MagicMock" and kv_name not in getattr(env, "__dict__", {})):
+                kv_binding = val
+                break
+    if kv_binding and hasattr(kv_binding, "get") and hasattr(kv_binding, "put"):
+        try:
+            kv_key = f"rl:{key}"
+            raw = await kv_binding.get(kv_key)
+            timestamps = []
+            if raw:
+                try:
+                    timestamps = json.loads(raw) if isinstance(raw, str) else list(raw)
+                except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                    print(f"[rate_limit.kv_parse] error={exc!r}")
+                    timestamps = []
+            cutoff = now - window_seconds
+            timestamps = [float(t) for t in timestamps if float(t) > cutoff]
+            if len(timestamps) >= max_attempts:
+                oldest = timestamps[0]
+                retry_after = max(1, math.ceil(window_seconds - (now - oldest)))
+                return _too_many_requests(retry_after)
+            timestamps.append(now)
+            await kv_binding.put(kv_key, json.dumps(timestamps), expirationTtl=max(60, window_seconds * 2))
+            return None
+        except Exception as exc:  # JsException included: fall back to memory
+            print(f"[rate_limit.kv_error] {exc!r}")
+
+    # 3. In-memory sliding-window fallback (_AUTH_RATE_LIMIT_STATE)
+    global _AUTH_RATE_LIMIT_SWEEP_CALLS
+    _AUTH_RATE_LIMIT_SWEEP_CALLS += 1
+    max_keys = max(1, _auth_rate_limit_env_value(
+        env, "AUTH_RATE_LIMIT_MAX_KEYS", _AUTH_RATE_LIMIT_MAX_KEYS
+    ))
+    stale_before = now - window_seconds
+    if _AUTH_RATE_LIMIT_SWEEP_CALLS % _AUTH_RATE_LIMIT_SWEEP_INTERVAL == 0:
+        for stale_key, stale_state in list(_AUTH_RATE_LIMIT_STATE.items()):
+            raw_ts = stale_state.get("timestamps")
+            if raw_ts is None:
+                cnt = int(stale_state.get("count", 0))
+                w_start = float(stale_state.get("window_start", now))
+                raw_ts = [w_start] * cnt if w_start > stale_before else []
+            retained = [float(t) for t in raw_ts if float(t) > stale_before]
+            if not retained:
+                _AUTH_RATE_LIMIT_STATE.pop(stale_key, None)
+            else:
+                stale_state["timestamps"] = retained
+                stale_state["count"] = len(retained)
+                stale_state["window_start"] = retained[0]
+
+    if len(_AUTH_RATE_LIMIT_STATE) > max_keys:
+        overflow = len(_AUTH_RATE_LIMIT_STATE) - max_keys
+        oldest_keys = heapq.nsmallest(
+            overflow,
+            _AUTH_RATE_LIMIT_STATE.items(),
+            key=lambda item: float(item[1].get("window_start", 0)),
+        )
+        for oldest_key, _ in oldest_keys:
+            _AUTH_RATE_LIMIT_STATE.pop(oldest_key, None)
+
+    state = _AUTH_RATE_LIMIT_STATE.get(key)
+    if not state:
+        _AUTH_RATE_LIMIT_STATE[key] = {
+            "window_start": now,
+            "count": 1,
+            "timestamps": [now],
+        }
+        return None
+
+    raw_ts = state.get("timestamps")
+    if raw_ts is None:
+        cnt = int(state.get("count", 0))
+        w_start = float(state.get("window_start", now))
+        raw_ts = [w_start] * cnt if w_start > stale_before else []
+
+    timestamps = [float(t) for t in raw_ts if float(t) > stale_before]
+    if len(timestamps) >= max_attempts:
+        oldest = timestamps[0]
+        retry_after = max(1, math.ceil(window_seconds - (now - oldest)))
+        state["timestamps"] = timestamps
+        state["count"] = len(timestamps)
+        state["window_start"] = oldest
+        return _too_many_requests(retry_after)
+
+    timestamps.append(now)
+    state["timestamps"] = timestamps
+    state["count"] = len(timestamps)
+    state["window_start"] = timestamps[0]
+    return None
+
+
+async def _check_auth_rate_limit(req, env, route: str, identifier: str = "") -> Response | None:
     window_seconds = max(1, _auth_rate_limit_env_value(
         env, "AUTH_RATE_LIMIT_WINDOW_SECONDS", _AUTH_RATE_LIMIT_WINDOW_SECONDS
     ))
     max_attempts = max(1, _auth_rate_limit_env_value(
         env, "AUTH_RATE_LIMIT_MAX_ATTEMPTS", _AUTH_RATE_LIMIT_MAX_ATTEMPTS
-    ))
-    max_keys = max(1, _auth_rate_limit_env_value(
-        env, "AUTH_RATE_LIMIT_MAX_KEYS", _AUTH_RATE_LIMIT_MAX_KEYS
     ))
 
     # Only CF-Connecting-IP is trusted in Cloudflare Workers.
@@ -701,39 +1132,29 @@ def _check_auth_rate_limit(req, env, route: str):
         print(json.dumps({"level": "warn", "where": "auth_rate_limit", "error": "missing_cf_connecting_ip"}))
         return _too_many_requests(1)
 
-    key = f"{route}:{client_ip}"
-    now = int(time.time())
+    now = float(time.time())
 
-    # Keep in-memory state bounded by pruning expired entries and evicting oldest keys.
-    stale_before = now - window_seconds
-    for stale_key, stale_state in list(_AUTH_RATE_LIMIT_STATE.items()):
-        if int(stale_state.get("window_start", 0)) < stale_before:
-            _AUTH_RATE_LIMIT_STATE.pop(stale_key, None)
+    # Check per-IP sliding window
+    ip_key = f"{route}:{client_ip}"
+    blocked = await _eval_rate_limit(env, ip_key, max_attempts, window_seconds, now)
+    if blocked:
+        return blocked
 
-    if len(_AUTH_RATE_LIMIT_STATE) > max_keys:
-        overflow = len(_AUTH_RATE_LIMIT_STATE) - max_keys
-        oldest_keys = sorted(
-            _AUTH_RATE_LIMIT_STATE.items(),
-            key=lambda item: int(item[1].get("window_start", 0)),
-        )[:overflow]
-        for oldest_key, _ in oldest_keys:
-            _AUTH_RATE_LIMIT_STATE.pop(oldest_key, None)
+    # Check per-identifier sliding window (e.g. username_hash or email_hash)
+    if identifier:
+        id_key = f"{route}:id:{identifier}"
+        # Looser than the per-IP limit, so one address cannot lock someone else's account.
+        blocked = await _eval_rate_limit(
+            env, id_key, max_attempts * _AUTH_RATE_LIMIT_ACCOUNT_FACTOR, window_seconds, now
+        )
+        if blocked:
+            return blocked
 
-    state = _AUTH_RATE_LIMIT_STATE.get(key)
-    if not state or now - int(state.get("window_start", 0)) >= window_seconds:
-        _AUTH_RATE_LIMIT_STATE[key] = {"window_start": now, "count": 1}
-        return None
-
-    count = int(state.get("count", 0))
-    if count >= max_attempts:
-        retry_after = max(1, window_seconds - (now - int(state.get("window_start", now))))
-        return _too_many_requests(retry_after)
-
-    state["count"] = count + 1
     return None
 
 
 def _is_basic_auth_valid(req, env) -> bool:
+    """True when the request carries the admin basic-auth credentials (compared in constant time)."""
     username = (getattr(env, "ADMIN_BASIC_USER", "") or "").strip()
     password = (getattr(env, "ADMIN_BASIC_PASS", "") or "").strip()
     if not username or not password:
@@ -750,7 +1171,9 @@ def _is_basic_auth_valid(req, env) -> bool:
     except Exception:
         return False
 
-    return _hmac.compare_digest(user, username) and _hmac.compare_digest(pwd, password)
+    # compare_digest only accepts ASCII str, so compare UTF-8 bytes (non-ASCII input would raise).
+    return (_hmac.compare_digest(user.encode("utf-8"), username.encode("utf-8"))
+            and _hmac.compare_digest(pwd.encode("utf-8"), password.encode("utf-8")))
 
 
 # ---------------------------------------------------------------------------
@@ -803,14 +1226,13 @@ async def _send_email_via_sendgrid(to_email: str, subject: str, html: str, env) 
         )
         resp = await js.fetch("https://api.sendgrid.com/v3/mail/send", options)
         if resp.status not in (200, 201, 202):
-            body_text = await resp.text()
             print(json.dumps({"level": "warn", "where": "_send_email_via_sendgrid",
-                              "status": resp.status, "body": body_text[:300]}))
+                              "status": resp.status}))
             return False
         return True
     except Exception as exc:
         print(json.dumps({"level": "error", "where": "_send_email_via_sendgrid",
-                          "error": str(exc)}))
+                          "error": type(exc).__name__}))
         return False
 
 
@@ -876,14 +1298,13 @@ async def _send_email_via_mailgun(to_email: str, subject: str, html: str, env) -
         )
         resp = await js.fetch(endpoint, options)
         if resp.status not in (200, 201):
-            body_text = await resp.text()
             print(json.dumps({"level": "warn", "where": "_send_email_via_mailgun",
-                              "status": resp.status, "body": body_text[:300]}))
+                              "status": resp.status}))
             return False
         return True
     except Exception as exc:
         print(json.dumps({"level": "error", "where": "_send_email_via_mailgun",
-                          "error": str(exc)}))
+                          "error": type(exc).__name__}))
         return False
 
 
@@ -1030,6 +1451,8 @@ _DDL = [
         password_hash     TEXT NOT NULL,
         role              TEXT NOT NULL,
         email_verified    INTEGER NOT NULL DEFAULT 0,
+        google_sub_hash   TEXT UNIQUE,
+        google_sub        TEXT,
         created_at        TEXT NOT NULL DEFAULT (datetime('now'))
     )""",
     # Activities
@@ -1193,6 +1616,34 @@ _DDL = [
         FOREIGN KEY (quiz_id) REFERENCES quizzes(id) ON DELETE CASCADE
     )""",
     "CREATE INDEX IF NOT EXISTS idx_quiz_questions_quiz ON quiz_questions(quiz_id)",
+    # Learner quiz attempts
+    """CREATE TABLE IF NOT EXISTS quiz_attempts (
+        id           TEXT PRIMARY KEY,
+        quiz_id      TEXT NOT NULL,
+        activity_id  TEXT NOT NULL,
+        user_id      TEXT NOT NULL,
+        status       TEXT NOT NULL DEFAULT 'in_progress',
+        created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+        FOREIGN KEY (quiz_id) REFERENCES quizzes(id) ON DELETE CASCADE,
+        FOREIGN KEY (activity_id) REFERENCES activities(id) ON DELETE CASCADE,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_quiz_attempts_user ON quiz_attempts(user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_quiz_attempts_quiz ON quiz_attempts(quiz_id)",
+    # Learner quiz answers
+    """CREATE TABLE IF NOT EXISTS quiz_answers (
+        id           TEXT PRIMARY KEY,
+        attempt_id   TEXT NOT NULL,
+        question_id  TEXT NOT NULL,
+        answer_json  TEXT NOT NULL,
+        created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at   TEXT NOT NULL DEFAULT (datetime('now')),
+        UNIQUE (attempt_id, question_id),
+        FOREIGN KEY (attempt_id) REFERENCES quiz_attempts(id) ON DELETE CASCADE,
+        FOREIGN KEY (question_id) REFERENCES quiz_questions(id) ON DELETE CASCADE
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_quiz_answers_attempt ON quiz_answers(attempt_id)",
+    "CREATE INDEX IF NOT EXISTS idx_quiz_answers_question ON quiz_answers(question_id)",
     # Classroom transcripts (persisted, searchable live captions)
     """CREATE TABLE IF NOT EXISTS classroom_transcripts (
         id             TEXT PRIMARY KEY,
@@ -1215,6 +1666,14 @@ _DDL = [
         created_at       TEXT NOT NULL DEFAULT (datetime('now'))
     )""",
     "CREATE INDEX IF NOT EXISTS idx_breakouts_parent ON classroom_breakouts(parent_room_id)",
+    # Calendar feed tokens (one read-only iCal feed token per user)
+    """CREATE TABLE IF NOT EXISTS calendar_feed_tokens (
+        user_id    TEXT PRIMARY KEY,
+        token_enc  TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    )""",
 ]
 
 _MENTORSHIP_DDL = [
@@ -1228,7 +1687,8 @@ _MENTORSHIP_DDL = [
       slot_minutes INTEGER NOT NULL DEFAULT 60 CHECK (slot_minutes IN (30,60)),
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       languages TEXT NOT NULL DEFAULT '',
-      price_cents INTEGER NOT NULL DEFAULT 0 CHECK (price_cents BETWEEN 0 AND 100000)
+      price_cents INTEGER NOT NULL DEFAULT 0 CHECK (price_cents BETWEEN 0 AND 100000),
+      verification TEXT NOT NULL DEFAULT 'pending' CHECK (verification IN ('pending','verified','rejected'))
     )""",
     "CREATE INDEX IF NOT EXISTS idx_mentor_status ON mentor_profiles(status)",
     """CREATE TABLE IF NOT EXISTS mentor_availability (
@@ -1253,6 +1713,10 @@ _MENTORSHIP_DDL = [
         CHECK (status IN ('pending','confirmed','rejected','cancelled','completed')),
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       price_cents INTEGER NOT NULL DEFAULT 0,
+      payment_status TEXT NOT NULL DEFAULT 'none'
+        CHECK (payment_status IN ('none','unpaid','paid','refunded')),
+      stripe_session_id TEXT NOT NULL DEFAULT '',
+      payment_intent TEXT NOT NULL DEFAULT '',
       CHECK (end_ts > start_ts AND mentor_id <> learner_id)
     )""",
     "CREATE INDEX IF NOT EXISTS idx_booking_mentor ON mentorship_bookings(mentor_id, start_ts)",
@@ -1266,7 +1730,8 @@ _MENTORSHIP_DDL = [
       booking_id TEXT PRIMARY KEY REFERENCES mentorship_bookings(id) ON DELETE CASCADE,
       rating INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 5),
       comment TEXT NOT NULL DEFAULT '',
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT ''
     )""",
     """CREATE TRIGGER IF NOT EXISTS trg_mentorship_account_deleted
     AFTER UPDATE OF password_hash ON users
@@ -1282,6 +1747,8 @@ _MENTORSHIP_DDL = [
       DELETE FROM mentor_profiles WHERE user_id=NEW.id;
     END""",
 ]
+from progress_ddl import PROGRESS_DDL, FEEDBACK_DDL, SLOT_DDL
+_MENTORSHIP_DDL += PROGRESS_DDL + FEEDBACK_DDL + SLOT_DDL
 _DDL += _MENTORSHIP_DDL
 
 async def init_db(env):
@@ -1301,6 +1768,10 @@ async def init_db(env):
 
     legacy_alters = [
         "ALTER TABLE users ADD COLUMN legacy_user_id TEXT",
+        "ALTER TABLE mentorship_bookings ADD COLUMN payment_status TEXT NOT NULL DEFAULT 'none'"
+        " CHECK (payment_status IN ('none','unpaid','paid','refunded'))",
+        "ALTER TABLE mentorship_bookings ADD COLUMN stripe_session_id TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE mentorship_bookings ADD COLUMN payment_intent TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1",
         "ALTER TABLE users ADD COLUMN is_staff INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE users ADD COLUMN last_login TEXT",
@@ -1405,6 +1876,7 @@ async def init_db(env):
         )""",
         "CREATE INDEX IF NOT EXISTS idx_activity_materials_activity ON activity_materials(activity_id)",
         "CREATE INDEX IF NOT EXISTS idx_activity_materials_session ON activity_materials(session_id)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_activity_materials_r2_key ON activity_materials(file_r2_key) WHERE file_r2_key IS NOT NULL AND file_r2_key != ''",
         """CREATE TABLE IF NOT EXISTS legacy_records (
             id           TEXT PRIMARY KEY,
             legacy_model TEXT NOT NULL,
@@ -1599,6 +2071,101 @@ async def init_db(env):
             views INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (day, path)
         )""",
+                """CREATE TABLE IF NOT EXISTS activity_reviews (
+            id          TEXT PRIMARY KEY,
+            activity_id TEXT NOT NULL,
+            user_id     TEXT NOT NULL,
+            rating      INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 5),
+            review      TEXT NOT NULL DEFAULT '',
+            created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at  TEXT NOT NULL DEFAULT (datetime('now')),
+            UNIQUE (activity_id, user_id),
+            FOREIGN KEY (activity_id) REFERENCES activities(id) ON DELETE CASCADE,
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_activity_reviews_activity ON activity_reviews(activity_id, created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_activity_reviews_user ON activity_reviews(user_id)",
+
+                # Course assessments (quizzes and assignments attached to an activity)
+        """CREATE TABLE IF NOT EXISTS assessments (
+            id                 TEXT PRIMARY KEY,
+            activity_id        TEXT NOT NULL,
+            kind               TEXT NOT NULL CHECK (kind IN ('quiz','assignment')),
+            quiz_id            TEXT,
+            title              TEXT NOT NULL,
+            description        TEXT NOT NULL DEFAULT '',
+            is_mandatory       INTEGER NOT NULL DEFAULT 1,
+            pass_mark          INTEGER NOT NULL DEFAULT 70,
+            max_score          INTEGER NOT NULL DEFAULT 100,
+            max_attempts       INTEGER NOT NULL DEFAULT 1,
+            due_at             TEXT,
+            allow_late         INTEGER NOT NULL DEFAULT 0,
+            allowed_file_types TEXT NOT NULL DEFAULT 'pdf',
+            status             TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','published')),
+            display_order      INTEGER NOT NULL DEFAULT 0,
+            created_at         TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at         TEXT,
+            FOREIGN KEY (activity_id) REFERENCES activities(id) ON DELETE CASCADE,
+            FOREIGN KEY (quiz_id)     REFERENCES quizzes(id)
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_assessments_activity ON assessments(activity_id, display_order)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_assessments_quiz ON assessments(quiz_id) WHERE quiz_id IS NOT NULL",
+        """CREATE TABLE IF NOT EXISTS assessment_resources (
+            id            TEXT PRIMARY KEY,
+            assessment_id TEXT NOT NULL,
+            file_name     TEXT NOT NULL,
+            content_type  TEXT NOT NULL,
+            size_bytes    INTEGER NOT NULL DEFAULT 0,
+            r2_key        TEXT NOT NULL,
+            created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (assessment_id) REFERENCES assessments(id) ON DELETE CASCADE
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_assessment_resources_assessment ON assessment_resources(assessment_id)",
+
+        """CREATE TABLE IF NOT EXISTS assessment_submissions (
+            id            TEXT PRIMARY KEY,
+            assessment_id TEXT NOT NULL,
+            user_id       TEXT NOT NULL,
+            attempt_no    INTEGER NOT NULL,
+            file_name     TEXT,
+            content_type  TEXT,
+            size_bytes    INTEGER NOT NULL DEFAULT 0,
+            r2_key        TEXT,
+            answers       TEXT NOT NULL DEFAULT '',
+            notes         TEXT NOT NULL DEFAULT '',
+            is_late       INTEGER NOT NULL DEFAULT 0,
+            status        TEXT NOT NULL DEFAULT 'submitted'
+                          CHECK (status IN ('submitted','graded')),
+            score         INTEGER,
+            max_score     INTEGER NOT NULL DEFAULT 100,
+            percent       REAL,
+            feedback      TEXT NOT NULL DEFAULT '',
+            graded_by     TEXT,
+            graded_at     TEXT,
+            submitted_at  TEXT NOT NULL DEFAULT (datetime('now')),
+            UNIQUE (assessment_id, user_id, attempt_no),
+            FOREIGN KEY (assessment_id) REFERENCES assessments(id) ON DELETE CASCADE,
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_submissions_assessment ON assessment_submissions(assessment_id, status)",
+        "CREATE INDEX IF NOT EXISTS idx_submissions_user ON assessment_submissions(user_id)",
+        # Files whose row is gone but that are still in storage. The triggers fill it in the
+        # same transaction that removes the row, also when the row goes through a cascade.
+        """CREATE TABLE IF NOT EXISTS pending_file_deletions (
+            r2_key     TEXT PRIMARY KEY,
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )""",
+        """CREATE TRIGGER IF NOT EXISTS trg_assessment_resource_file_deleted
+            AFTER DELETE ON assessment_resources
+            BEGIN
+              INSERT OR IGNORE INTO pending_file_deletions (r2_key) VALUES (OLD.r2_key);
+            END""",
+        """CREATE TRIGGER IF NOT EXISTS trg_assessment_submission_file_deleted
+            AFTER DELETE ON assessment_submissions
+            WHEN OLD.r2_key IS NOT NULL
+            BEGIN
+              INSERT OR IGNORE INTO pending_file_deletions (r2_key) VALUES (OLD.r2_key);
+            END""",
     ]
     for sql in legacy_tables:
         await env.DB.prepare(sql).run()
@@ -1613,6 +2180,27 @@ def _is_no_such_table_error(exc: Exception) -> bool:
         return True
     cause = getattr(exc, "__cause__", None)
     return bool(cause and _NO_SUCH_TABLE_RE.search(str(cause) or ""))
+
+
+# Cloudflare D1 rejects queries with more bound parameters than this.
+_D1_MAX_BOUND_PARAMS = 100
+
+
+async def _d1_select_in(env, sql_prefix: str, values) -> list:
+    """Run ``<sql_prefix> IN (...)`` in D1-sized batches and return all rows.
+
+    Duplicate values are dropped, keeping first-seen order. ``sql_prefix`` is
+    inserted into the SQL as is, so it must only ever be trusted, hardcoded SQL.
+    Anything dynamic belongs in ``values``, which are always bound.
+    """
+    unique = list(dict.fromkeys(values))
+    rows = []
+    for start in range(0, len(unique), _D1_MAX_BOUND_PARAMS):
+        batch = unique[start:start + _D1_MAX_BOUND_PARAMS]
+        placeholders = ",".join(["?"] * len(batch))
+        res = await env.DB.prepare(f"{sql_prefix} IN ({placeholders})").bind(*batch).all()
+        rows.extend(res.results or [])
+    return rows
 
 
 def _empty_d1_result():
@@ -1839,7 +2427,7 @@ def validate_password_strength(password: str, username: str = "") -> Optional[st
 
 
 async def api_register(req, env):
-    rate_limit_resp = _check_auth_rate_limit(req, env, "register")
+    rate_limit_resp = await _check_auth_rate_limit(req, env, "register")
     if rate_limit_resp:
         return rate_limit_resp
 
@@ -1862,6 +2450,11 @@ async def api_register(req, env):
     role = "member"
 
     enc = env.ENCRYPTION_KEY
+    u_hash = blind_index(username, enc)
+    user_rate_resp = await _check_auth_rate_limit(req, env, "register_user", identifier=u_hash)
+    if user_rate_resp:
+        return user_rate_resp
+
     referred_by_user_id = ""
     if referral_code:
         referred_by_user_id = await _referrer_user_id_for_code(env, enc, referral_code)
@@ -1875,7 +2468,7 @@ async def api_register(req, env):
             " VALUES (?,?,?,?,?,?,?,?,?)"
         ).bind(
             uid,
-            blind_index(username, enc),
+            u_hash,
             blind_index(email,    enc),
             await encrypt_aes(name,     enc),
             await encrypt_aes(username, enc),
@@ -1931,7 +2524,7 @@ async def api_register(req, env):
 
 
 async def api_login(req, env):
-    rate_limit_resp = _check_auth_rate_limit(req, env, "login")
+    rate_limit_resp = await _check_auth_rate_limit(req, env, "login")
     if rate_limit_resp:
         return rate_limit_resp
 
@@ -1955,6 +2548,11 @@ async def api_login(req, env):
         row = await env.DB.prepare(
             "SELECT id,password_hash,role,name,username,email_verified FROM users WHERE email_hash=?"
         ).bind(e_hash).first()
+
+    account_key = row.id if row else u_hash
+    user_rate_resp = await _check_auth_rate_limit(req, env, "login_user", identifier=account_key)
+    if user_rate_resp:
+        return user_rate_resp
 
     if not row:
         return err("Invalid username or password", 401)
@@ -1981,6 +2579,17 @@ async def api_login(req, env):
             403,
         )
 
+    if is_legacy_password_hash(password_hash):
+        try:
+            new_hash = hash_password(password, stored_username)
+            await env.DB.prepare("UPDATE users SET password_hash=? WHERE id=? AND password_hash=?").bind(
+                new_hash, user_id, password_hash
+            ).run()
+        except Exception as exc:
+            # Login still succeeds; the hash is upgraded on a later login. Log only the error type.
+            warning = {"level": "warn", "where": "api_login.upgrade_password_hash", "error_type": type(exc).__name__}
+            print(json.dumps(warning))
+
     real_role = await decrypt_aes(role_enc, enc)
     real_name = await decrypt_aes(name_enc, enc)
     if not real_role or real_role == "[decryption error]":
@@ -2001,6 +2610,304 @@ async def api_login(req, env):
                   "avatar_url": (getattr(profile_row, "avatar_url", "") or "") if profile_row else ""}},
         "Login successful",
     )
+
+
+def _base64url_encode(value: bytes) -> str:
+    return base64.urlsafe_b64encode(value).decode("ascii").rstrip("=")
+
+
+def _base64url_decode(value: str) -> bytes:
+    return base64.urlsafe_b64decode(value + "=" * ((4 - len(value) % 4) % 4))
+
+
+def _google_oauth_origin(url):
+    try:
+        parsed = urlparse(url)
+        default_port = {"http": 80, "https": 443}.get(parsed.scheme)
+        if not default_port or not parsed.hostname or parsed.username is not None:
+            return None
+        port = parsed.port
+        return parsed.scheme, parsed.hostname, default_port if port is None else port
+    except ValueError:
+        return None
+
+
+def _google_oauth_config(env, url):
+    """Return (client id, secret, redirect URI) for the site address in `url`, or None."""
+    client_id = getattr(env, "GOOGLE_CLIENT_ID", "")
+    client_secret = getattr(env, "GOOGLE_CLIENT_SECRET", "")
+    redirect_uri = getattr(env, "GOOGLE_REDIRECT_URI", "")
+    if not all(isinstance(value, str) for value in (client_id, client_secret, redirect_uri)):
+        return None
+    client_id, client_secret, redirect_uri = (
+        client_id.strip(), client_secret.strip(), redirect_uri.strip()
+    )
+    if not client_id or not client_secret or not redirect_uri:
+        return None
+    if _google_oauth_origin(redirect_uri) is None:
+        return None
+    parsed_redirect = urlparse(redirect_uri)
+    is_local = parsed_redirect.hostname in ("localhost", "127.0.0.1", "::1")
+    if (parsed_redirect.scheme != ("http" if is_local else "https")
+            or not parsed_redirect.netloc
+            or parsed_redirect.path != "/api/auth/google/callback"
+            or parsed_redirect.query or parsed_redirect.fragment):
+        return None
+    # The site is also served on subdomains (www, learn). Each one signs in on itself,
+    # so each callback must be registered with Google.
+    origin = _google_oauth_origin(url)
+    if (not is_local and origin and origin[0] == "https" and origin[2] == 443
+            and origin[1].endswith("." + parsed_redirect.hostname)):
+        redirect_uri = f"https://{origin[1]}/api/auth/google/callback"
+    return client_id, client_secret, redirect_uri
+
+
+def _cookie_value(req, name: str) -> str:
+    cookie_header = req.headers.get("Cookie") or req.headers.get("cookie") or ""
+    for item in cookie_header.split(";"):
+        key, sep, value = item.strip().partition("=")
+        if sep and key == name:
+            return value
+    return ""
+
+
+def _google_oauth_cookie(value: str, max_age: int) -> str:
+    return (
+        f"{_GOOGLE_OAUTH_COOKIE}={value}; Path=/; "
+        f"Max-Age={max_age}; HttpOnly; Secure; SameSite=Lax"
+    )
+
+
+async def api_google_oauth_start(req, env):
+    """Start a Google OIDC authorization-code flow protected by state and PKCE."""
+    config = _google_oauth_config(env, req.url)
+    if not config:
+        return err("Google sign-in is not configured", 503)
+    if _google_oauth_origin(req.url) != _google_oauth_origin(config[2]):
+        return err("Open the login page on the configured Google callback origin.", 400)
+    params = parse_qs(urlparse(req.url).query)
+    transaction = (params.get("transaction") or [""])[0]
+    if not re.fullmatch(r"[a-f0-9]{64}", transaction):
+        return err("Start Google sign-in from the login page.", 400)
+    referral = (params.get("referral_code") or [""])[0].strip()
+    if len(referral) > 128:
+        return err("Invalid referral code", 400)
+    rate_limit_resp = await _check_auth_rate_limit(req, env, "google_oauth_start")
+    if rate_limit_resp:
+        return rate_limit_resp
+    client_id, _client_secret, redirect_uri = config
+    state = _base64url_encode(os.urandom(32))
+    verifier = _base64url_encode(os.urandom(48))
+    nonce = _base64url_encode(os.urandom(32))
+    challenge = _base64url_encode(hashlib.sha256(verifier.encode("ascii")).digest())
+    context = await encrypt_aes(json.dumps({"transaction": transaction,
+        "referral": referral, "expires": int(time.time()) + 600}), env.ENCRYPTION_KEY)
+    cookie = _google_oauth_cookie(f"{state}.{verifier}.{nonce}.{_base64url_encode(context.encode())}", 600)
+    authorization_url = "https://accounts.google.com/o/oauth2/v2/auth?" + urlencode({
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": "openid email profile",
+        "state": state,
+        "nonce": nonce,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+        "prompt": "select_account",
+    })
+    return Response("", status=302, headers={"Location": authorization_url, "Set-Cookie": cookie,
+                                                   "Cache-Control": "no-store", **_CORS})
+
+
+async def _verify_google_id_token(id_token: str, client_id: str, expected_nonce: str):
+    """Verify Google's OIDC JWT signature and identity claims using Google's JWKS."""
+    try:
+        parts = id_token.split(".")
+        if len(parts) != 3:
+            return None
+        header = json.loads(_base64url_decode(parts[0]).decode("utf-8"))
+        claims = json.loads(_base64url_decode(parts[1]).decode("utf-8"))
+        if header.get("alg") != "RS256" or not header.get("kid"):
+            return None
+
+        jwks_response = await js.fetch("https://www.googleapis.com/oauth2/v3/certs")
+        if not jwks_response.ok:
+            return None
+        jwks = json.loads(await jwks_response.text())
+        jwk = next((key for key in jwks.get("keys", []) if key.get("kid") == header["kid"]
+                    and key.get("kty") == "RSA" and key.get("use", "sig") == "sig"
+                    and key.get("alg", "RS256") == "RS256"), None)
+        if not jwk:
+            return None
+        key = await js.crypto.subtle.importKey(
+            "jwk", to_js(jwk, dict_converter=js.Object.fromEntries),
+            to_js({"name": "RSASSA-PKCS1-v1_5", "hash": "SHA-256"}, dict_converter=js.Object.fromEntries),
+            False, to_js(["verify"]),
+        )
+        signing_input = f"{parts[0]}.{parts[1]}".encode("ascii")
+        signature = js.Uint8Array.new(_base64url_decode(parts[2]))
+        data = js.Uint8Array.new(signing_input)
+        valid_signature = await js.crypto.subtle.verify(
+            to_js({"name": "RSASSA-PKCS1-v1_5"}, dict_converter=js.Object.fromEntries),
+            key, signature, data,
+        )
+        now = int(time.time())
+        issuer = claims.get("iss")
+        issued_at = claims.get("iat")
+        if (not valid_signature or issuer not in ("accounts.google.com", "https://accounts.google.com")
+                or claims.get("aud") != client_id or claims.get("nonce") != expected_nonce
+                or not isinstance(claims.get("sub"), str) or not claims["sub"]
+                or not isinstance(claims.get("email"), str) or not claims["email"]
+                or claims.get("email_verified") not in (True, "true")
+                or not isinstance(claims.get("exp"), (int, float)) or claims["exp"] <= now
+                or not isinstance(issued_at, (int, float)) or issued_at > now + 60):
+            return None
+        return claims
+    except Exception:
+        return None
+
+
+async def _google_issue_platform_token(user_row, env):
+    """Return the platform token response for an already resolved user row."""
+    enc = env.ENCRYPTION_KEY
+    username = await decrypt_aes(user_row.username, enc)
+    role = await decrypt_aes(user_row.role, enc)
+    name = await decrypt_aes(user_row.name, enc)
+    if any(not value or value == "[decryption error]" for value in (username, role)):
+        return None
+    ttl_val = getattr(env, "JWT_TTL_SECONDS", None)
+    try:
+        ttl_seconds = int(ttl_val) if ttl_val is not None else DEFAULT_JWT_TTL_SECONDS
+    except (ValueError, TypeError):
+        ttl_seconds = DEFAULT_JWT_TTL_SECONDS
+    token = create_token(user_row.id, username, role, env.JWT_SECRET, ttl_seconds=ttl_seconds)
+    return {"token": token, "user": {"id": user_row.id, "username": username, "name": name,
+            "role": role}}
+
+
+async def api_google_oauth_callback(req, env):
+    """Validate the OAuth response, resolve/link the account, then issue a platform token."""
+    config = _google_oauth_config(env, req.url)
+    if not config:
+        return err("Google sign-in is not configured", 503)
+    if _google_oauth_origin(req.url) != _google_oauth_origin(config[2]):
+        return err("Google callback origin mismatch", 400)
+    params = parse_qs(urlparse(req.url).query)
+    state = (params.get("state") or [""])[0]
+    code = (params.get("code") or [""])[0]
+    cookie_parts = _cookie_value(req, _GOOGLE_OAUTH_COOKIE).split(".")
+    clear_cookie = _google_oauth_cookie("", 0)
+    rate_limit_resp = await _check_auth_rate_limit(req, env, "google_oauth_callback")
+    if rate_limit_resp:
+        return Response("Too many Google sign-in attempts. Please wait and try again.", status=429,
+                        headers={"Content-Type": "text/plain", "Set-Cookie": clear_cookie, **_CORS})
+    if (len(cookie_parts) != 4 or not state or not code
+            or not _hmac.compare_digest(cookie_parts[0], state)):
+        return Response("Invalid or expired Google sign-in request. Please try again.", status=400,
+                        headers={"Content-Type": "text/plain", "Set-Cookie": clear_cookie, **_CORS})
+
+    client_id, client_secret, redirect_uri = config
+    verifier, nonce = cookie_parts[1], cookie_parts[2]
+    try:
+        context = json.loads(await decrypt_aes(
+            _base64url_decode(cookie_parts[3]).decode(), env.ENCRYPTION_KEY))
+        if context["expires"] <= time.time():
+            return Response("Google sign-in expired. Please try again.", status=400,
+                            headers={"Set-Cookie": clear_cookie})
+        token_options = to_js({
+            "method": "POST",
+            "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+            "body": urlencode({"code": code, "client_id": client_id, "client_secret": client_secret,
+                "redirect_uri": redirect_uri, "grant_type": "authorization_code", "code_verifier": verifier}),
+        }, dict_converter=js.Object.fromEntries)
+        token_response = await js.fetch("https://oauth2.googleapis.com/token", token_options)
+        if not token_response.ok:
+            return Response("Google sign-in failed. Please try again.", status=401,
+                            headers={"Content-Type": "text/plain", "Set-Cookie": clear_cookie, **_CORS})
+        token_data = json.loads(await token_response.text())
+        claims = await _verify_google_id_token(token_data.get("id_token", ""), client_id, nonce)
+        if not claims:
+            return Response("Google identity could not be verified. Please try again.", status=401,
+                            headers={"Content-Type": "text/plain", "Set-Cookie": clear_cookie, **_CORS})
+
+        enc = env.ENCRYPTION_KEY
+        email = claims["email"].strip().lower()
+        email_hash = blind_index(email, enc)
+        sub_hash = blind_index("google:" + claims["sub"], enc)
+        row = await env.DB.prepare(
+            "SELECT id,username,name,email,role,email_verified,google_sub_hash,email_hash FROM users WHERE google_sub_hash=?"
+        ).bind(sub_hash).first()
+        if not row:
+            row = await env.DB.prepare(
+                "SELECT id,username,name,email,role,email_verified,google_sub_hash,email_hash FROM users WHERE email_hash=?"
+            ).bind(email_hash).first()
+        if row:
+            if not row.email_verified:
+                return Response("This email already has an unverified account. Sign in with your password and verify it first.",
+                                status=409, headers={"Content-Type": "text/plain", "Set-Cookie": clear_cookie, **_CORS})
+            existing_sub = getattr(row, "google_sub_hash", None)
+            if existing_sub and not _hmac.compare_digest(existing_sub, sub_hash):
+                return Response("This account is linked to a different Google account.", status=409,
+                                headers={"Content-Type": "text/plain", "Set-Cookie": clear_cookie, **_CORS})
+            if not existing_sub:
+                if not (email.endswith("@gmail.com") or claims.get("hd")):
+                    return Response("Sign in with your existing password to access this account. "
+                                    "This Google email cannot be linked automatically.", status=409,
+                                    headers={"Set-Cookie": clear_cookie, "Content-Type": "text/plain"})
+                await env.DB.prepare(
+                    "UPDATE users SET google_sub_hash=?,google_sub=? WHERE id=? AND google_sub_hash IS NULL"
+                    " AND email_verified=1 AND email_hash=?"  # unchanged if the account was deleted meanwhile
+                ).bind(sub_hash, await encrypt_aes(claims["sub"], enc), row.id, email_hash).run()
+                linked_row = await env.DB.prepare(
+                    "SELECT google_sub_hash FROM users WHERE id=?"
+                ).bind(row.id).first()
+                if (not linked_row or not getattr(linked_row, "google_sub_hash", None)
+                        or not _hmac.compare_digest(linked_row.google_sub_hash, sub_hash)):
+                    return Response("This account was linked to another Google account. Please sign in again.", status=409,
+                                    headers={"Content-Type": "text/plain", "Set-Cookie": clear_cookie, **_CORS})
+        else:
+            referred_by_user_id = ""
+            if context["referral"]:
+                referred_by_user_id = await _referrer_user_id_for_code(env, enc, context["referral"])
+                if not referred_by_user_id:
+                    return Response("Invalid referral code. Please check and try again.", status=400,
+                                    headers={"Set-Cookie": clear_cookie})
+            username_base = re.sub(r"[^a-z0-9_]", "", email.split("@", 1)[0].lower())[:24] or "learner"
+            username = f"{username_base}_{_base64url_encode(os.urandom(6)).lower()}"
+            uid = new_id()
+            await env.DB.prepare(
+                "INSERT INTO users (id,username_hash,email_hash,name,username,email,password_hash,role,email_verified,google_sub_hash,google_sub) "
+                "VALUES (?,?,?,?,?,?,?,?,1,?,?)"
+            ).bind(uid, blind_index(username, enc), email_hash,
+                await encrypt_aes((claims.get("name") or username)[:160], enc),
+                await encrypt_aes(username, enc), await encrypt_aes(email, enc),
+                hash_password(_base64url_encode(os.urandom(48)), username), await encrypt_aes("member", enc),
+                sub_hash, await encrypt_aes(claims["sub"], enc)).run()
+            try:
+                await _ensure_user_profile(env, uid, enc, referred_by_user_id)
+            except Exception:
+                # Let signup retry with the referral instead of finding a partial account.
+                try:
+                    await env.DB.prepare("DELETE FROM users WHERE id=?").bind(uid).run()
+                except Exception as cleanup_exc:
+                    await capture_exception(cleanup_exc, req, env, "api_google_oauth_callback.rollback_signup")
+                raise
+            await _seed_notification_preferences(env, uid)
+            row = SimpleNamespace(id=uid, username=await encrypt_aes(username, enc),
+                                  name=await encrypt_aes((claims.get("name") or username)[:160], enc),
+                                  role=await encrypt_aes("member", enc))
+
+        auth_data = await _google_issue_platform_token(row, env)
+        if not auth_data:
+            return Response("Google sign-in failed. Please try again.", status=500,
+                            headers={"Content-Type": "text/plain", "Set-Cookie": clear_cookie, **_CORS})
+        auth_data["transaction"] = context["transaction"]
+        fragment = _base64url_encode(json.dumps(auth_data, separators=(",", ":")).encode("utf-8"))
+        return Response("", status=302, headers={"Location": "/login#google_auth=" + fragment,
+            "Set-Cookie": clear_cookie, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", **_CORS})
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_google_oauth_callback")
+        return Response("Google sign-in failed. Please try again.", status=500,
+                        headers={"Content-Type": "text/plain", "Set-Cookie": clear_cookie, **_CORS})
 
 
 async def api_verify_email(req, env):
@@ -2117,6 +3024,10 @@ async def api_resend_verification(req, env):
 
 async def api_forgot_password(req, env):
     """POST /api/forgot-password — generate and email a password reset link."""
+    rate_limit_resp = await _check_auth_rate_limit(req, env, "forgot_password")
+    if rate_limit_resp:
+        return rate_limit_resp
+
     body, bad_resp = await parse_json_object(req)
     if bad_resp:
         return bad_resp
@@ -2125,11 +3036,14 @@ async def api_forgot_password(req, env):
     if not email:
         return err("Email address is required")
 
-    # Always return the same message to prevent account-existence enumeration.
-    _GENERIC_OK = "If an account with that email exists, a password reset link has been sent."
-
     enc        = env.ENCRYPTION_KEY
     email_hash = blind_index(email, enc)
+    user_rate_resp = await _check_auth_rate_limit(req, env, "forgot_password_user", identifier=email_hash)
+    if user_rate_resp:
+        return user_rate_resp
+
+    # Always return the same message to prevent account-existence enumeration.
+    _GENERIC_OK = "If an account with that email exists, a password reset link has been sent."
 
     try:
         user_row = await env.DB.prepare(
@@ -2253,42 +3167,219 @@ async def api_reset_password(req, env):
     return ok(None, "Password reset successfully. You can now sign in with your new password.")
 
 
-_ACTIVITY_LIST_CACHE_SECONDS = 15
+_ACTIVITY_LIST_CACHE_SECONDS = 60
+_PUBLIC_ACTIVITY_STATUSES = frozenset({"published", "waitlist"})
+_HOST_SCOPED_LIST_STATUSES = frozenset({"draft", "archived", "all"})
+
+
+def _activity_status_is_public(status) -> bool:
+    """Catalog-visible statuses. draft/archived are host-only."""
+    return (status or "published") in _PUBLIC_ACTIVITY_STATUSES
+
+
+def _empty_activity_list_payload(page: int = 1, page_size=None) -> Dict[str, Any]:
+    return {
+        "activities": [],
+        "pagination": {
+            "page": page,
+            "page_size": page_size or 0,
+            "total": 0,
+            "total_pages": 1,
+        },
+    }
+
+
+# Building these pages lists every activity, which costs so much that Cloudflare stops the
+# Worker (error 1102) when one copy of it does that a few times in a row. They are the same
+# for every visitor, so visitors get them from the edge cache.
+_EDGE_CACHED_PAGES = ("/", "/activity")
+
+
+async def _edge_cache_get(req):
+    """Return (cached response or None, cache key or None when this request can't be cached)."""
+    cache = getattr(getattr(js, "caches", None), "default", None)
+    if cache is None or req.method.upper() != "GET" or req.headers.get("Authorization"):
+        return None, None
+    try:
+        key = js.Request.new(req.url)
+        return await cache.match(key) or None, key
+    except Exception:
+        return None, None
+
+
+async def _edge_cache_put(key, body: str, headers: Dict[str, str], where: str) -> None:
+    """Keep a response for as long as its Cache-Control header says. Never raises."""
+    if key is None:
+        return
+    try:
+        await js.caches.default.put(
+            key, js.Response.new(body, to_js({"headers": headers}, dict_converter=js.Object.fromEntries))
+        )
+    except Exception as exc:
+        print(json.dumps({"level": "warn", "where": where + ".cache_put", "error": str(exc)}))
 
 
 async def api_list_activities_cached(req, env):
     """Serve the public catalog from the edge cache; it's identical for every visitor."""
-    cache = getattr(getattr(js, "caches", None), "default", None)
-    if req.headers.get("Authorization"):
-        cache = None
-    key = None
-    if cache is not None:
-        try:
-            key = js.Request.new(req.url)
-            hit = await cache.match(key)
-            if hit:
-                return Response(
-                    await hit.text(),
-                    headers={"Content-Type": "application/json", "X-Cache": "HIT", **_CORS},
-                )
-        except Exception:
-            key = None
+    hit, key = await _edge_cache_get(req)
+    if hit is not None:
+        return hit
     body = json.dumps(await _activity_list_payload(req, env))
-    if key is not None:
-        try:
-            await cache.put(key, js.Response.new(body, to_js({
-                "headers": {
-                    "Content-Type": "application/json",
-                    "Cache-Control": f"public, max-age={_ACTIVITY_LIST_CACHE_SECONDS}",
-                },
-            }, dict_converter=js.Object.fromEntries)))
-        except Exception as exc:
-            print(json.dumps({"level": "warn", "where": "api_list_activities_cached.cache_put", "error": str(exc)}))
-    return Response(body, headers={"Content-Type": "application/json", "X-Cache": "MISS", **_CORS})
+    headers = {"Content-Type": "application/json", **_CORS}
+    await _edge_cache_put(
+        key, body,
+        {**headers, "X-Cache": "HIT", "Cache-Control": f"public, max-age={_ACTIVITY_LIST_CACHE_SECONDS}"},
+        "api_list_activities_cached",
+    )
+    return Response(body, headers={**headers, "X-Cache": "MISS"})
 
 
 async def api_list_activities(req, env):
     return json_resp(await _activity_list_payload(req, env))
+
+
+def _parse_tag_names(raw: Any) -> list:
+    """Parse aggregated tag names from JSON array, comma-separated string, or sequence."""
+    if not raw:
+        return []
+    items = raw if isinstance(raw, (list, tuple)) else None
+    if items is None:
+        raw_s = str(raw).strip()
+        if not raw_s:
+            return []
+        if raw_s.startswith("["):
+            try:
+                parsed = json.loads(raw_s)
+                if isinstance(parsed, list):
+                    items = parsed
+            except Exception:
+                items = None
+        if items is None:
+            items = raw_s.split(",")
+    seen = set()
+    tags = []
+    for item in items:
+        if item is None:
+            continue
+        name = str(item).strip()
+        if name and name not in seen:
+            seen.add(name)
+            tags.append(name)
+    return tags
+
+
+def _build_activity_list_query(
+    *,
+    atype: Optional[str] = None,
+    fmt: Optional[str] = None,
+    tag: Optional[str] = None,
+    status: str = "catalog",
+    host_id: Optional[str] = None,
+    featured_first: bool = False,
+    limit: Optional[int] = None,
+):
+    """Build a single SQLite aggregate query for activity listings with tags."""
+    base_q = (
+        "SELECT a.id,a.title,a.description,a.type,a.format,a.schedule_type,"
+        "a.created_at,a.status,a.slug,a.image_url,a.price_cents,a.price_currency,"
+        "a.max_students,a.level,a.is_featured,u.name AS host_name_enc,"
+        "(SELECT COUNT(*) FROM enrollments WHERE activity_id=a.id AND status='active')"
+        " AS participant_count,"
+        "(SELECT COUNT(*) FROM activity_interest WHERE activity_id=a.id AND status='interested' AND user_id<>a.host_id)"
+        " AS interest_count,"
+        "(SELECT COUNT(*) FROM sessions WHERE activity_id=a.id) AS session_count,"
+        "CASE WHEN COUNT(t.name)=0 THEN '[]' ELSE json_group_array(t.name) END AS tag_names"
+        " FROM activities a"
+        " JOIN users u ON a.host_id=u.id"
+        " LEFT JOIN activity_tags at2 ON at2.activity_id=a.id"
+        " LEFT JOIN tags t ON at2.tag_id=t.id"
+    )
+    clauses = []
+    binds = []
+    if host_id:
+        clauses.append("a.host_id=?")
+        binds.append(host_id)
+    if tag:
+        clauses.append(
+            "EXISTS (SELECT 1 FROM activity_tags atf JOIN tags tf ON tf.id=atf.tag_id"
+            " WHERE atf.activity_id=a.id AND tf.name=?)"
+        )
+        binds.append(tag)
+    if status == "catalog":
+        clauses.append("COALESCE(a.status,'published') IN ('published','waitlist')")
+    elif status != "all":
+        clauses.append("a.status=?")
+        binds.append(status)
+    if atype:
+        clauses.append("a.type=?")
+        binds.append(atype)
+    if fmt:
+        clauses.append("a.format=?")
+        binds.append(fmt)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    order_clause = (
+        " ORDER BY a.is_featured DESC, a.created_at DESC"
+        if featured_first
+        else " ORDER BY a.created_at DESC"
+    )
+    sql = base_q + where + " GROUP BY a.id" + order_clause
+    if limit is not None:
+        sql += " LIMIT ?"
+        binds.append(int(limit))
+    return sql, binds
+
+
+async def _serialize_activity_rows(rows, enc: str, *, search: str = "") -> list:
+    """Batch-decrypt descriptions and host names and serialize activity rows."""
+    if not rows:
+        return []
+    plain_map = await _batch_decrypt_aes(
+        (
+            val
+            for row in rows
+            for val in (
+                getattr(row, "description", "") or "",
+                getattr(row, "host_name_enc", "") or "",
+            )
+        ),
+        enc,
+    )
+    activities = []
+    search_l = (search or "").lower()
+    for row in rows:
+        desc = plain_map.get(getattr(row, "description", "") or "", "")
+        host_name = plain_map.get(getattr(row, "host_name_enc", "") or "", "")
+        if search_l and (
+            search_l not in (row.title or "").lower()
+            and search_l not in (desc or "").lower()
+        ):
+            continue
+        raw_tags = getattr(row, "tag_names", None)
+        if raw_tags is None:
+            raw_tags = getattr(row, "tags", None)
+        activities.append({
+            "id":                row.id,
+            "title":             row.title,
+            "description":       desc,
+            "type":              row.type,
+            "format":            row.format,
+            "schedule_type":     row.schedule_type,
+            "status":            getattr(row, "status", "published"),
+            "slug":              getattr(row, "slug", "") or "",
+            "image_url":         getattr(row, "image_url", "") or "",
+            "price_cents":       int(getattr(row, "price_cents", 0) or 0),
+            "price_currency":    getattr(row, "price_currency", "USD") or "USD",
+            "max_students":      getattr(row, "max_students", 0) or 0,
+            "level":             getattr(row, "level", "") or "",
+            "is_featured":       bool(getattr(row, "is_featured", 0)),
+            "host_name":         host_name,
+            "participant_count": int(getattr(row, "participant_count", 0) or 0),
+            "interest_count":    int(getattr(row, "interest_count", 0) or 0),
+            "session_count":     int(getattr(row, "session_count", 0) or 0),
+            "tags":              _parse_tag_names(raw_tags),
+            "created_at":        row.created_at,
+        })
+    return activities
 
 
 async def _activity_list_payload(req, env):
@@ -2313,44 +3404,20 @@ async def _activity_list_payload(req, env):
     except Exception:
         page_size = None
 
-    base_q = (
-        "SELECT a.id,a.title,a.description,a.type,a.format,a.schedule_type,"
-        "a.created_at,a.status,a.slug,a.image_url,a.price_cents,a.price_currency,"
-        "a.max_students,a.level,a.is_featured,u.name AS host_name_enc,"
-        "(SELECT COUNT(*) FROM enrollments WHERE activity_id=a.id AND status='active')"
-        " AS participant_count,"
-        "(SELECT COUNT(*) FROM activity_interest WHERE activity_id=a.id AND status='interested')"
-        " AS interest_count,"
-        "(SELECT COUNT(*) FROM sessions WHERE activity_id=a.id) AS session_count"
-        " FROM activities a JOIN users u ON a.host_id=u.id"
+    # draft/archived/all are host dashboards — never dump every host's private rows.
+    host_scope_id = None
+    if status in _HOST_SCOPED_LIST_STATUSES:
+        user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+        if not user:
+            return _empty_activity_list_payload(page, page_size)
+        host_scope_id = user["id"]
+
+    sql, binds = _build_activity_list_query(
+        atype=atype, fmt=fmt, tag=tag, status=status, host_id=host_scope_id,
     )
 
     async def fetch_activities():
-        join = ""
-        clauses = []
-        binds = []
-        if tag:
-            tag_row = await env.DB.prepare(
-                "SELECT id FROM tags WHERE name=?"
-            ).bind(tag).first()
-            if not tag_row:
-                return _empty_d1_result()
-            join = " JOIN activity_tags at2 ON at2.activity_id=a.id"
-            clauses.append("at2.tag_id=?")
-            binds.append(tag_row.id)
-        if status == "catalog":
-            clauses.append("COALESCE(a.status,'published') IN ('published','waitlist')")
-        elif status != "all":
-            clauses.append("a.status=?")
-            binds.append(status)
-        if atype:
-            clauses.append("a.type=?")
-            binds.append(atype)
-        if fmt:
-            clauses.append("a.format=?")
-            binds.append(fmt)
-        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-        stmt = env.DB.prepare(base_q + join + where + " ORDER BY a.created_at DESC")
+        stmt = env.DB.prepare(sql)
         return await stmt.bind(*binds).all() if binds else await stmt.all()
 
     try:
@@ -2362,53 +3429,7 @@ async def _activity_list_payload(req, env):
         res = await fetch_activities()
 
     rows = list(res.results or [])
-    tag_map = {}
-    if rows:
-        try:
-            placeholders = ",".join(["?"] * len(rows))
-            tag_res = await env.DB.prepare(
-                "SELECT at2.activity_id,t.name FROM tags t"
-                " JOIN activity_tags at2 ON at2.tag_id=t.id"
-                f" WHERE at2.activity_id IN ({placeholders})"
-            ).bind(*[row.id for row in rows]).all()
-            for tag_row in tag_res.results or []:
-                tag_map.setdefault(tag_row.activity_id, []).append(tag_row.name)
-        except Exception:
-            tag_map = {}
-
-    activities = []
-    search_l = (search or "").lower()
-    for row in rows:
-        desc      = await decrypt_aes(row.description or "", enc)
-        host_name = await decrypt_aes(row.host_name_enc or "", enc)
-        if search_l and (
-            search_l not in (row.title or "").lower()
-            and search_l not in (desc or "").lower()
-        ):
-            continue
-
-        activities.append({
-            "id":                row.id,
-            "title":             row.title,
-            "description":       desc,
-            "type":              row.type,
-            "format":            row.format,
-            "schedule_type":     row.schedule_type,
-            "status":            getattr(row, "status", "published"),
-            "slug":              getattr(row, "slug", "") or "",
-            "image_url":         getattr(row, "image_url", "") or "",
-            "price_cents":       int(getattr(row, "price_cents", 0) or 0),
-            "price_currency":    getattr(row, "price_currency", "USD") or "USD",
-            "max_students":      getattr(row, "max_students", 0) or 0,
-            "level":             getattr(row, "level", "") or "",
-            "is_featured":       bool(getattr(row, "is_featured", 0)),
-            "host_name":         host_name,
-            "participant_count": row.participant_count,
-            "interest_count":    int(getattr(row, "interest_count", 0) or 0),
-            "session_count":     row.session_count,
-            "tags":              tag_map.get(row.id, []),
-            "created_at":        row.created_at,
-        })
+    activities = await _serialize_activity_rows(rows, enc, search=search or "")
 
     total = len(activities)
     if page_size:
@@ -2643,6 +3664,10 @@ async def api_get_activity(activity_ref: str, req, env):
         ).bind(activity_ref).first()
     if not act:
         return err("Activity not found", 404)
+
+    is_host = bool(user and act.host_uid == user["id"])
+    if not _activity_status_is_public(getattr(act, "status", "published")) and not is_host:
+        return err("Activity not found", 404)
     act_id = act.id
 
     enrollment  = None
@@ -2656,7 +3681,8 @@ async def api_get_activity(activity_ref: str, req, env):
             "SELECT id,role,status FROM enrollments"
             " WHERE activity_id=? AND user_id=?"
         ).bind(act_id, user["id"]).first()
-        is_enrolled = enrollment is not None
+        # A certificate turns "active" into "completed"; only cancelled enrollments lose access.
+        is_enrolled = bool(enrollment and getattr(enrollment, "status", None) in ("active", "completed"))
         completion = await env.DB.prepare(
             "SELECT id,kind,completed_at FROM activity_completions"
             " WHERE activity_id=? AND user_id=? ORDER BY completed_at DESC LIMIT 1"
@@ -2666,9 +3692,7 @@ async def api_get_activity(activity_ref: str, req, env):
             "SELECT id,status,created_at FROM activity_interest"
             " WHERE activity_id=? AND user_id=?"
         ).bind(act_id, user["id"]).first()
-        user_interested = interest is not None
-
-    is_host = bool(user and act.host_uid == user["id"])
+        user_interested = bool(interest and getattr(interest, "status", None) == "interested")
 
     ses_res = await env.DB.prepare(
         "SELECT id,title,description,start_time,end_time,location,created_at"
@@ -2696,8 +3720,8 @@ async def api_get_activity(activity_ref: str, req, env):
         "SELECT COUNT(*) AS cnt FROM enrollments WHERE activity_id=? AND status='active'"
     ).bind(act_id).first()
     interest_count_row = await env.DB.prepare(
-        "SELECT COUNT(*) AS cnt FROM activity_interest WHERE activity_id=? AND status='interested'"
-    ).bind(act_id).first()
+        "SELECT COUNT(*) AS cnt FROM activity_interest WHERE activity_id=? AND status='interested' AND user_id<>?"
+    ).bind(act_id, act.host_uid).first()
 
     legacy_metadata = {}
     raw_metadata = await decrypt_aes(getattr(act, "legacy_metadata", "") or "", enc)
@@ -3022,9 +4046,8 @@ async def api_activity_calendar_ics(activity_ref: str, req, env):
     enc = getattr(env, "ENCRYPTION_KEY", "")
     jwt_secret = getattr(env, "JWT_SECRET", "")
 
-    params = parse_qs(urlparse(req.url).query)
-    token = (params.get("token") or [None])[0] or req.headers.get("Authorization")
-    user = verify_token(token or "", jwt_secret) if token and jwt_secret else None
+    auth_header = req.headers.get("Authorization")
+    user = verify_token(auth_header or "", jwt_secret)
 
     act = await env.DB.prepare(
         "SELECT a.*, u.name AS host_name_enc, u.id AS host_uid"
@@ -3044,6 +4067,14 @@ async def api_activity_calendar_ics(activity_ref: str, req, env):
             headers={"Content-Type": "text/plain; charset=utf-8", **_CORS},
         )
 
+    is_host = bool(user and act.host_uid == user.get("id"))
+    if not _activity_status_is_public(getattr(act, "status", "published")) and not is_host:
+        return Response(
+            "Activity not found\r\n",
+            status=404,
+            headers={"Content-Type": "text/plain; charset=utf-8", **_CORS},
+        )
+
     act_id = act.id
     act_title = act.title or "Activity"
     act_desc = ""
@@ -3053,7 +4084,6 @@ async def api_activity_calendar_ics(activity_ref: str, req, env):
         except Exception:
             act_desc = act.description
 
-    is_host = bool(user and act.host_uid == user.get("id"))
     is_enrolled = False
     if user and user.get("id") and not is_host:
         enrollment = await env.DB.prepare(
@@ -3133,20 +4163,134 @@ async def api_activity_calendar_ics(activity_ref: str, req, env):
         headers={
             "Content-Type": "text/calendar; charset=utf-8",
             "Content-Disposition": f'attachment; filename="{filename}"',
-            "Cache-Control": "public, max-age=60",
+            # The same URL serves public and unlocked content, so never share the latter.
+            "Cache-Control": "private, no-store" if auth_header else "public, max-age=60",
+            "Vary": "Authorization",
             **_CORS,
         },
     )
 
 
+async def _new_calendar_feed_token(enc: str) -> tuple:
+    """Return a new (plaintext, encrypted, hash) calendar feed token."""
+    token = generate_secure_token()
+    return token, await encrypt_aes(token, enc), hash_token(token)
+
+
+async def _get_or_create_calendar_feed_token(env, user_id: str) -> str:
+    """Return the user's calendar feed token, creating or repairing it when needed."""
+    enc = env.ENCRYPTION_KEY
+    select_sql = "SELECT token_enc, token_hash FROM calendar_feed_tokens WHERE user_id=?"
+
+    # Concurrent requests may both insert; only one wins and everyone reads that row.
+    _, token_enc, token_hash = await _new_calendar_feed_token(enc)
+    await env.DB.prepare(
+        "INSERT INTO calendar_feed_tokens (user_id, token_enc, token_hash) VALUES (?, ?, ?)"
+        " ON CONFLICT(user_id) DO NOTHING"
+    ).bind(user_id, token_enc, token_hash).run()
+    row = await env.DB.prepare(select_sql).bind(user_id).first()
+    token = await decrypt_aes(row.token_enc, enc)
+    if hash_token(token) == row.token_hash:
+        return token
+
+    # Unreadable ("[decryption error]" or garbage, e.g. after a key change): replace it,
+    # but only if no other request has replaced it already.
+    _, token_enc, token_hash = await _new_calendar_feed_token(enc)
+    await env.DB.prepare(
+        "UPDATE calendar_feed_tokens SET token_enc=?, token_hash=?, created_at=datetime('now')"
+        " WHERE user_id=? AND token_hash=?"
+    ).bind(token_enc, token_hash, user_id, row.token_hash).run()
+    row = await env.DB.prepare(select_sql).bind(user_id).first()
+    token = await decrypt_aes(row.token_enc, enc)
+    if hash_token(token) != row.token_hash:
+        raise RuntimeError("Calendar feed token could not be decrypted after replacement")
+    return token
+
+
+async def _reset_calendar_feed_token(env, user_id: str) -> str:
+    """Replace the user's calendar feed token, which revokes the previous feed URL."""
+    token, token_enc, token_hash = await _new_calendar_feed_token(env.ENCRYPTION_KEY)
+    await env.DB.prepare(
+        "INSERT INTO calendar_feed_tokens (user_id, token_enc, token_hash) VALUES (?, ?, ?)"
+        " ON CONFLICT(user_id) DO UPDATE SET"
+        " token_enc=excluded.token_enc, token_hash=excluded.token_hash, created_at=datetime('now')"
+    ).bind(user_id, token_enc, token_hash).run()
+    return token
+
+
+async def _calendar_feed_user(env, token: str) -> Optional[Dict[str, Any]]:
+    """Return {"id": ...} for the owner of a calendar feed token, or None if it is unknown."""
+    try:
+        row = await env.DB.prepare(
+            "SELECT t.user_id FROM calendar_feed_tokens t JOIN users u ON u.id=t.user_id "
+            "WHERE t.token_hash=? AND u.role <> 'deleted'"
+        ).bind(hash_token(token)).first()
+    except Exception as exc:
+        if _is_no_such_table_error(exc):
+            return None
+        raise
+    return {"id": row.user_id} if row else None
+
+
+def _calendar_feed_resp(data, status: int = 200):
+    """Return a JSON response that is never cached, because it can carry a feed token."""
+    return Response(
+        json.dumps(data),
+        status=status,
+        headers={"Content-Type": "application/json", "Cache-Control": "no-store", **_CORS},
+    )
+
+
+async def _calendar_feed_url_response(req, env, get_token, where: str):
+    """Authenticate by login JWT, then return the feed URL for the token from get_token."""
+    user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+    if not user or not user.get("id"):
+        return _calendar_feed_resp({"error": "Authentication required"}, 401)
+
+    try:
+        account = await env.DB.prepare("SELECT role FROM users WHERE id=?").bind(user["id"]).first()
+        if not account or account.role == "deleted":
+            return _calendar_feed_resp({"error": "Authentication required"}, 401)
+        try:
+            token = await get_token(env, user["id"])
+        except Exception as exc:
+            if not _is_no_such_table_error(exc):
+                raise
+            await init_db(env)
+            token = await get_token(env, user["id"])
+    except Exception as exc:
+        await capture_exception(exc, req, env, where)
+        return _calendar_feed_resp({"error": "Could not load the calendar feed URL"}, 500)
+
+    feed_url = f"{_frontend_url(env, req)}/api/calendar/user.ics?token={quote(token, safe='')}"
+    return _calendar_feed_resp({"feed_url": feed_url})
+
+
+async def api_get_calendar_feed(req, env):
+    """GET /api/calendar/feed — return the user's iCal feed URL, creating its token if missing."""
+    return await _calendar_feed_url_response(
+        req, env, _get_or_create_calendar_feed_token, "api_get_calendar_feed"
+    )
+
+
+async def api_reset_calendar_feed(req, env):
+    """POST /api/calendar/feed/reset — replace the feed token and return the new feed URL."""
+    return await _calendar_feed_url_response(
+        req, env, _reset_calendar_feed_token, "api_reset_calendar_feed"
+    )
+
+
 async def api_user_calendar_ics(req, env):
-    """GET /api/calendar/user.ics?token=... — iCal subscription feed for student/host schedule."""
+    """GET /api/calendar/user.ics — iCal schedule, by ?token=<feed token> or login JWT header."""
     enc = getattr(env, "ENCRYPTION_KEY", "")
     jwt_secret = getattr(env, "JWT_SECRET", "")
 
-    params = parse_qs(urlparse(req.url).query)
-    token = (params.get("token") or [None])[0] or req.headers.get("Authorization")
-    user = verify_token(token or "", jwt_secret) if token and jwt_secret else None
+    # A ?token= is only ever a calendar feed token: no login JWTs, no fallback to the header.
+    params = parse_qs(urlparse(req.url).query, keep_blank_values=True)
+    if "token" in params:
+        user = await _calendar_feed_user(env, params["token"][0])
+    else:
+        user = verify_token(req.headers.get("Authorization") or "", jwt_secret)
 
     if not user or not user.get("id"):
         return Response(
@@ -3247,7 +4391,8 @@ async def api_user_calendar_ics(req, env):
         headers={
             "Content-Type": "text/calendar; charset=utf-8",
             "Content-Disposition": 'inline; filename="my_schedule.ics"',
-            "Cache-Control": "private, max-age=180",
+            "Cache-Control": "private, no-store",
+            "Vary": "Authorization",
             **_CORS,
         },
     )
@@ -3300,6 +4445,9 @@ async def api_express_activity_interest(activity_ref: str, req, env):
     if not act:
         return err("Activity not found", 404)
 
+    if act.host_id == user["id"]:
+        return err("Hosts cannot join their own waiting room", 403)
+
     message = (body.get("message") or "").strip()[:500]
     interest_id = new_id()
     await env.DB.prepare(
@@ -3316,8 +4464,8 @@ async def api_express_activity_interest(activity_ref: str, req, env):
     ).run()
 
     count_row = await env.DB.prepare(
-        "SELECT COUNT(*) AS cnt FROM activity_interest WHERE activity_id=? AND status='interested'"
-    ).bind(act.id).first()
+        "SELECT COUNT(*) AS cnt FROM activity_interest WHERE activity_id=? AND status='interested' AND user_id<>?"
+    ).bind(act.id, act.host_id).first()
 
     await emit_event(env, "ACTIVITY_INTEREST_EXPRESSED", {
         "user_id": user["id"],
@@ -3330,6 +4478,105 @@ async def api_express_activity_interest(activity_ref: str, req, env):
         "activity_id": act.id,
         "interest_count": count_row.cnt if count_row else 1,
     }, "Interest recorded")
+
+
+async def _host_waitlist_activity(activity_ref, req, env):
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return None, err("Authentication required", 401)
+    act = await env.DB.prepare(
+        "SELECT id,slug,title,host_id,status FROM activities WHERE slug=? OR id=? LIMIT 1"
+    ).bind(activity_ref, activity_ref).first()
+    if not act:
+        return None, err("Activity not found", 404)
+    if act.host_id != user["id"]:
+        return None, err("Only the host can manage the waiting room", 403)
+    return act, None
+
+
+async def _waitlist_text(value, key, enc, fallback=""):
+    text = await decrypt_aes_with_key(value or "", key, enc)
+    return fallback if not text or text == "[decryption error]" else text
+
+
+async def api_activity_waitlist(activity_ref, req, env):
+    act, error = await _host_waitlist_activity(activity_ref, req, env)
+    if error:
+        return error
+
+    rows = await env.DB.prepare(
+        "SELECT u.name,i.message,i.created_at,COUNT(*) OVER () AS total"
+        " FROM activity_interest i JOIN users u ON u.id=i.user_id"
+        " WHERE i.activity_id=? AND i.status='interested' AND i.user_id<>?"
+        " ORDER BY i.created_at,i.rowid LIMIT 200"
+    ).bind(act.id, act.host_id).all()
+
+    enc = env.ENCRYPTION_KEY
+    key = await _import_aes_key(_derive_aes_key_bytes(enc))
+    learners = []
+    total = 0
+    for row in rows.results or []:
+        total = row.total
+        learners.append({
+            "name": await _waitlist_text(row.name, key, enc, "Learner"),
+            "message": await _waitlist_text(row.message, key, enc),
+            "joined_at": row.created_at,
+        })
+    return ok({"learners": learners, "total": total})
+
+
+async def api_open_activity(activity_ref, req, env):
+    act, error = await _host_waitlist_activity(activity_ref, req, env)
+    if error:
+        return error
+
+    if act.status != "waitlist":
+        return err("This class is no longer in the waiting room", 409)
+
+    try:
+        key = await _import_aes_key(_derive_aes_key_bytes(env.ENCRYPTION_KEY))
+        publish = env.DB.prepare(
+            "UPDATE activities SET status='published' WHERE id=? AND host_id=? AND status='waitlist'"
+        ).bind(act.id, act.host_id)
+        # D1 batches are transactional. Read eligibility at publication and
+        # roll back publication if the recipient query fails.
+        result, rows = await env.DB.batch([publish, _waitlist_recipients_query(env, act)])
+    except Exception as exc:
+        print(f"[WAITLIST_OPENED] Preparation failed: {type(exc).__name__}")
+        return err("Could not prepare invitations. Please try again.", 503)
+
+    meta = getattr(result, "meta", None)
+    changes = meta.get("changes") if isinstance(meta, dict) else getattr(meta, "changes", None)
+    if changes != 1:
+        return err("This class is no longer in the waiting room", 409)
+
+    await emit_event(env, "WAITLIST_OPENED", {
+        "activity_id": act.id,
+        "activity_title": act.title,
+        "slug": act.slug,
+        "recipients": list(rows.results or []),
+        "key": key,
+    })
+    return ok({"id": act.id, "status": "published"})
+
+
+async def api_leave_activity_waitlist(activity_ref, req, env):
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+    act = await env.DB.prepare(
+        "SELECT id,host_id FROM activities WHERE slug=? OR id=? LIMIT 1"
+    ).bind(activity_ref, activity_ref).first()
+    if not act:
+        return err("Activity not found", 404)
+
+    await env.DB.prepare(
+        "DELETE FROM activity_interest WHERE activity_id=? AND user_id=?"
+    ).bind(act.id, user["id"]).run()
+    count = await env.DB.prepare(
+        "SELECT COUNT(*) AS cnt FROM activity_interest WHERE activity_id=? AND status='interested' AND user_id<>?"
+    ).bind(act.id, act.host_id).first()
+    return ok({"interest_count": count.cnt})
 
 
 async def api_generate_certificate(request, env, target_id):
@@ -3361,28 +4608,24 @@ async def api_generate_certificate(request, env, target_id):
     if enrollment.status == "cancelled":
         return err("Enrollment is cancelled", 400)
 
-    if enrollment.status != "completed":
-        comp = await env.DB.prepare(
-            "SELECT id FROM activity_completions WHERE activity_id=? AND user_id=? LIMIT 1"
-        ).bind(enrollment.activity_id, enrollment.user_id).first()
-        if comp:
-            await env.DB.prepare(
-                "UPDATE enrollments SET status='completed' WHERE id=?"
-            ).bind(enrollment_id).run()
-        else:
-            return err(
-                "Enrollment is not completed yet. Finish all sessions to earn your certificate.",
-                400,
-            )
-
     existing = await env.DB.prepare(
         "SELECT id FROM certificates WHERE enrollment_id = ?"
     ).bind(enrollment_id).first()
     if existing:
-        return ok({
-            "uuid": existing.id,
-            "url": "/certificate.html?uuid=" + existing.id,
-        })
+        return ok({"uuid": existing.id, "url": "/certificate.html?uuid=" + existing.id})
+
+    eligibility = await compute_eligibility(env, enrollment.activity_id, enrollment.user_id)
+    if not eligibility["eligible"]:
+        return json_resp({
+            "error": "Not eligible for a certificate yet: " + "; ".join(eligibility["blockers"][:3]),
+            "code": "not_eligible",
+            "eligibility": eligibility,
+        }, 400)
+
+    if enrollment.status != "completed":
+        await env.DB.prepare(
+            "UPDATE enrollments SET status='completed' WHERE id=?"
+        ).bind(enrollment_id).run()
 
     cert_uuid = new_id()
     try:
@@ -3390,15 +4633,11 @@ async def api_generate_certificate(request, env, target_id):
             "INSERT INTO certificates (id, enrollment_id) VALUES (?, ?)"
         ).bind(cert_uuid, enrollment_id).run()
     except Exception as exc:
-        # Handle UNIQUE constraint violation (concurrent duplicate request)
         existing_after = await env.DB.prepare(
             "SELECT id FROM certificates WHERE enrollment_id = ?"
         ).bind(enrollment_id).first()
         if existing_after:
-            return ok({
-                "uuid": existing_after.id,
-                "url": "/certificate.html?uuid=" + existing_after.id,
-            })
+            return ok({"uuid": existing_after.id, "url": "/certificate.html?uuid=" + existing_after.id})
         await capture_exception(exc, request, env, "api_generate_certificate.insert")
         return err("Failed to generate certificate", 500)
 
@@ -3412,11 +4651,7 @@ async def api_generate_certificate(request, env, target_id):
         category="system",
     )
 
-    return ok({
-        "uuid": cert_uuid,
-        "url": "/certificate.html?uuid=" + cert_uuid,
-    })
-
+    return ok({"uuid": cert_uuid, "url": "/certificate.html?uuid=" + cert_uuid})
 
 async def api_get_certificate(request, env, cert_uuid):
     row = await env.DB.prepare(
@@ -3431,7 +4666,7 @@ async def api_get_certificate(request, env, cert_uuid):
     ).bind(cert_uuid).first()
     if not row:
         return err("Certificate not found", 404)
-
+    
     student_name = await decrypt_aes(row.student_name_enc, env.ENCRYPTION_KEY)
     return ok({
         "uuid": cert_uuid,
@@ -3557,61 +4792,86 @@ async def api_dashboard(req, env):
         "SELECT a.id,a.title,a.description,a.slug,a.type,a.format,a.schedule_type,a.created_at,a.price_cents,"
         "(SELECT COUNT(*) FROM enrollments WHERE activity_id=a.id AND status='active')"
         " AS participant_count,"
-        "(SELECT COUNT(*) FROM sessions WHERE activity_id=a.id) AS session_count"
-        " FROM activities a WHERE a.host_id=? ORDER BY a.created_at DESC"
+        "(SELECT COUNT(*) FROM sessions WHERE activity_id=a.id) AS session_count,"
+        "CASE WHEN COUNT(t.name)=0 THEN '[]' ELSE json_group_array(t.name) END AS tag_names"
+        " FROM activities a"
+        " LEFT JOIN activity_tags at2 ON at2.activity_id=a.id"
+        " LEFT JOIN tags t ON at2.tag_id=t.id"
+        " WHERE a.host_id=?"
+        " GROUP BY a.id"
+        " ORDER BY a.created_at DESC"
     ).bind(user["id"]).all()
 
+    res2 = await env.DB.prepare(
+        "SELECT a.id,a.title,a.description,a.slug,a.type,a.format,a.schedule_type,"
+        "e.role AS enr_role,e.status AS enr_status,e.created_at AS joined_at,"
+        "u.name AS host_name_enc,"
+        "CASE WHEN COUNT(t.name)=0 THEN '[]' ELSE json_group_array(t.name) END AS tag_names"
+        " FROM enrollments e"
+        " JOIN activities a ON e.activity_id=a.id"
+        " JOIN users u ON a.host_id=u.id"
+        " LEFT JOIN activity_tags at2 ON at2.activity_id=a.id"
+        " LEFT JOIN tags t ON at2.tag_id=t.id"
+        " WHERE e.user_id=?"
+        " GROUP BY e.id"
+        " ORDER BY e.created_at DESC"
+    ).bind(user["id"]).all()
+
+    hosted_rows = list(res.results or [])
+    joined_rows = list(res2.results or [])
+    plain_map = await _batch_decrypt_aes(
+        [
+            val
+            for r in hosted_rows
+            for val in (getattr(r, "description", "") or "",)
+        ] + [
+            val
+            for r in joined_rows
+            for val in (
+                getattr(r, "description", "") or "",
+                getattr(r, "host_name_enc", "") or "",
+            )
+        ],
+        enc,
+    )
+
     hosted = []
-    for r in res.results or []:
-        desc = await decrypt_aes(getattr(r, "description", "") or "", enc)
-        t_res = await env.DB.prepare(
-            "SELECT t.name FROM tags t JOIN activity_tags at2 ON at2.tag_id=t.id"
-            " WHERE at2.activity_id=?"
-        ).bind(r.id).all()
+    for r in hosted_rows:
+        raw_tags = getattr(r, "tag_names", None)
+        if raw_tags is None:
+            raw_tags = getattr(r, "tags", None)
         hosted.append({
             "id":                r.id,
             "slug":              getattr(r, "slug", "") or "",
             "title":             r.title,
-            "description":       desc,
+            "description":       plain_map.get(getattr(r, "description", "") or "", ""),
             "type":              r.type,
             "format":            r.format,
             "schedule_type":     r.schedule_type,
             "participant_count": r.participant_count,
             "session_count":     r.session_count,
-            "tags":              [t.name for t in (t_res.results or [])],
+            "tags":              _parse_tag_names(raw_tags),
             "created_at":        r.created_at,
             "price_cents":       int(getattr(r, "price_cents", 0) or 0),
         })
 
-    res2 = await env.DB.prepare(
-        "SELECT a.id,a.title,a.description,a.slug,a.type,a.format,a.schedule_type,"
-        "e.role AS enr_role,e.status AS enr_status,e.created_at AS joined_at,"
-        "u.name AS host_name_enc"
-        " FROM enrollments e"
-        " JOIN activities a ON e.activity_id=a.id"
-        " JOIN users u ON a.host_id=u.id"
-        " WHERE e.user_id=? ORDER BY e.created_at DESC"
-    ).bind(user["id"]).all()
-
     joined = []
-    for r in res2.results or []:
-        desc = await decrypt_aes(getattr(r, "description", "") or "", enc)
-        t_res = await env.DB.prepare(
-            "SELECT t.name FROM tags t JOIN activity_tags at2 ON at2.tag_id=t.id"
-            " WHERE at2.activity_id=?"
-        ).bind(r.id).all()
+    for r in joined_rows:
+        raw_tags = getattr(r, "tag_names", None)
+        if raw_tags is None:
+            raw_tags = getattr(r, "tags", None)
         joined.append({
             "id":            r.id,
             "slug":          getattr(r, "slug", "") or "",
             "title":         r.title,
-            "description":   desc,
+            "description":   plain_map.get(getattr(r, "description", "") or "", ""),
             "type":          r.type,
             "format":        r.format,
             "schedule_type": r.schedule_type,
             "enr_role":      r.enr_role,
             "enr_status":    r.enr_status,
-            "host_name":     await decrypt_aes(r.host_name_enc or "", enc),
-            "tags":          [t.name for t in (t_res.results or [])],
+            "host_name":     plain_map.get(getattr(r, "host_name_enc", "") or "", ""),
+            "tags":          _parse_tag_names(raw_tags),
             "joined_at":     r.joined_at,
         })
 
@@ -3635,25 +4895,38 @@ async def api_profile(req, env):
         ).bind(user["id"]).first()
         if not row:
             return err("Profile not found", 404)
+        role_plain = await decrypt_aes(getattr(row, "role", "") or "", enc)
         referral_code = await decrypt_aes(getattr(row, "referral_code", "") or "", enc)
-        return json_resp({"profile": {
-            "id": row.id,
-            "name": await decrypt_aes(row.name or "", enc),
-            "username": await decrypt_aes(row.username or "", enc),
-            "email": await decrypt_aes(row.email or "", enc),
-            "role": row.role,
-            "bio": await decrypt_aes(getattr(row, "bio", "") or "", enc),
-            "expertise": await decrypt_aes(getattr(row, "expertise", "") or "", enc),
-            "avatar_url": getattr(row, "avatar_url", "") or "",
-            "discord_username": await decrypt_aes(getattr(row, "discord_username", "") or "", enc),
-            "slack_username": await decrypt_aes(getattr(row, "slack_username", "") or "", enc),
-            "github_username": await decrypt_aes(getattr(row, "github_username", "") or "", enc),
-            "is_teacher": bool(getattr(row, "is_teacher", 0)),
-            "is_profile_public": bool(getattr(row, "is_profile_public", 0)),
-            "how_did_you_hear_about_us": await decrypt_aes(getattr(row, "how_did_you_hear_about_us", "") or "", enc),
-            "referral_code": referral_code if referral_code != "[decryption error]" else "",
-            "referral_earnings_cents": int(getattr(row, "referral_earnings_cents", 0) or 0),
-        }})
+        payload = {
+            "profile": {
+                "id": row.id,
+                "name": await decrypt_aes(row.name or "", enc),
+                "username": await decrypt_aes(row.username or "", enc),
+                "email": await decrypt_aes(row.email or "", enc),
+                "role": "" if role_plain == "[decryption error]" else role_plain,
+                "bio": await decrypt_aes(getattr(row, "bio", "") or "", enc),
+                "expertise": await decrypt_aes(getattr(row, "expertise", "") or "", enc),
+                "avatar_url": getattr(row, "avatar_url", "") or "",
+                "discord_username": await decrypt_aes(getattr(row, "discord_username", "") or "", enc),
+                "slack_username": await decrypt_aes(getattr(row, "slack_username", "") or "", enc),
+                "github_username": await decrypt_aes(getattr(row, "github_username", "") or "", enc),
+                "is_teacher": bool(getattr(row, "is_teacher", 0)),
+                "is_profile_public": bool(getattr(row, "is_profile_public", 0)),
+                "how_did_you_hear_about_us": await decrypt_aes(getattr(row, "how_did_you_hear_about_us", "") or "", enc),
+                "referral_code": referral_code if referral_code != "[decryption error]" else "",
+                "referral_earnings_cents": int(getattr(row, "referral_earnings_cents", 0) or 0),
+            }
+        }
+        return Response(
+            json.dumps(payload),
+            status=200,
+            headers={
+                "Content-Type": "application/json",
+                "Cache-Control": "private, no-store",
+                "Vary": "Authorization",
+                **_CORS,
+            },
+        )
 
     if req.method.upper() != "PATCH":
         return err("Method not allowed", 405)
@@ -3709,7 +4982,7 @@ async def api_change_password(req, env):
     if not user:
         return err("Authentication required", 401)
 
-    rate_limit_resp = _check_auth_rate_limit(req, env, "change_password")
+    rate_limit_resp = await _check_auth_rate_limit(req, env, "change_password", identifier=user["id"])
     if rate_limit_resp:
         return rate_limit_resp
 
@@ -3800,7 +5073,7 @@ async def api_change_password(req, env):
 
 async def api_confirm_password_change(req, env):
     """POST /api/confirm-password-change — apply a pending password change using the emailed token."""
-    rate_limit_resp = _check_auth_rate_limit(req, env, "confirm_password_change")
+    rate_limit_resp = await _check_auth_rate_limit(req, env, "confirm_password_change")
     if rate_limit_resp:
         return rate_limit_resp
 
@@ -3842,20 +5115,39 @@ async def api_delete_account(req, env):
     user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
     if not user:
         return err("Authentication required", 401)
+
     body, bad_resp = await parse_json_object(req)
     if bad_resp:
         return bad_resp
+
     confirmation = _legacy_text(body.get("confirmation")).strip().upper()
     if confirmation != "DELETE":
         return err("Type DELETE to confirm account deletion", 400)
+
     enc = env.ENCRYPTION_KEY
     uid = user["id"]
     deleted_label = f"deleted-{uid[:8]}"
     deleted_email = f"deleted-{uid}@alphaonelabs.invalid"
+
     try:
-        cart_rows = await env.DB.prepare("SELECT id FROM activity_carts WHERE user_id=?").bind(uid).all()
+        # Delete reviews FIRST. If this fails, no other account data
+        # should have been deleted.
+        await _review_db(
+            env,
+            lambda: env.DB.prepare(
+                "DELETE FROM activity_reviews WHERE user_id=?"
+            ).bind(uid).run()
+        )
+
+        await env.DB.prepare("DELETE FROM calendar_feed_tokens WHERE user_id=?").bind(uid).run()
+        cart_rows = await env.DB.prepare(
+            "SELECT id FROM activity_carts WHERE user_id=?"
+        ).bind(uid).all()
+
         for cart in cart_rows.results or []:
-            await env.DB.prepare("DELETE FROM activity_cart_items WHERE cart_id=?").bind(cart.id).run()
+            await env.DB.prepare(
+                "DELETE FROM activity_cart_items WHERE cart_id=?"
+            ).bind(cart.id).run()
 
         cleanup_sql = [
             "DELETE FROM notification_preferences WHERE user_id=?",
@@ -3872,19 +5164,19 @@ async def api_delete_account(req, env):
             "DELETE FROM activity_checkout_sessions WHERE user_id=?",
             "DELETE FROM feedback_messages WHERE user_id=?",
             "DELETE FROM user_profiles WHERE user_id=?",
+            "DELETE FROM assessment_submissions WHERE user_id=?",
         ]
+
         for sql in cleanup_sql:
             try:
                 await env.DB.prepare(sql).bind(uid).run()
             except Exception as cleanup_exc:
-                await capture_exception(cleanup_exc, req, env, "api_delete_account.cleanup")
+                await capture_exception(
+                    cleanup_exc, req, env, "api_delete_account.cleanup"
+                )
                 continue
         try:
-            await env.DB.prepare(
-                "UPDATE mentorship_bookings SET status='cancelled' "
-                "WHERE (mentor_id=? OR learner_id=?) "
-                "AND status IN ('pending','confirmed')"
-            ).bind(uid, uid).run()
+            await mentorship.release(SimpleNamespace(**globals()), req, env, uid)
         except Exception as cleanup_exc:
             await capture_exception(
                 cleanup_exc, req, env, "api_delete_account.mentorship"
@@ -3897,7 +5189,7 @@ async def api_delete_account(req, env):
             pass
 
         await env.DB.prepare(
-            "UPDATE users SET username_hash=?,email_hash=?,name=?,username=?,email=?,password_hash=?,role=?,email_verified=0 WHERE id=?"
+            "UPDATE users SET username_hash=?,email_hash=?,name=?,username=?,email=?,password_hash=?,role=?,email_verified=0,google_sub_hash=NULL,google_sub=NULL WHERE id=?"
         ).bind(
             blind_index(deleted_label, enc),
             blind_index(deleted_email, enc),
@@ -3908,10 +5200,12 @@ async def api_delete_account(req, env):
             "deleted",
             uid,
         ).run()
+
     except Exception as exc:
         await capture_exception(exc, req, env, "api_delete_account")
         return err("Could not delete account", 500)
 
+    await _delete_pending_files(env)
     return ok(None, "Account deleted")
 
 
@@ -4371,12 +5665,21 @@ async def api_submit_survey(req, env, survey_id: str):
         ).bind(response_id, survey_id, user["id"])
     ]
     for question_id, choice_id, text_value in to_insert:
-        enc_text = await encrypt_aes(text_value, env.ENCRYPTION_KEY) if text_value is not None else None
-        stmts.append(
-            env.DB.prepare(
-                "INSERT INTO survey_answers (id,response_id,question_id,choice_id,text_value) VALUES (?,?,?,?,?)"
-            ).bind(new_id(), response_id, question_id, choice_id, enc_text)
-        )
+        if text_value is not None:
+            enc_text = await encrypt_aes(text_value, env.ENCRYPTION_KEY)
+            stmts.append(
+                env.DB.prepare(
+                    "INSERT INTO survey_answers (id,response_id,question_id,choice_id,text_value)"
+                    " VALUES (?,?,?,NULL,?)"
+                ).bind(new_id(), response_id, question_id, enc_text)
+            )
+        else:
+            stmts.append(
+                env.DB.prepare(
+                    "INSERT INTO survey_answers (id,response_id,question_id,choice_id,text_value)"
+                    " VALUES (?,?,?,?,NULL)"
+                ).bind(new_id(), response_id, question_id, choice_id)
+            )
 
     async def run():
         await env.DB.batch(stmts)
@@ -4733,6 +6036,167 @@ async def api_list_activity_quizzes(req, env, activity_id: str):
     return json_resp({"activity_id": act.id, "quizzes": quizzes})
 
 
+async def api_create_quiz_attempt(req, env, quiz_id: str):
+    """POST /api/quizzes/:id/attempts — Start an attempt for an enrolled learner."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+
+    user_id = user.get("id") if isinstance(user, dict) else getattr(user, "id", None)
+
+    async def run():
+        """Create an attempt after verifying the learner's active enrollment."""
+        quiz = await env.DB.prepare(
+            "SELECT id, activity_id FROM quizzes WHERE id=?"
+        ).bind(quiz_id).first()
+        if not quiz:
+            return None, err("Quiz not found", 404)
+
+        enrollment = await env.DB.prepare(
+            "SELECT id FROM enrollments WHERE activity_id=? AND user_id=? AND status='active'"
+        ).bind(quiz.activity_id, user_id).first()
+        if not enrollment:
+            return None, err("Active enrollment required", 403)
+
+        attempt_id = new_id()
+        await env.DB.prepare(
+            "INSERT INTO quiz_attempts "
+            "(id, quiz_id, activity_id, user_id, status, created_at) "
+            "VALUES (?, ?, ?, ?, 'in_progress', datetime('now'))"
+        ).bind(attempt_id, quiz.id, quiz.activity_id, user_id).run()
+        return {
+            "id": attempt_id,
+            "quiz_id": quiz.id,
+            "activity_id": quiz.activity_id,
+            "user_id": user_id,
+            "status": "in_progress",
+            "created_at": None,
+        }, None
+
+    attempt, error_resp = await _quiz_db(env, run)
+    if error_resp:
+        return error_resp
+
+    created = await env.DB.prepare(
+        "SELECT id, quiz_id, activity_id, user_id, status, created_at "
+        "FROM quiz_attempts WHERE id=?"
+    ).bind(attempt["id"]).first()
+    if created:
+        attempt["created_at"] = created.created_at
+    return ok(attempt, "Quiz attempt created")
+
+
+def _validate_quiz_answer(question_type, options_json, answer):
+    """Validate a learner answer without inspecting or exposing the answer key."""
+    if question_type not in ("multiple_choice", "true_false"):
+        return None, "Unsupported question type"
+    if isinstance(answer, (dict, list)) or answer is None:
+        return None, "answer must be a scalar value"
+    try:
+        options = json.loads(options_json or "[]")
+    except (TypeError, ValueError):
+        return None, "Question options are invalid"
+    if isinstance(options, list):  # older questions store options as {"text": ...}
+        options = [option.get("text") if isinstance(option, dict) else option for option in options]
+    if options == [] and question_type == "true_false":  # created through the API without options
+        options = ["True", "False", True, False]
+    if not isinstance(options, list) or not any(
+        isinstance(option, bool) == isinstance(answer, bool) and option == answer
+        for option in options
+    ):
+        return None, "answer must match one of the question options"
+    return json.dumps(answer, separators=(",", ":")), None
+
+
+async def api_save_quiz_answer(req, env, attempt_id: str, question_id: str):
+    """PUT /api/quiz-attempts/:attempt_id/answers/:question_id — Save an answer."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+    user_id = user.get("id") if isinstance(user, dict) else getattr(user, "id", None)
+
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+    if set(body) != {"answer"}:
+        return err("Only an answer field is accepted", 400)
+
+    async def run():
+        """Validate ownership and persist the answer in one conditional write."""
+        attempt = await env.DB.prepare(
+            "SELECT id, quiz_id, user_id, status FROM quiz_attempts WHERE id=?"
+        ).bind(attempt_id).first()
+        if not attempt:
+            return None, err("Attempt not found", 404)
+        if getattr(attempt, "user_id", None) != user_id:
+            return None, err("Forbidden", 403)
+        if getattr(attempt, "status", None) != "in_progress":
+            return None, err("Only in-progress attempts can be updated", 409)
+
+        question = await env.DB.prepare(
+            "SELECT id, quiz_id, question_type, options_json "
+            "FROM quiz_questions WHERE id=?"
+        ).bind(question_id).first()
+        if not question or getattr(question, "quiz_id", None) != getattr(attempt, "quiz_id", None):
+            return None, err("Question not found for attempt", 404)
+
+        answer_json, validation_error = _validate_quiz_answer(
+            getattr(question, "question_type", None),
+            getattr(question, "options_json", None),
+            body["answer"],
+        )
+        if validation_error:
+            return None, err(validation_error, 400)
+
+        answer_id = new_id()
+        write_result = await env.DB.prepare(
+            "INSERT INTO quiz_answers "
+            "(id, attempt_id, question_id, answer_json, created_at, updated_at) "
+            "SELECT ?, ?, ?, ?, datetime('now'), datetime('now') "
+            "WHERE EXISTS ("
+            "SELECT 1 FROM quiz_attempts "
+            "WHERE id=? AND user_id=? AND status='in_progress'"
+            ") "
+            "ON CONFLICT(attempt_id, question_id) DO UPDATE SET "
+            "answer_json=excluded.answer_json, updated_at=datetime('now') "
+            "WHERE EXISTS ("
+            "SELECT 1 FROM quiz_attempts "
+            "WHERE id=? AND user_id=? AND status='in_progress'"
+            ")"
+        ).bind(
+            answer_id,
+            attempt_id,
+            question_id,
+            answer_json,
+            attempt_id,
+            user_id,
+            attempt_id,
+            user_id,
+        ).run()
+        changes = getattr(getattr(write_result, "meta", None), "changes", None)
+        if changes == 0:
+            return None, err("Only in-progress attempts can be updated", 409)
+        saved = await env.DB.prepare(
+            "SELECT id, attempt_id, question_id, answer_json, created_at, updated_at "
+            "FROM quiz_answers WHERE attempt_id=? AND question_id=?"
+        ).bind(attempt_id, question_id).first()
+        if not saved:
+            return None, err("Failed to save answer", 500)
+        return {
+            "id": saved.id,
+            "attempt_id": saved.attempt_id,
+            "question_id": saved.question_id,
+            "answer": json.loads(saved.answer_json),
+            "created_at": saved.created_at,
+            "updated_at": saved.updated_at,
+        }, None
+
+    answer, error_resp = await _quiz_db(env, run)
+    if error_resp:
+        return error_resp
+    return ok(answer, "Quiz answer saved")
+
+
 async def api_add_quiz_questions(req, env, quiz_id: str):
     """POST /api/quizzes/:id/questions — Add question(s) to a quiz (host only)."""
     user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
@@ -4777,6 +6241,16 @@ async def api_add_quiz_questions(req, env, quiz_id: str):
     for idx, q in enumerate(items):
         if not isinstance(q, dict) or not str(q.get("prompt") or "").strip():
             return err(f"Question prompt is required for question {idx + 1}", 400)
+        opts = q.get("options") if "options" in q else q.get("options_json")
+        if opts is None:
+            continue
+        if isinstance(opts, str):
+            try:
+                opts = json.loads(opts)
+            except (TypeError, ValueError):
+                return err(f"Question options must be a list of strings for question {idx + 1}", 400)
+        if not isinstance(opts, list) or not all(isinstance(option, str) for option in opts):
+            return err(f"Question options must be a list of strings for question {idx + 1}", 400)
 
     enc = env.ENCRYPTION_KEY
 
@@ -4824,6 +6298,10 @@ async def api_add_quiz_questions(req, env, quiz_id: str):
 
 async def api_get_quiz_questions(req, env, quiz_id: str):
     """GET /api/quizzes/:id/questions — Retrieve questions for a quiz."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+
     row = await env.DB.prepare(
         "SELECT q.id, q.activity_id, a.host_id "
         "FROM quizzes q "
@@ -4833,10 +6311,17 @@ async def api_get_quiz_questions(req, env, quiz_id: str):
     if not row:
         return err("Quiz not found", 404)
 
-    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
     user_id = user.get("id") if user else None
     host_id = getattr(row, "host_id", None)
     is_host = bool(user and (user_id == host_id or user.get("role") == "admin"))
+    if not is_host:
+        enrollment = await env.DB.prepare(
+            "SELECT id FROM enrollments "
+            "WHERE activity_id=? AND user_id=? AND status='active'"
+        ).bind(row.activity_id, user_id).first()
+        if not enrollment:
+            return err("Forbidden: You must be enrolled in this activity to view its quiz", 403)
+
     enc = env.ENCRYPTION_KEY
 
     async def run():
@@ -4850,7 +6335,9 @@ async def api_get_quiz_questions(req, env, quiz_id: str):
         questions = []
         for r in (res.results or []):
             try:
-                opts = json.loads(r.options_json) if r.options_json else []
+                opts = _learner_safe_options(
+                    json.loads(r.options_json) if r.options_json else []
+                )
             except Exception:
                 opts = []
             item = {
@@ -4873,8 +6360,24 @@ async def api_get_quiz_questions(req, env, quiz_id: str):
     return json_resp({"quiz_id": quiz_id, "questions": questions})
 
 
+def _learner_safe_options(options):
+    """Return option labels without exposing answer metadata to learners."""
+    if not isinstance(options, list):
+        return []
+    return [
+        option if isinstance(option, str) else option["text"]
+        for option in options
+        if isinstance(option, str)
+        or (isinstance(option, dict) and isinstance(option.get("text"), str))
+    ]
+
+
 async def api_get_quiz(req, env, quiz_id: str):
     """GET /api/quizzes/:id — Retrieve quiz details with questions."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+
     row = await env.DB.prepare(
         "SELECT q.id, q.activity_id, q.title, q.description, q.time_limit_minutes, q.passing_score, q.created_at, q.updated_at, "
         "a.title AS activity_title, a.host_id "
@@ -4885,10 +6388,17 @@ async def api_get_quiz(req, env, quiz_id: str):
     if not row:
         return err("Quiz not found", 404)
 
-    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
-    user_id = user.get("id") if user else None
+    user_id = user.get("id")
     host_id = getattr(row, "host_id", None)
     is_host = bool(user and (user_id == host_id or user.get("role") == "admin"))
+    if not is_host:
+        enrollment = await env.DB.prepare(
+            "SELECT id FROM enrollments "
+            "WHERE activity_id=? AND user_id=? AND status IN ('active','completed')"
+        ).bind(row.activity_id, user_id).first()
+        if not enrollment:
+            return err("Forbidden: You must be enrolled in this activity to view its quiz", 403)
+
     enc = env.ENCRYPTION_KEY
 
     async def run():
@@ -4902,7 +6412,9 @@ async def api_get_quiz(req, env, quiz_id: str):
         questions = []
         for r in (res.results or []):
             try:
-                opts = json.loads(r.options_json) if r.options_json else []
+                opts = _learner_safe_options(
+                    json.loads(r.options_json) if r.options_json else []
+                )
             except Exception:
                 opts = []
             item = {
@@ -5011,12 +6523,1337 @@ async def api_delete_quiz(req, env, quiz_id: str):
         return err("Forbidden: Only the activity host can delete this quiz", 403)
 
     async def run():
-        await env.DB.prepare("DELETE FROM quiz_questions WHERE quiz_id = ?").bind(quiz_id).run()
-        await env.DB.prepare("DELETE FROM quizzes WHERE id = ?").bind(quiz_id).run()
+        attached = await env.DB.prepare(
+            "SELECT id FROM assessments WHERE quiz_id = ? LIMIT 1"
+        ).bind(quiz_id).first()
+        if attached:
+            return False
+        try:
+            # The questions go with the quiz through the foreign key cascade.
+            await env.DB.prepare("DELETE FROM quizzes WHERE id = ?").bind(quiz_id).run()
+        except Exception as exc:
+            if "FOREIGN KEY" in str(exc):  # attached to an assessment since the check above
+                return False
+            raise
         return True
 
-    await _quiz_db(env, run)
+    deleted = await _quiz_db(env, run)
+    if not deleted:
+        return err("This quiz is used by a course assessment. Remove the assessment first.", 409)
     return ok(None, "Quiz deleted")
+# ---------------------------------------------------------------------------
+# Activity reviews & ratings
+# ---------------------------------------------------------------------------
+
+REVIEW_MAX_LENGTH = 2000
+
+
+async def _review_db(env, fn):
+    """Run a review DB operation, creating missing tables on first use."""
+    try:
+        return await fn()
+    except Exception as exc:
+        if _is_no_such_table_error(exc):
+            await init_db(env)
+            return await fn()
+        raise
+
+
+async def _review_activity(env, activity_ref: str):
+    return await env.DB.prepare(
+        "SELECT id,host_id FROM activities WHERE slug=? OR id=? LIMIT 1"
+    ).bind(activity_ref, activity_ref).first()
+
+
+async def _user_completed_activity(env, activity_id: str, user_id: str) -> bool:
+    """A learner has completed an activity if it was marked complete or the enrollment is completed."""
+    row = await env.DB.prepare(
+        "SELECT id FROM activity_completions WHERE activity_id=? AND user_id=? LIMIT 1"
+    ).bind(activity_id, user_id).first()
+    if row:
+        return True
+    row = await env.DB.prepare(
+        "SELECT id FROM enrollments WHERE activity_id=? AND user_id=? AND status='completed' LIMIT 1"
+    ).bind(activity_id, user_id).first()
+    return bool(row)
+
+
+def _validate_review_body(body: Dict[str, Any]):
+    """Return (rating, text, error_message)."""
+    rating = body.get("rating")
+
+    if (
+        isinstance(rating, bool)
+        or not isinstance(rating, (int, float))
+        or not 1 <= rating <= 5
+        or int(rating) != rating
+    ):
+        return None, None, "rating must be a whole number from 1 to 5"
+
+    text = body.get("review", "")
+    if not isinstance(text, str):
+        return None, None, "review must be text"
+
+    text = text.strip()
+
+    if not text:
+        return None, None, "review cannot be empty"
+
+    if len(text) > REVIEW_MAX_LENGTH:
+        return None, None, "review is too long"
+
+    return int(rating), text, None
+
+
+async def api_list_reviews(activity_ref: str, req, env):
+    """GET /api/activities/:id/reviews — summary, distribution, reviews and the viewer's review state."""
+    user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+    enc = env.ENCRYPTION_KEY
+    act = await _review_activity(env, activity_ref)
+    if not act:
+        return err("Activity not found", 404)
+
+    params = parse_qs(urlparse(req.url).query)
+    limit = _query_int(params, "limit", 10, 1, 50)
+    offset = _query_int(params, "offset", 0, 0, 10_000)
+    user_id = user["id"] if user else ""
+
+    async def run():
+        dist_res = await env.DB.prepare(
+            "SELECT rating, COUNT(*) AS cnt FROM activity_reviews WHERE activity_id=? GROUP BY rating"
+        ).bind(act.id).all()
+        distribution = {str(n): 0 for n in range(1, 6)}
+        for row in dist_res.results or []:
+            distribution[str(int(row.rating))] = int(row.cnt or 0)
+        count = sum(distribution.values())
+        total_stars = sum(int(k) * v for k, v in distribution.items())
+        average = round(total_stars / count, 1) if count else 0
+
+        rows = await env.DB.prepare(
+            "SELECT r.id,r.user_id,r.rating,r.review,r.created_at,r.updated_at,u.name AS name_enc"
+            " FROM activity_reviews r JOIN users u ON u.id=r.user_id"
+            " WHERE r.activity_id=? ORDER BY r.created_at DESC, r.id DESC LIMIT ? OFFSET ?"
+        ).bind(act.id, limit, offset).all()
+
+        reviews = []
+        for r in rows.results or []:
+            name = await decrypt_aes(r.name_enc or "", enc)
+            if not name or name == "[decryption error]":
+                name = "Learner"
+            text = await decrypt_aes(r.review or "", enc)
+            if text == "[decryption error]":
+                text = ""
+            reviews.append({
+                "id": r.id,
+                "reviewer_name": name,
+                "rating": int(r.rating),
+                "review": text,
+                "created_at": r.created_at,
+                "edited": bool(r.updated_at and r.updated_at != r.created_at),
+                "is_own": bool(user_id and r.user_id == user_id),
+            })
+
+        my_review = None
+        can_review = False
+        is_host = bool(user_id and act.host_id == user_id)
+        if user_id:
+            mine = await env.DB.prepare(
+                "SELECT id,rating,review,created_at,updated_at FROM activity_reviews"
+                " WHERE activity_id=? AND user_id=?"
+            ).bind(act.id, user_id).first()
+            if mine:
+                my_text = await decrypt_aes(mine.review or "", enc)
+                my_review = {
+                    "id": mine.id,
+                    "rating": int(mine.rating),
+                    "review": "" if my_text == "[decryption error]" else my_text,
+                }
+            elif not is_host:
+                can_review = await _user_completed_activity(env, act.id, user_id)
+
+        return {
+            "summary": {"average": average, "count": count, "distribution": distribution},
+            "reviews": reviews,
+            "limit": limit,
+            "offset": offset,
+            "has_more": offset + len(reviews) < count,
+            "viewer": {
+                "signed_in": bool(user_id),
+                "is_host": is_host,
+                "can_review": can_review,
+                "my_review": my_review,
+            },
+        }
+
+    return ok(await _review_db(env, run))
+
+
+async def api_create_review(activity_ref: str, req, env):
+    """POST /api/activities/:id/reviews — learners who completed the activity can review it once."""
+    user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+    rating, text, problem = _validate_review_body(body)
+    if problem:
+        return err(problem)
+
+    act = await _review_activity(env, activity_ref)
+    if not act:
+        return err("Activity not found", 404)
+    if act.host_id == user["id"]:
+        return err("You can't review an activity you host", 403)
+
+    async def run():
+        if not await _user_completed_activity(env, act.id, user["id"]):
+            return "not_completed"
+        existing = await env.DB.prepare(
+            "SELECT id FROM activity_reviews WHERE activity_id=? AND user_id=?"
+        ).bind(act.id, user["id"]).first()
+        if existing:
+            return "exists"
+        try:
+            await env.DB.prepare(
+                "INSERT INTO activity_reviews (id,activity_id,user_id,rating,review) VALUES (?,?,?,?,?)"
+            ).bind(
+                new_id(), act.id, user["id"], rating,
+                await encrypt_aes(text, env.ENCRYPTION_KEY),
+            ).run()
+        except Exception as exc:
+            if "UNIQUE" in str(exc).upper():
+                return "exists"  # concurrent double-submit
+            raise
+        return "ok"
+
+    try:
+        result = await _review_db(env, run)
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_create_review")
+        return err("Could not save your review — please try again", 500)
+    if result == "not_completed":
+        return err("Complete this activity before reviewing it", 403)
+    if result == "exists":
+        return err("You have already reviewed this activity. Edit your review instead.", 409)
+    return ok({"activity_id": act.id, "rating": rating}, "Review posted")
+
+
+async def api_update_review(activity_ref: str, req, env):
+    """PUT /api/activities/:id/reviews — edit the caller's own review."""
+    user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+    rating, text, problem = _validate_review_body(body)
+    if problem:
+        return err(problem)
+
+    act = await _review_activity(env, activity_ref)
+    if not act:
+        return err("Activity not found", 404)
+
+    async def run():
+        existing = await env.DB.prepare(
+            "SELECT id FROM activity_reviews WHERE activity_id=? AND user_id=?"
+        ).bind(act.id, user["id"]).first()
+        if not existing:
+            return "missing"
+        await env.DB.prepare(
+            "UPDATE activity_reviews SET rating=?,review=?,updated_at=datetime('now')"
+            " WHERE activity_id=? AND user_id=?"
+        ).bind(rating, await encrypt_aes(text, env.ENCRYPTION_KEY), act.id, user["id"]).run()
+        return "ok"
+
+    try:
+        result = await _review_db(env, run)
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_update_review")
+        return err("Could not update your review — please try again", 500)
+    if result == "missing":
+        return err("You haven't reviewed this activity yet", 404)
+    return ok({"activity_id": act.id, "rating": rating}, "Review updated")
+
+
+async def api_delete_review(activity_ref: str, req, env):
+    """DELETE /api/activities/:id/reviews — delete the caller's own review."""
+    user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+    act = await _review_activity(env, activity_ref)
+    if not act:
+        return err("Activity not found", 404)
+
+    async def run():
+        existing = await env.DB.prepare(
+            "SELECT id FROM activity_reviews WHERE activity_id=? AND user_id=?"
+        ).bind(act.id, user["id"]).first()
+        if not existing:
+            return "missing"
+        await env.DB.prepare(
+            "DELETE FROM activity_reviews WHERE activity_id=? AND user_id=?"
+        ).bind(act.id, user["id"]).run()
+        return "ok"
+
+    try:
+        result = await _review_db(env, run)
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_delete_review")
+        return err("Could not delete your review — please try again", 500)
+    if result == "missing":
+        return err("You haven't reviewed this activity yet", 404)
+    return ok(None, "Review deleted")
+
+
+
+# ---------------------------------------------------------------------------
+# Course assessment builder (quizzes + assignments attached to an activity)
+# ---------------------------------------------------------------------------
+
+_ASSESSMENT_KINDS = ("quiz", "assignment")
+_ASSESSMENT_STATUSES = ("draft", "published")
+_ASSESSMENT_FILE_TYPES = {
+    "pdf":  "application/pdf",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "txt":  "text/plain",
+    "md":   "text/markdown",
+    "zip":  "application/zip",
+    "png":  "image/png",
+    "jpg":  "image/jpeg",
+}
+_ASSESSMENT_MAX_FILE_BYTES = 8 * 1024 * 1024
+_ASSESSMENT_MAX_RESOURCES = 10
+_ASSESSMENT_MAX_PER_ACTIVITY = 100
+# Base64 adds a third to the file; the rest leaves room for the other JSON fields.
+_ASSESSMENT_MAX_BODY_BYTES = _ASSESSMENT_MAX_FILE_BYTES * 4 // 3 + 64 * 1024
+
+
+async def _parse_upload_body(req):
+    """Like parse_json_object, but refuses an oversized body before reading it into memory."""
+    length = str(req.headers.get("Content-Length") or "").strip()
+    if not length.isdigit():
+        return None, err("Content-Length header is required", 411)
+    if int(length) > _ASSESSMENT_MAX_BODY_BYTES:
+        return None, err("File must be 8 MB or smaller", 413)
+    return await parse_json_object(req)
+
+
+def _r2_bucket(env):
+    # Never the avatar bucket (`R2`): its setup makes every object publicly readable.
+    return getattr(env, "MY_BUCKET", None)
+
+
+async def _r2_put(bucket, key: str, data: bytes, content_type: str):
+    opts = to_js({"httpMetadata": {"contentType": content_type}}, dict_converter=js.Object.fromEntries)
+    await bucket.put(key, to_js(data, create_pyproxies=False), opts)
+
+
+async def _r2_delete(bucket, key: str):
+    try:
+        await bucket.delete(key)
+        return True
+    except Exception as exc:
+        print(f"[r2_delete] key={key} error={exc!r}")
+        return False
+
+
+async def _delete_pending_files(env, limit: int = 50) -> int:
+    """Delete stored files whose database row is gone. Failures stay queued for the daily run."""
+    bucket = _r2_bucket(env)
+    if not bucket:
+        return 0
+    deleted = 0
+    try:
+        res = await env.DB.prepare(
+            "SELECT r2_key FROM pending_file_deletions ORDER BY created_at ASC LIMIT ?"
+        ).bind(limit).all()
+        for row in res.results or []:
+            if await _r2_delete(bucket, row.r2_key):
+                await env.DB.prepare(
+                    "DELETE FROM pending_file_deletions WHERE r2_key=?"
+                ).bind(row.r2_key).run()
+                deleted += 1
+    except Exception as exc:
+        if not _is_no_such_table_error(exc):
+            await capture_exception(exc, None, env, "_delete_pending_files")
+    return deleted
+
+
+def _normalise_ext(value: str) -> str:
+    ext = (value or "").strip().lower().lstrip(".")
+    return "jpg" if ext == "jpeg" else ext
+
+
+def _file_extension(name: str) -> str:
+    return _normalise_ext(name.rsplit(".", 1)[-1]) if "." in name else ""
+
+
+def _safe_filename(name: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", (name or "").strip()).strip("._")
+    if len(cleaned) > 100:
+        stem, dot, ext = cleaned.rpartition(".")
+        if dot and stem and len(ext) <= 10:
+            return stem[:99 - len(ext)] + "." + ext
+    return (cleaned or "file")[:100]
+
+
+def _parse_deadline(value) -> Optional[datetime.datetime]:
+    """A complete ISO date or date-time in UTC; unlike _parse_iso_datetime nothing is discarded."""
+    text = str(value).strip().replace(" ", "T")
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return _parse_iso_datetime(text)
+
+
+async def _quiz_answer_keys(env, quiz_id: str, enc: str):
+    """Return ({question id: answer key}, number of questions, number of unreadable keys)."""
+    res = await env.DB.prepare(
+        "SELECT id,correct_answer_encrypted FROM quiz_questions WHERE quiz_id=?"
+    ).bind(quiz_id).all()
+    questions = list(res.results or [])
+    keys, unreadable = {}, 0
+    for q in questions:
+        if not q.correct_answer_encrypted:
+            continue  # open-ended question: cannot be auto-graded
+        expected = await decrypt_aes(q.correct_answer_encrypted, enc)
+        if expected == "[decryption error]":
+            unreadable += 1
+        elif expected:
+            keys[q.id] = expected
+    return keys, len(questions), unreadable
+
+
+async def _quiz_publish_error(env, quiz_id: str, enc: str) -> str:
+    """Why a quiz cannot be published as an assessment, or an empty string."""
+    keys, total, unreadable = await _quiz_answer_keys(env, quiz_id, enc)
+    if not total:
+        return "Add at least one question to the quiz before publishing it"
+    if unreadable:
+        return "An answer in this quiz cannot be read. Save its questions again before publishing it"
+    if not keys:
+        return "Add a correct answer to at least one question before publishing this quiz"
+    return ""
+
+
+def _bounded_int(value, name: str, low: int, high: int):
+    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+        return None, err(f"{name} must be a whole number")
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None, err(f"{name} must be a whole number")
+    if number < low or number > high:
+        return None, err(f"{name} must be between {low} and {high}")
+    return number, None
+
+
+async def _build_assessment_fields(body, kind: str, enc: str, partial: bool):
+    """Validate builder input. Returns (columns, error_response).
+
+    Keys of the returned dict are fixed column names chosen here (never user input),
+    so they are safe to interpolate into INSERT/UPDATE statements.
+    """
+    cols = {}
+
+    if not partial or "title" in body:
+        title = _legacy_text(body.get("title")).strip()
+        if not title:
+            return None, err("title is required")
+        if len(title) > 200:
+            return None, err("title must be at most 200 characters")
+        cols["title"] = title
+
+    if "description" in body:
+        description = _legacy_text(body.get("description")).strip()
+        if len(description) > 5000:
+            return None, err("description must be at most 5000 characters")
+        cols["description"] = await encrypt_aes(description, enc) if description else ""
+
+    for flag in ("is_mandatory", "allow_late"):
+        if flag in body:
+            if not isinstance(body[flag], bool):
+                return None, err(f"{flag} must be true or false")
+            cols[flag] = 1 if body[flag] else 0
+
+    for field, low, high in (("pass_mark", 0, 100), ("max_attempts", 0, 20)):  # max_attempts 0 = unlimited
+        if field in body:
+            number, bad = _bounded_int(body[field], field, low, high)
+            if bad:
+                return None, bad
+            cols[field] = number
+
+    if "due_at" in body:
+        raw = body["due_at"]
+        if raw is None or raw == "":
+            cols["due_at"] = ""  # D1 cannot bind None
+        else:
+            due = _parse_deadline(raw)
+            if not due:
+                return None, err("due_at must be an ISO 8601 date or date-time")
+            cols["due_at"] = due.strftime("%Y-%m-%d %H:%M:%S")
+
+    if "status" in body:
+        status = _legacy_text(body.get("status")).strip()
+        if status not in _ASSESSMENT_STATUSES:
+            return None, err("status must be draft or published")
+        cols["status"] = status
+
+    if kind == "assignment":
+        if "max_score" in body:
+            number, bad = _bounded_int(body["max_score"], "max_score", 1, 1000)
+            if bad:
+                return None, bad
+            cols["max_score"] = number
+        if "allowed_file_types" in body:
+            raw_types = body["allowed_file_types"]
+            if not isinstance(raw_types, list) or not raw_types:
+                return None, err("allowed_file_types must be a non-empty list")
+            types = []
+            for item in raw_types:
+                ext = _normalise_ext(_legacy_text(item))
+                if ext not in _ASSESSMENT_FILE_TYPES:
+                    return None, err(f"Unsupported file type: {item}")
+                if ext not in types:
+                    types.append(ext)
+            cols["allowed_file_types"] = ",".join(types)
+    elif "max_score" in body or "allowed_file_types" in body:
+        return None, err("max_score and allowed_file_types only apply to assignments")
+
+    return cols, None
+
+
+async def _assessment_payload(row, enc: str, resources=None) -> dict:
+    is_assignment = row.kind == "assignment"
+    types = [t for t in (getattr(row, "allowed_file_types", "") or "").split(",") if t]
+    return {
+        "id": row.id,
+        "activity_id": row.activity_id,
+        "kind": row.kind,
+        "quiz_id": getattr(row, "quiz_id", None),
+        "title": row.title,
+        "description": await decrypt_aes(getattr(row, "description", "") or "", enc),
+        "is_mandatory": bool(getattr(row, "is_mandatory", 1)),
+        "pass_mark": int(getattr(row, "pass_mark", 70) or 0),
+        "max_score": int(getattr(row, "max_score", 100) or 100) if is_assignment else None,
+        "max_attempts": int(getattr(row, "max_attempts", 1) or 0),
+        "due_at": getattr(row, "due_at", None) or None,
+        "allow_late": bool(getattr(row, "allow_late", 0)),
+        "allowed_file_types": types if is_assignment else [],
+        "status": getattr(row, "status", "draft"),
+        "display_order": int(getattr(row, "display_order", 0) or 0),
+        "created_at": getattr(row, "created_at", None),
+        "updated_at": getattr(row, "updated_at", None),
+        "resources": [
+            {
+                "id": r.id,
+                "file_name": r.file_name,
+                "content_type": r.content_type,
+                "size_bytes": int(getattr(r, "size_bytes", 0) or 0),
+                "created_at": getattr(r, "created_at", None),
+            }
+            for r in (resources or [])
+        ],
+    }
+
+
+async def _assessment_access(env, user, assessment_id: str, require_host: bool = False):
+    """Return (row, is_host, error_response).
+
+    Hosts/admins see everything. Learners only see *published* assessments of
+    activities they are enrolled in; drafts look like 404s so they don't leak.
+    """
+    if not user:
+        return None, False, err("Authentication required", 401)
+    row = await env.DB.prepare(
+        "SELECT s.*, a.host_id AS host_id FROM assessments s"
+        " JOIN activities a ON a.id=s.activity_id WHERE s.id=?"
+    ).bind(assessment_id).first()
+    if not row:
+        return None, False, err("Assessment not found", 404)
+    is_host = row.host_id == user.get("id") or user.get("role") == "admin"
+    if is_host:
+        return row, True, None
+    if require_host:
+        return None, False, err("Forbidden: only the activity host can do this", 403)
+    if getattr(row, "status", "draft") != "published":
+        return None, False, err("Assessment not found", 404)
+    enrollment = await env.DB.prepare(
+        "SELECT id FROM enrollments WHERE activity_id=? AND user_id=? AND status IN ('active','completed')"
+    ).bind(row.activity_id, user["id"]).first()
+    if not enrollment:
+        return None, False, err("Join this activity to access its assessments", 403)
+    return row, False, None
+
+
+async def _assessment_resources(env, assessment_ids: list) -> dict:
+    grouped = {aid: [] for aid in assessment_ids}
+    if not assessment_ids:
+        return grouped
+    placeholders = ",".join(["?"] * len(assessment_ids))
+    res = await env.DB.prepare(
+        "SELECT id,assessment_id,file_name,content_type,size_bytes,created_at"
+        f" FROM assessment_resources WHERE assessment_id IN ({placeholders}) ORDER BY created_at ASC"
+    ).bind(*assessment_ids).all()
+    for r in res.results or []:
+        grouped.setdefault(r.assessment_id, []).append(r)
+    return grouped
+
+
+async def api_create_assessment(req, env, activity_ref: str):
+    """POST /api/activities/:id/assessments — add a quiz or assignment to a course (host only)."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    act, error_resp = await _require_activity_host(env, user, activity_ref)
+    if error_resp:
+        return error_resp
+
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+
+    kind = _legacy_text(body.get("kind")).strip()
+    if kind not in _ASSESSMENT_KINDS:
+        return err("kind must be quiz or assignment")
+
+    enc = env.ENCRYPTION_KEY
+    cols, bad = await _build_assessment_fields(body, kind, enc, partial=False)
+    if bad:
+        return bad
+
+    try:
+        if kind == "quiz":
+            quiz_id = _legacy_text(body.get("quiz_id")).strip()
+            if not quiz_id:
+                return err("quiz_id is required for quiz assessments")
+            quiz = await env.DB.prepare(
+                "SELECT id, passing_score FROM quizzes WHERE id=? AND activity_id=?"
+            ).bind(quiz_id, act.id).first()
+            if not quiz:
+                return err("Quiz not found in this activity", 404)
+            cols["quiz_id"] = quiz.id
+            if "pass_mark" not in cols:
+                cols["pass_mark"] = int(getattr(quiz, "passing_score", 70) or 0)
+            if cols.get("status") == "published":
+                problem = await _quiz_publish_error(env, quiz.id, enc)
+                if problem:
+                    return err(problem)
+
+        order_row = await env.DB.prepare(
+            "SELECT COALESCE(MAX(display_order), -1) + 1 AS next_order, COUNT(*) AS cnt"
+            " FROM assessments WHERE activity_id=?"
+        ).bind(act.id).first()
+        if int(getattr(order_row, "cnt", 0) or 0) >= _ASSESSMENT_MAX_PER_ACTIVITY:
+            return err(f"An activity can have at most {_ASSESSMENT_MAX_PER_ACTIVITY} assessments")
+
+        assessment_id = new_id()
+        cols.update(
+            id=assessment_id,
+            activity_id=act.id,
+            kind=kind,
+            display_order=int(getattr(order_row, "next_order", 0) or 0),
+        )
+        names = ", ".join(cols)
+        marks = ",".join("?" * len(cols))
+        await env.DB.prepare(
+            f"INSERT INTO assessments ({names}) VALUES ({marks})"
+        ).bind(*cols.values()).run()
+    except Exception as exc:
+        if "UNIQUE" in str(exc):
+            return err("This quiz is already attached to an assessment", 409)
+        await capture_exception(exc, req, env, "api_create_assessment")
+        return err("Could not create assessment — please try again", 500)
+
+    return ok({"id": assessment_id, "kind": kind, "status": cols.get("status", "draft")}, "Assessment created")
+
+
+async def api_list_assessments(req, env, activity_ref: str):
+    """GET /api/activities/:id/assessments — hosts see all, enrolled learners see published ones."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+
+    act = await env.DB.prepare(
+        "SELECT id, host_id FROM activities WHERE id=? OR slug=? LIMIT 1"
+    ).bind(activity_ref, activity_ref).first()
+    if not act:
+        return err("Activity not found", 404)
+
+    is_host = act.host_id == user["id"] or user.get("role") == "admin"
+    if not is_host:
+        enrollment = await env.DB.prepare(
+            "SELECT id FROM enrollments WHERE activity_id=? AND user_id=? AND status IN ('active','completed')"
+        ).bind(act.id, user["id"]).first()
+        if not enrollment:
+            return err("Join this activity to access its assessments", 403)
+
+    sql = (
+        "SELECT id,activity_id,kind,quiz_id,title,description,is_mandatory,pass_mark,max_score,"
+        "max_attempts,due_at,allow_late,allowed_file_types,status,display_order,created_at,updated_at"
+        " FROM assessments WHERE activity_id=?"
+        + ("" if is_host else " AND status='published'")
+        + f" ORDER BY display_order ASC, created_at ASC LIMIT {_ASSESSMENT_MAX_PER_ACTIVITY}"
+    )
+    try:
+        res = await env.DB.prepare(sql).bind(act.id).all()
+        rows = list(res.results or [])
+        resources = await _assessment_resources(env, [r.id for r in rows])
+    except Exception as exc:
+        if _is_no_such_table_error(exc):
+            return json_resp({"activity_id": act.id, "assessments": []})
+        raise
+
+    enc = env.ENCRYPTION_KEY
+    assessments = [await _assessment_payload(r, enc, resources.get(r.id)) for r in rows]
+    return json_resp({"activity_id": act.id, "assessments": assessments})
+
+
+async def api_get_assessment(req, env, assessment_id: str):
+    """GET /api/assessments/:id"""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    row, _is_host, error_resp = await _assessment_access(env, user, assessment_id)
+    if error_resp:
+        return error_resp
+    resources = await _assessment_resources(env, [row.id])
+    return json_resp({"assessment": await _assessment_payload(row, env.ENCRYPTION_KEY, resources.get(row.id))})
+
+
+async def api_update_assessment(req, env, assessment_id: str):
+    """PATCH /api/assessments/:id — change settings; only the fields sent are updated."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    row, _is_host, error_resp = await _assessment_access(env, user, assessment_id, require_host=True)
+    if error_resp:
+        return error_resp
+
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+
+    if body.get("kind", row.kind) != row.kind or (
+        "quiz_id" in body and body["quiz_id"] != getattr(row, "quiz_id", None)
+    ):
+        return err("kind and quiz_id cannot be changed; delete and recreate the assessment instead")
+
+    cols, bad = await _build_assessment_fields(body, row.kind, env.ENCRYPTION_KEY, partial=True)
+    if bad:
+        return bad
+    if not cols:
+        return err("No editable fields provided")
+
+    try:
+        if cols.get("status") == "published" and row.kind == "quiz":
+            problem = await _quiz_publish_error(env, row.quiz_id, env.ENCRYPTION_KEY)
+            if problem:
+                return err(problem)
+
+        sets = [f"{name}=?" for name in cols] + ["updated_at=datetime('now')"]
+        await env.DB.prepare(
+            "UPDATE assessments SET " + ", ".join(sets) + " WHERE id=?"
+        ).bind(*cols.values(), assessment_id).run()
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_update_assessment")
+        return err("Could not update assessment — please try again", 500)
+
+    return ok({"id": assessment_id}, "Assessment updated")
+
+
+async def api_delete_assessment(req, env, assessment_id: str):
+    """DELETE /api/assessments/:id — removes the assessment and its uploaded files."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    row, _is_host, error_resp = await _assessment_access(env, user, assessment_id, require_host=True)
+    if error_resp:
+        return error_resp
+    try:
+        # Resources and submissions go with it (cascade) and their files are queued for deletion.
+        await env.DB.prepare("DELETE FROM assessments WHERE id=?").bind(assessment_id).run()
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_delete_assessment")
+        return err("Could not delete assessment — please try again", 500)
+    await _delete_pending_files(env)
+    return ok(None, "Assessment deleted")
+
+
+async def api_upload_assessment_resource(req, env, assessment_id: str):
+    """POST /api/assessments/:id/resources — attach a PDF/resource file (base64 JSON body)."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    row, _is_host, error_resp = await _assessment_access(env, user, assessment_id, require_host=True)
+    if error_resp:
+        return error_resp
+
+    bucket = _r2_bucket(env)
+    if not bucket:
+        return err("File storage is not configured", 500)
+
+    body, bad_resp = await _parse_upload_body(req)
+    if bad_resp:
+        return bad_resp
+
+    parsed, bad = _decode_upload(body, _ASSESSMENT_FILE_TYPES)
+    if bad:
+        return bad
+    file_name, ext, raw = parsed
+
+    resource_id = new_id()
+    r2_key = f"assessments/{assessment_id}/{resource_id}-{file_name}"  # never under media/ (public)
+    content_type = _ASSESSMENT_FILE_TYPES[ext]
+    try:
+        await _r2_put(bucket, r2_key, raw, content_type)
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_upload_assessment_resource.r2")
+        return err("Upload failed — please try again", 500)
+
+    try:
+        # The limit is part of the insert so that parallel uploads cannot pass it together.
+        saved = await env.DB.prepare(
+            "INSERT INTO assessment_resources (id,assessment_id,file_name,content_type,size_bytes,r2_key)"
+            " SELECT ?,?,?,?,?,?"
+            " WHERE (SELECT COUNT(*) FROM assessment_resources WHERE assessment_id=?) < ?"
+            " RETURNING id"
+        ).bind(
+            resource_id, assessment_id, file_name, content_type, len(raw), r2_key,
+            assessment_id, _ASSESSMENT_MAX_RESOURCES,
+        ).first()
+    except Exception as exc:
+        await _r2_delete(bucket, r2_key)  # don't leave an orphaned object
+        await capture_exception(exc, req, env, "api_upload_assessment_resource.db")
+        return err("Upload failed — please try again", 500)
+    if not saved:
+        await _r2_delete(bucket, r2_key)
+        return err(f"An assessment can have at most {_ASSESSMENT_MAX_RESOURCES} resources")
+
+    return ok(
+        {"id": resource_id, "file_name": file_name, "content_type": content_type, "size_bytes": len(raw)},
+        "Resource uploaded",
+    )
+
+
+async def api_download_assessment_resource(req, env, assessment_id: str, resource_id: str):
+    """GET /api/assessments/:id/resources/:rid — authorized download (host or enrolled learner).
+
+    Needs an Authorization header, so the frontend should fetch() it and save the blob.
+    """
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    _row, _is_host, error_resp = await _assessment_access(env, user, assessment_id)
+    if error_resp:
+        return error_resp
+
+    res = await env.DB.prepare(
+        "SELECT id,file_name,content_type,r2_key FROM assessment_resources WHERE id=? AND assessment_id=?"
+    ).bind(resource_id, assessment_id).first()
+    if not res:
+        return err("Resource not found", 404)
+
+    bucket = _r2_bucket(env)
+    if not bucket:
+        return err("File storage is not configured", 500)
+    try:
+        obj = await bucket.get(res.r2_key)
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_download_assessment_resource")
+        return err("Could not read the file", 500)
+    if not obj:
+        return err("File is missing from storage", 404)
+
+    return Response(
+        getattr(obj, "body", obj),
+        headers={
+            "Content-Type": res.content_type or "application/octet-stream",
+            "Content-Disposition": f'attachment; filename="{res.file_name}"',
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+            **_CORS,
+        },
+    )
+
+
+async def api_delete_assessment_resource(req, env, assessment_id: str, resource_id: str):
+    """DELETE /api/assessments/:id/resources/:rid (host only)."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    _row, _is_host, error_resp = await _assessment_access(env, user, assessment_id, require_host=True)
+    if error_resp:
+        return error_resp
+
+    res = await env.DB.prepare(
+        "SELECT id FROM assessment_resources WHERE id=? AND assessment_id=?"
+    ).bind(resource_id, assessment_id).first()
+    if not res:
+        return err("Resource not found", 404)
+
+    try:
+        await env.DB.prepare("DELETE FROM assessment_resources WHERE id=?").bind(resource_id).run()
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_delete_assessment_resource")
+        return err("Could not delete resource", 500)
+
+    await _delete_pending_files(env)
+    return ok(None, "Resource deleted")
+
+# ---------------------------------------------------------------------------
+# Learner submissions, grading and completion eligibility
+# ---------------------------------------------------------------------------
+
+_SUB_COLS = (
+    "id,assessment_id,user_id,attempt_no,file_name,content_type,size_bytes,r2_key,answers,notes,"
+    "is_late,status,score,max_score,percent,feedback,graded_by,graded_at,submitted_at"
+)
+_SUBMISSION_STATUSES = ("submitted", "graded")
+
+def _is_pass(percent, pass_mark) -> bool:
+    try:
+        return percent is not None and float(percent) >= float(pass_mark or 0)
+    except (TypeError, ValueError):
+        return False
+
+
+def _norm_answer(value) -> str:
+    return str(value if value is not None else "").strip().lower()
+
+
+def _answers_match(given, expected: str) -> bool:
+    norm = lambda v: " ".join(str(v if v is not None else "").lower().split())
+    return norm(given) == norm(expected)
+
+
+def _decode_upload(body, allowed_exts):
+    """Validate a base64 JSON upload. Returns ((file_name, ext, raw), error_response)."""
+    file_name = _safe_filename(_legacy_text(body.get("file_name")))
+    ext = _file_extension(file_name)
+    if ext not in allowed_exts:
+        return None, err("Allowed file types: " + ", ".join(allowed_exts))
+    data_b64 = _legacy_text(body.get("file_data")).strip()
+    if data_b64.startswith("data:") and "," in data_b64:
+        data_b64 = data_b64.split(",", 1)[1]
+    if not data_b64:
+        return None, err("file_data is required")
+    if len(data_b64) > _ASSESSMENT_MAX_FILE_BYTES * 4 // 3 + 8:
+        return None, err("File must be 8 MB or smaller")
+    try:
+        raw = base64.b64decode(data_b64, validate=True)
+    except Exception:
+        return None, err("file_data must be base64-encoded")
+    if not raw:
+        return None, err("File is empty")
+    if len(raw) > _ASSESSMENT_MAX_FILE_BYTES:
+        return None, err("File must be 8 MB or smaller")
+    if ext == "pdf" and not raw.startswith(b"%PDF-"):
+        return None, err("File is not a valid PDF")
+    return (file_name, ext, raw), None
+
+
+async def _user_display_names(env, user_ids, enc: str) -> dict:
+    ids = list(set(user_ids))
+    names = {}
+    if not ids:
+        return names
+    for start in range(0, len(ids), 90):  # D1 allows at most 100 bound parameters
+        chunk = ids[start:start + 90]
+        placeholders = ",".join(["?"] * len(chunk))
+        res = await env.DB.prepare(
+            f"SELECT id,name,username FROM users WHERE id IN ({placeholders})"
+        ).bind(*chunk).all()
+        for u in res.results or []:
+            name = await decrypt_aes(u.name or "", enc)
+            if not name or name == "[decryption error]":
+                name = await decrypt_aes(getattr(u, "username", "") or "", enc)
+            names[u.id] = name if name and name != "[decryption error]" else "Learner"
+    return names
+
+
+async def _submission_payload(row, enc: str, pass_mark) -> dict:
+    graded = getattr(row, "status", "") == "graded"
+    percent = getattr(row, "percent", None)
+    return {
+        "id": row.id,
+        "assessment_id": row.assessment_id,
+        "user_id": row.user_id,
+        "attempt_no": int(row.attempt_no),
+        "file_name": getattr(row, "file_name", None),
+        "has_file": bool(getattr(row, "r2_key", None)),
+        "size_bytes": int(getattr(row, "size_bytes", 0) or 0),
+        "notes": await decrypt_aes(getattr(row, "notes", "") or "", enc),
+        "is_late": bool(getattr(row, "is_late", 0)),
+        "status": row.status,
+        "score": getattr(row, "score", None),
+        "max_score": int(getattr(row, "max_score", 100) or 100),
+        "percent": percent,
+        "passed": _is_pass(percent, pass_mark) if graded else None,
+        "feedback": await decrypt_aes(getattr(row, "feedback", "") or "", enc),
+        "graded_at": getattr(row, "graded_at", None),
+        "submitted_at": getattr(row, "submitted_at", None),
+    }
+
+
+async def api_submit_assessment(req, env, assessment_id: str):
+    """POST /api/assessments/:id/submissions — learner submits a file (assignment) or answers (quiz)."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    row, is_host, error_resp = await _assessment_access(env, user, assessment_id)
+    if error_resp:
+        return error_resp
+    if is_host:
+        return err("Hosts cannot submit to their own assessments", 403)
+
+    body, bad_resp = await (_parse_upload_body(req) if row.kind == "assignment" else parse_json_object(req))
+    if bad_resp:
+        return bad_resp
+
+    enc = env.ENCRYPTION_KEY
+    res = await env.DB.prepare(
+        "SELECT attempt_no,status,percent FROM assessment_submissions"
+        " WHERE assessment_id=? AND user_id=? ORDER BY attempt_no ASC"
+    ).bind(assessment_id, user["id"]).all()
+    previous = list(res.results or [])
+
+    if any(s.status == "graded" and _is_pass(getattr(s, "percent", None), row.pass_mark) for s in previous):
+        return err("You have already passed this assessment")
+    if any(s.status == "submitted" for s in previous):
+        return err("Your previous submission is still waiting to be graded")
+    limit = int(getattr(row, "max_attempts", 1) or 0)  # 0 = unlimited
+    if limit and len(previous) >= limit:
+        return err("You have used all attempts for this assessment")
+
+    attempt_no = (max(int(s.attempt_no) for s in previous) if previous else 0) + 1
+    due = _parse_iso_datetime(getattr(row, "due_at", None))
+    is_late = 1 if due and datetime.datetime.now(datetime.timezone.utc) > due else 0
+    if is_late and not int(getattr(row, "allow_late", 0) or 0):
+        return err("The deadline for this assessment has passed")
+    notes = _legacy_text(body.get("notes")).strip()[:2000]
+    sub_id = new_id()
+    now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    cols = {
+        "id": sub_id, "assessment_id": assessment_id, "user_id": user["id"],
+        "attempt_no": attempt_no, "is_late": is_late,
+        "notes": await encrypt_aes(notes, enc) if notes else "",
+    }
+    bucket = None
+    r2_key = None
+
+    if row.kind == "quiz":
+        answers = body.get("answers")
+        if not isinstance(answers, dict):
+            return err("answers must be an object keyed by question id")
+        keys, _count, unreadable = await _quiz_answer_keys(env, row.quiz_id, enc)
+        if unreadable:
+            # Grading on the remaining questions would inflate the result.
+            return err("This quiz cannot be graded right now. Your attempt was not used.", 500)
+        total = len(keys)
+        correct = sum(1 for qid, expected in keys.items() if _answers_match(answers.get(qid), expected))
+        if total == 0:
+            return err("This quiz has no gradable questions")
+        percent = round(correct * 100 / total, 2)
+        cols.update(
+            answers=await encrypt_aes(json.dumps(answers), enc),
+            status="graded", score=correct, max_score=total, percent=percent, graded_at=now,
+        )
+    else:
+        allowed = [t for t in (getattr(row, "allowed_file_types", "") or "").split(",") if t]
+        parsed, bad = _decode_upload(body, allowed)
+        if bad:
+            return bad
+        bucket = _r2_bucket(env)
+        if not bucket:
+            return err("File storage is not configured", 500)
+        file_name, ext, raw = parsed
+        r2_key = f"submissions/{assessment_id}/{user['id']}/{sub_id}-{file_name}"  # private, never media/
+        try:
+            await _r2_put(bucket, r2_key, raw, _ASSESSMENT_FILE_TYPES[ext])
+        except Exception as exc:
+            await capture_exception(exc, req, env, "api_submit_assessment.r2")
+            return err("Upload failed — please try again", 500)
+        cols.update(
+            file_name=file_name, content_type=_ASSESSMENT_FILE_TYPES[ext], size_bytes=len(raw),
+            r2_key=r2_key, status="submitted", max_score=int(getattr(row, "max_score", 100) or 100),
+        )
+
+    try:
+        names = ", ".join(cols)
+        marks = ",".join("?" * len(cols))
+        await env.DB.prepare(
+            f"INSERT INTO assessment_submissions ({names}) VALUES ({marks})"
+        ).bind(*cols.values()).run()
+    except Exception as exc:
+        if bucket and r2_key:
+            await _r2_delete(bucket, r2_key)
+        if "UNIQUE" in str(exc):
+            return err("Another submission was just recorded — refresh and try again", 409)
+        await capture_exception(exc, req, env, "api_submit_assessment.insert")
+        return err("Could not save your submission — please try again", 500)
+
+    if row.kind == "assignment":
+        await _create_notification(
+            env, row.host_id, "info", "New Submission",
+            f"A learner submitted '{row.title}'.", related_id=row.activity_id, category="system",
+        )
+    return ok({
+        "id": sub_id, "attempt_no": attempt_no, "status": cols["status"], "is_late": bool(is_late),
+        "score": cols.get("score"), "max_score": cols["max_score"], "percent": cols.get("percent"),
+        "passed": _is_pass(cols.get("percent"), row.pass_mark) if row.kind == "quiz" else None,
+    }, "Submission received")
+
+
+async def api_list_assessment_submissions(req, env, assessment_id: str):
+    """GET /api/assessments/:id/submissions — learners see their own, hosts see all."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    row, is_host, error_resp = await _assessment_access(env, user, assessment_id)
+    if error_resp:
+        return error_resp
+    sql = f"SELECT {_SUB_COLS} FROM assessment_submissions WHERE assessment_id=?"
+    binds = [assessment_id]
+    if not is_host:
+        sql += " AND user_id=?"
+        binds.append(user["id"])
+    sql += " ORDER BY submitted_at DESC, attempt_no DESC LIMIT 200"
+    res = await env.DB.prepare(sql).bind(*binds).all()
+    enc = env.ENCRYPTION_KEY
+    rows = list(res.results or [])
+    names = await _user_display_names(env, [r.user_id for r in rows], enc) if is_host else {}
+    out = []
+    for r in rows:
+        item = await _submission_payload(r, enc, row.pass_mark)
+        if is_host:
+            item["learner_name"] = names.get(r.user_id, "Learner")
+        out.append(item)
+    return json_resp({"assessment_id": assessment_id, "submissions": out})
+
+
+async def api_activity_submissions(req, env, activity_ref: str):
+    """GET /api/activities/:id/submissions?status=submitted|graded — host grading queue."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    act, error_resp = await _require_activity_host(env, user, activity_ref)
+    if error_resp:
+        return error_resp
+    status = (parse_qs(urlparse(req.url).query).get("status") or [""])[0]
+    sql = (
+        "SELECT s.*, a.title AS assessment_title, a.kind AS assessment_kind, a.pass_mark AS assessment_pass_mark"
+        " FROM assessment_submissions s JOIN assessments a ON a.id=s.assessment_id WHERE a.activity_id=?"
+    )
+    binds = [act.id]
+    if status in _SUBMISSION_STATUSES:
+        sql += " AND s.status=?"
+        binds.append(status)
+    sql += " ORDER BY (s.status='submitted') DESC, s.submitted_at DESC LIMIT 300"
+    res = await env.DB.prepare(sql).bind(*binds).all()
+    enc = env.ENCRYPTION_KEY
+    rows = list(res.results or [])
+    names = await _user_display_names(env, [r.user_id for r in rows], enc)
+    out = []
+    for r in rows:
+        item = await _submission_payload(r, enc, r.assessment_pass_mark)
+        item.update(
+            learner_name=names.get(r.user_id, "Learner"),
+            assessment_title=r.assessment_title,
+            kind=r.assessment_kind,
+        )
+        out.append(item)
+    return json_resp({"activity_id": act.id, "submissions": out})
+
+
+async def api_download_submission_file(req, env, assessment_id: str, submission_id: str):
+    """GET /api/assessments/:id/submissions/:sid/file — owner or host only."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    _row, is_host, error_resp = await _assessment_access(env, user, assessment_id)
+    if error_resp:
+        return error_resp
+    sub = await env.DB.prepare(
+        "SELECT id,user_id,file_name,content_type,r2_key FROM assessment_submissions WHERE id=? AND assessment_id=?"
+    ).bind(submission_id, assessment_id).first()
+    if not sub or not getattr(sub, "r2_key", None):
+        return err("Submission file not found", 404)
+    if not is_host and sub.user_id != user["id"]:
+        return err("Submission file not found", 404)
+    bucket = _r2_bucket(env)
+    if not bucket:
+        return err("File storage is not configured", 500)
+    try:
+        obj = await bucket.get(sub.r2_key)
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_download_submission_file")
+        return err("Could not read the file", 500)
+    if not obj:
+        return err("File is missing from storage", 404)
+    return Response(
+        getattr(obj, "body", obj),
+        headers={
+            "Content-Type": sub.content_type or "application/octet-stream",
+            "Content-Disposition": f'attachment; filename="{sub.file_name}"',
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+            **_CORS,
+        },
+    )
+
+
+async def api_grade_submission(req, env, submission_id: str):
+    """PATCH /api/submissions/:id/grade — host sets marks + feedback (assignments only)."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+    sub = await env.DB.prepare(
+        "SELECT s.id,s.user_id,s.max_score,a.kind,a.pass_mark,a.title,a.activity_id,act.host_id"
+        " FROM assessment_submissions s"
+        " JOIN assessments a ON a.id=s.assessment_id"
+        " JOIN activities act ON act.id=a.activity_id WHERE s.id=?"
+    ).bind(submission_id).first()
+    if not sub:
+        return err("Submission not found", 404)
+    if sub.host_id != user["id"] and user.get("role") != "admin":
+        return err("Forbidden: only the activity host can grade", 403)
+    if sub.kind != "assignment":
+        return err("Quiz submissions are graded automatically")
+
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+    max_score = int(sub.max_score or 100)
+    score, bad = _bounded_int(body.get("score"), "score", 0, max_score)
+    if bad:
+        return bad
+    feedback = _legacy_text(body.get("feedback")).strip()
+    if len(feedback) > 5000:
+        return err("feedback must be at most 5000 characters")
+
+    percent = round(score * 100 / max_score, 2)
+    try:
+        await env.DB.prepare(
+            "UPDATE assessment_submissions SET status='graded',score=?,percent=?,feedback=?,"
+            "graded_by=?,graded_at=datetime('now') WHERE id=?"
+        ).bind(
+            score, percent, await encrypt_aes(feedback, env.ENCRYPTION_KEY) if feedback else "",
+            user["id"], submission_id,
+        ).run()
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_grade_submission")
+        return err("Could not save the grade — please try again", 500)
+
+    passed = _is_pass(percent, sub.pass_mark)
+    await _create_notification(
+        env, sub.user_id, "success" if passed else "info", "Assignment graded",
+        f"'{sub.title}' was graded: {score}/{max_score} ({'passed' if passed else 'not passed'}).",
+        related_id=sub.activity_id, category="system",
+    )
+    return ok({"id": submission_id, "score": score, "max_score": max_score, "percent": percent, "passed": passed},
+              "Grade saved")
+
+
+# --- Centralized completion / certificate eligibility -----------------------
+
+async def compute_eligibility(env, activity_id: str, user_id: str) -> dict:
+    """Single source of truth for certificate eligibility. Query order is fixed (tests rely on it)."""
+    enr = await env.DB.prepare(
+        "SELECT id,status FROM enrollments WHERE activity_id=? AND user_id=?"
+    ).bind(activity_id, user_id).first()
+    comp = await env.DB.prepare(
+        "SELECT id FROM activity_completions WHERE activity_id=? AND user_id=? LIMIT 1"
+    ).bind(activity_id, user_id).first()
+
+    rows, subs_by = [], {}
+    try:
+        res = await env.DB.prepare(
+            "SELECT id,kind,title,pass_mark,max_attempts,due_at,is_mandatory FROM assessments"
+            " WHERE activity_id=? AND status='published' ORDER BY display_order ASC, created_at ASC"
+        ).bind(activity_id).all()
+        rows = list(res.results or [])
+        if rows:
+            sres = await env.DB.prepare(
+                "SELECT assessment_id,status,percent FROM assessment_submissions"
+                " WHERE user_id=? AND assessment_id IN (SELECT id FROM assessments WHERE activity_id=?)"
+            ).bind(user_id, activity_id).all()
+            for s in sres.results or []:
+                subs_by.setdefault(s.assessment_id, []).append(s)
+    except Exception as exc:
+        if not _is_no_such_table_error(exc):
+            raise
+
+    items, blockers = [], []
+    mandatory_total = mandatory_passed = 0
+    for a in rows:
+        subs = subs_by.get(a.id, [])
+        graded = [s for s in subs if s.status == "graded"]
+        best = max((float(s.percent or 0) for s in graded), default=None)
+        limit = int(getattr(a, "max_attempts", 1) or 0)
+        attempts_left = None if limit == 0 else max(0, limit - len(subs))
+        if any(_is_pass(s.percent, a.pass_mark) for s in graded):
+            state = "passed"
+        elif any(s.status == "submitted" for s in subs):
+            state = "pending"
+        elif graded:
+            state = "failed"
+        else:
+            state = "not_started"
+        mandatory = bool(getattr(a, "is_mandatory", 1))
+        if mandatory:
+            mandatory_total += 1
+            if state == "passed":
+                mandatory_passed += 1
+            elif state == "not_started":
+                blockers.append(f"Complete '{a.title}'")
+            elif state == "pending":
+                blockers.append(f"'{a.title}' is waiting to be graded")
+            elif attempts_left == 0:
+                blockers.append(f"'{a.title}' was not passed and no attempts are left — contact your instructor")
+            else:
+                blockers.append(f"Retake '{a.title}' (best {best}%, pass mark {a.pass_mark}%)")
+        items.append({
+            "assessment_id": a.id, "title": a.title, "kind": a.kind, "mandatory": mandatory,
+            "state": state, "best_percent": best, "pass_mark": int(a.pass_mark or 0),
+            "attempts_used": len(subs), "attempts_left": attempts_left,
+            "due_at": getattr(a, "due_at", None) or None,
+        })
+
+    enrolled = bool(enr) and enr.status != "cancelled"
+    completion_marked = bool(comp) or (bool(enr) and enr.status == "completed")
+    # With mandatory assessments, passing them all counts as completion.
+    completion_ok = completion_marked or mandatory_total > 0
+    if not enrolled:
+        blockers.insert(0, "Not enrolled in this activity")
+    elif mandatory_total == 0 and not completion_marked:
+        blockers.append("Mark the activity as complete")
+    return {
+        "eligible": enrolled and completion_ok and mandatory_passed == mandatory_total,
+        "enrolled": enrolled,
+        "completion_marked": completion_marked,
+        "mandatory_total": mandatory_total,
+        "mandatory_passed": mandatory_passed,
+        "assessments": items,
+        "blockers": blockers,
+    }
+
+
+async def api_activity_eligibility(req, env, activity_ref: str):
+    """GET /api/activities/:id/eligibility[?user_id=] — learners see their own; hosts can query anyone."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+    act = await env.DB.prepare(
+        "SELECT id,host_id FROM activities WHERE id=? OR slug=? LIMIT 1"
+    ).bind(activity_ref, activity_ref).first()
+    if not act:
+        return err("Activity not found", 404)
+    target = user["id"]
+    requested = (parse_qs(urlparse(req.url).query).get("user_id") or [""])[0]
+    if requested and requested != user["id"]:
+        if act.host_id != user["id"] and user.get("role") != "admin":
+            return err("Forbidden", 403)
+        target = requested
+    eligibility = await compute_eligibility(env, act.id, target)
+    privileged = act.host_id == user["id"] or user.get("role") == "admin"
+    if not eligibility["enrolled"] and not privileged:
+        # Same rule as the assessment list: details are only for people who joined.
+        eligibility.update(
+            assessments=[], mandatory_total=0, mandatory_passed=0,
+            blockers=["Not enrolled in this activity"],
+        )
+    certificate = None
+    if eligibility["enrolled"]:
+        certificate = await env.DB.prepare(
+            "SELECT c.id FROM certificates c JOIN enrollments e ON e.id=c.enrollment_id"
+            " WHERE e.activity_id=? AND e.user_id=? LIMIT 1"
+        ).bind(act.id, target).first()
+    eligibility["certificate_issued"] = bool(certificate)
+    return json_resp({"activity_id": act.id, "user_id": target, "eligibility": eligibility})
 
 
 LEGACY_FEATURE_GROUPS = {
@@ -5235,10 +8072,166 @@ STATIC_CLEAN_ROUTES = {
     "/success-stories": "/success-stories.html",
     "/feature-votes": "/feature-votes.html",
     "/messages": "/messages.html",
+    "/assessment": "/assessment.html",
+    "/assessments": "/assessments.html",
+    "/grading": "/grading.html",
     "/mentors": "/mentors.html",
     "/mentorship": "/mentorship.html",
     "/mentor-admin": "/mentor-admin.html",
 }
+
+_SITEMAP_STATIC_LASTMOD = "2026-12-21"  # when the static pages last changed; update with them
+
+_SITEMAP_STATIC_PAGES = (
+    ("/", "daily"),
+    ("/activity", "daily"),
+    ("/classes-map", "daily"),
+    ("/requests", "daily"),
+    ("/waiting-rooms", "daily"),
+    ("/study-groups", "daily"),
+    ("/forum", "daily"),
+    ("/blog", "daily"),
+    ("/memes", "daily"),
+    ("/users", "daily"),
+    ("/referral-leaderboard", "daily"),
+    ("/challenges", "weekly"),
+    ("/grade-links", "weekly"),
+    ("/success-stories", "weekly"),
+    ("/feature-votes", "weekly"),
+    ("/contributors", "weekly"),
+    ("/gsoc", "weekly"),
+    ("/status", "daily"),
+    ("/about", "monthly"),
+    ("/affiliations", "monthly"),
+    ("/donate", "monthly"),
+    ("/feedback", "monthly"),
+    ("/calculator", "monthly"),
+    ("/whiteboard", "monthly"),
+    ("/terms", "monthly"),
+    ("/privacy", "monthly"),
+    ("/cookies", "monthly"),
+)
+
+
+def _xml_escape(value: Any) -> str:
+    return _html.escape(str(value or ""), quote=True).replace("&#x27;", "&apos;")
+
+
+def _sitemap_lastmod(raw_value: Any, fallback_date: str) -> str:
+    raw = str(raw_value or "").strip()
+    match = re.match(r"^(\d{4}-\d{2}-\d{2})", raw)
+    return match.group(1) if match else fallback_date
+
+
+def _sitemap_url_entry(loc: str, lastmod: str, changefreq: str) -> str:
+    return (
+        "  <url>\n"
+        f"    <loc>{_xml_escape(loc)}</loc>\n"
+        f"    <lastmod>{_xml_escape(lastmod)}</lastmod>\n"
+        f"    <changefreq>{_xml_escape(changefreq)}</changefreq>\n"
+        "  </url>"
+    )
+
+
+async def serve_sitemap_xml(request, env):
+    """GET /sitemap.xml — dynamic XML sitemap for public pages and activities."""
+    base_url = _frontend_url(env, request).rstrip("/")
+
+    entries = []
+    seen_locs = set()
+    for page_path, changefreq in _SITEMAP_STATIC_PAGES:
+        loc = f"{base_url}{page_path}"
+        if loc in seen_locs:
+            continue
+        seen_locs.add(loc)
+        entries.append(_sitemap_url_entry(loc, _SITEMAP_STATIC_LASTMOD, changefreq))
+
+    rows = []
+    try:
+        res = await env.DB.prepare(
+            "SELECT a.id, a.slug, a.status, a.invite_only, a.created_at"
+            " FROM activities a JOIN users u ON u.id = a.host_id"
+            " WHERE COALESCE(a.status, 'published') IN ('published', 'waitlist')"
+            " AND COALESCE(a.invite_only, 0) = 0"
+            " AND u.password_hash NOT LIKE 'deleted:%'"
+            " ORDER BY a.created_at DESC"
+        ).all()
+        rows = list(res.results or [])
+    except Exception as exc:
+        if not _is_no_such_table_error(exc):
+            raise
+
+    for row in rows:
+        row_status = (getattr(row, "status", None) or "published").strip().lower()
+        if row_status not in ("published", "waitlist"):
+            continue
+        if int(getattr(row, "invite_only", 0) or 0):
+            continue
+        ref = (getattr(row, "slug", None) or "").strip() or (getattr(row, "id", None) or "").strip()
+        if not ref:
+            continue
+        loc = f"{base_url}/activity/{quote(ref, safe='-_~.')}"
+        if loc in seen_locs:
+            continue
+        seen_locs.add(loc)
+        lastmod = _sitemap_lastmod(getattr(row, "created_at", None), _SITEMAP_STATIC_LASTMOD)
+        entries.append(_sitemap_url_entry(loc, lastmod, "weekly"))
+
+    xml_body = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+        + "\n".join(entries)
+        + "\n</urlset>\n"
+    )
+    return Response(
+        xml_body,
+        status=200,
+        headers={
+            "Content-Type": "application/xml; charset=utf-8",
+            "Cache-Control": "public, max-age=300, s-maxage=600",
+            **_CORS,
+        },
+    )
+
+
+async def serve_robots_txt(request, env):
+    """GET /robots.txt — crawler policy pointing to dynamic sitemap.xml."""
+    base_url = _frontend_url(env, request).rstrip("/")
+    # ADMIN_URL is deliberately left out: this file is public.
+    lines = [
+        "User-agent: *",
+        "Allow: /",
+        "Disallow: /api/",
+    ]
+    for private_path in (
+        "/dashboard",
+        "/profile",
+        "/messages",
+        "/notifications",
+        "/notification-preferences",
+        "/cart",
+        "/checkout-success",
+        "/calendar",
+        "/progress",
+        "/quizzes",
+        "/surveys",
+        "/edit-activity",
+        "/mentorship",
+        "/teach",
+        "/mentor-admin",
+    ):
+        lines.append(f"Disallow: {private_path}")
+    lines.append("")
+    lines.append(f"Sitemap: {base_url}/sitemap.xml")
+    return Response(
+        "\n".join(lines) + "\n",
+        status=200,
+        headers={
+            "Content-Type": "text/plain; charset=utf-8",
+            "Cache-Control": "public, max-age=3600, s-maxage=3600",
+            **_CORS,
+        },
+    )
 
 
 LANGUAGE_URL_PREFIXES = {"en", "es", "fr", "de", "zh"}
@@ -5445,6 +8438,12 @@ def _legacy_feature_summary(record: Dict[str, Any]) -> Dict[str, Any]:
     image_url = _legacy_public_media_url(_legacy_pick(fields, (
         "featured_image", "image", "thumbnail", "cover_image", "photo", "picture",
     )))
+    if model == SUCCESS_STORY_MODEL and fields.get("image_key"):
+        image_url = _story_upload_url(pk, fields)
+    elif (model == SUCCESS_STORY_MODEL and "moderation_status" in fields
+          and image_url.startswith(("http://", "https://"))):
+        # A linked image can change after review, so it is neither loaded nor shown.
+        image_url = ""
     created_at = _legacy_pick(fields, (
         "published_at", "created_at", "updated_at", "uploaded_at", "awarded_at",
         "submitted_at", "start_date", "joined_at",
@@ -6110,23 +9109,207 @@ async def api_complete_donation(req, env):
         return err("Could not confirm donation", 500)
 
 
-async def serve_r2_media(path: str, env):
-    bucket = getattr(env, "MY_BUCKET", None)
+async def _authorize_material_access(env, req, r2_key: str):
+    """Enforce material enrollment/download policy for a specific R2 object key."""
+    if not getattr(env, "DB", None):
+        return False, err("Material access verification unavailable", 503), "private, no-store", False
+
+    auth_token = ""
+    if req is not None:
+        headers = getattr(req, "headers", None)
+        if headers:
+            auth_token = headers.get("Authorization") or ""
+
+    jwt_secret = getattr(env, "JWT_SECRET", "")
+    user = verify_token(auth_token, jwt_secret) if (auth_token and jwt_secret) else None
+
+    try:
+        mat_row = await env.DB.prepare(
+            "SELECT m.id,m.activity_id,m.requires_enrollment,m.is_downloadable,a.host_id "
+            "FROM activity_materials m JOIN activities a ON a.id=m.activity_id "
+            "WHERE m.file_r2_key=? ORDER BY m.updated_at DESC LIMIT 1"
+        ).bind(r2_key).first()
+    except Exception as exc:
+        await capture_exception(exc, req, env, "serve_r2_media.material_lookup")
+        return False, err("Could not verify material access", 500), "private, no-store", False
+
+    if not mat_row:
+        rel_key = r2_key
+        while rel_key.startswith("media/"):
+            rel_key = rel_key[len("media/"):]
+        parts = rel_key.split("/")
+        act_ref = parts[1] if len(parts) == 3 else ""
+        if not user:
+            return False, err("Authentication required", 401), "private, no-store", False
+        if user.get("role") == "admin":
+            return True, None, "private, no-store", False
+        if act_ref:
+            act_row = await env.DB.prepare(
+                "SELECT host_id FROM activities WHERE id=? LIMIT 1"
+            ).bind(act_ref).first()
+            if act_row and getattr(act_row, "host_id", None) == user["id"]:
+                return True, None, "private, no-store", False
+        return False, err("Material not found", 404), "private, no-store", False
+
+    req_enr = int(getattr(mat_row, "requires_enrollment", 1) or 0)
+    dl_ok = int(getattr(mat_row, "is_downloadable", 1) or 0)
+    if req_enr == 0 and dl_ok != 0:
+        return True, None, "public, max-age=300", True
+
+    if not user:
+        return False, err("Authentication required to access this material", 401), "private, no-store", True
+
+    is_privileged = (getattr(mat_row, "host_id", None) == user["id"]) or (user.get("role") == "admin")
+    if is_privileged:
+        return True, None, "private, no-store", True
+
+    if dl_ok == 0:
+        return False, err("Download is disabled for this material", 403), "private, no-store", True
+
+    enr = await env.DB.prepare(
+        "SELECT id FROM enrollments WHERE activity_id=? AND user_id=? AND status IN ('active','completed') LIMIT 1"
+    ).bind(mat_row.activity_id, user["id"]).first()
+    if not enr:
+        return False, err("Enrollment required to access this material", 403), "private, no-store", True
+    return True, None, "private, no-store", True
+
+
+def _safe_disposition_filename(raw_title: str, r2_key: str = "") -> str:
+    """Build a header-safe filename for Content-Disposition, preserving extension from r2_key."""
+    cleaned = re.sub(r'[\x00-\x1f\x7f"\\/;]+', " ", str(raw_title or "")).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)[:120].strip(". ")
+    if not cleaned:
+        cleaned = "material"
+    ext = ""
+    if "." in (r2_key or ""):
+        cand = r2_key.rsplit(".", 1)[-1].lower()
+        if cand.isalnum() and len(cand) <= 10:
+            ext = cand
+    if ext and not cleaned.lower().endswith(f".{ext}"):
+        cleaned = f"{cleaned}.{ext}"
+    return cleaned
+
+
+def _parse_material_metadata(raw_meta: Any) -> Dict[str, Any]:
+    """Parse JSON metadata stored on an activity_materials row safely."""
+    if not raw_meta or not isinstance(raw_meta, str):
+        return {}
+    try:
+        parsed = json.loads(raw_meta)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+async def _stream_material_row(row, req, env, *, default_attachment: bool):
+    """Stream an activity_materials row from R2 with sanitized Content-Disposition."""
+    if not row or not getattr(row, "file_r2_key", None):
+        return err("Material not found", 404)
+    r2_key = str(row.file_r2_key).lstrip("/")
+    serve_path = f"/{r2_key}" if r2_key.startswith("media/") else f"/media/{r2_key}"
+    meta = _parse_material_metadata(getattr(row, "legacy_metadata", ""))
+    params = parse_qs(urlparse(str(getattr(req, "url", "") or "")).query)
+    if default_attachment:
+        force_attachment = (params.get("inline") or [""])[0].strip().lower() not in ("1", "true")
+    else:
+        force_attachment = (params.get("download") or [""])[0].strip().lower() in ("1", "true")
+    return await serve_r2_media(
+        serve_path,
+        env,
+        req,
+        exact_key=r2_key,
+        download_filename=_safe_disposition_filename(getattr(row, "title", "") or "", r2_key),
+        force_attachment=force_attachment,
+        fallback_content_type=meta.get("content_type") or None,
+    )
+
+
+async def api_download_material(material_id: str, req, env):
+    """GET /api/materials/:id/download — authenticated material download endpoint."""
+    if not material_id:
+        return err("Material not found", 404)
+    row = await env.DB.prepare(
+        "SELECT title, file_r2_key, legacy_metadata FROM activity_materials WHERE id=? LIMIT 1"
+    ).bind(material_id).first()
+    return await _stream_material_row(row, req, env, default_attachment=True)
+
+
+async def serve_r2_media(
+    path: str,
+    env,
+    req=None,
+    exact_key: Optional[str] = None,
+    download_filename: Optional[str] = None,
+    force_attachment: bool = False,
+    fallback_content_type: Optional[str] = None,
+):
+    bucket = getattr(env, "MY_BUCKET", None) or getattr(env, "R2", None)
     if not bucket:
         return err("Media bucket is not configured", 500)
     key = path.lstrip("/")
-    try:
-        obj = await bucket.get(key)
-    except Exception as exc:
-        await capture_exception(exc, where="serve_r2_media.get")
-        return err("Media unavailable", 500)
+    if not key or ".." in key or "\\" in key or "\x00" in key or key.startswith("media/media/"):
+        return err("Invalid media path", 400)
+
+    if exact_key is not None:
+        ek = exact_key.lstrip("/")
+        if not ek or ".." in ek or "\\" in ek or "\x00" in ek or ek.startswith("media/media/"):
+            return err("Invalid media path", 400)
+        candidate_keys = [ek]
+    else:
+        candidate_keys = [key]
+        if key.startswith("media/"):
+            unprefixed = key[len("media/"):]
+            if unprefixed and unprefixed not in candidate_keys:
+                candidate_keys.append(unprefixed)
+
+    obj = None
+    cache_control = "public, max-age=31536000, immutable"
+    last_auth_err = None
+    for idx, candidate_key in enumerate(candidate_keys):
+        rel = candidate_key
+        while rel.startswith("media/"):
+            rel = rel[len("media/"):]
+        if rel.startswith("materials/"):
+            allowed, auth_err, candidate_cache, found_row = await _authorize_material_access(
+                env, req, candidate_key
+            )
+            if not allowed:
+                if found_row or idx == len(candidate_keys) - 1:
+                    return auth_err
+                last_auth_err = auth_err
+                continue
+            last_auth_err = None
+            cache_control = candidate_cache
+        try:
+            obj = await bucket.get(candidate_key)
+        except Exception as exc:
+            await capture_exception(exc, where="serve_r2_media.get")
+            return err("Media unavailable", 500)
+        if obj:
+            break
+
     if not obj:
+        if last_auth_err is not None:
+            return last_auth_err
         return err("Media not found", 404)
-    headers = {"Cache-Control": "public, max-age=31536000, immutable"}
+
+    headers = {
+        "Cache-Control": cache_control,
+        "X-Content-Type-Options": "nosniff",
+    }
     http_meta = getattr(obj, "http_metadata", None) or getattr(obj, "httpMetadata", None)
-    content_type = getattr(http_meta, "contentType", None) if http_meta else None
+    content_type = (getattr(http_meta, "contentType", None) if http_meta else None) or fallback_content_type
     if content_type:
         headers["Content-Type"] = content_type
+    if download_filename:
+        previewable = (content_type or "").lower() in (
+            "application/pdf",
+            "image/jpeg",
+            "image/png",
+            "image/webp",
+        )
+        disp = "attachment" if (force_attachment or not previewable) else "inline"
+        headers["Content-Disposition"] = f'{disp}; filename="{download_filename}"'
     return Response(getattr(obj, "body", obj), headers=headers)
 
 
@@ -6868,6 +10051,9 @@ async def api_stripe_webhook(req, env):
         event = json.loads(payload)
         session = event["data"]["object"]
         metadata = session.get("metadata") or {}
+        if metadata.get("kind") == "mentorship":
+            await mentorship.settle(SimpleNamespace(**globals()), env, session)
+            return ok(None, "Mentorship payment handled")
         # Delayed payment methods complete as "unpaid" and send async_payment_succeeded later.
         if (
             event.get("type") not in ("checkout.session.completed", "checkout.session.async_payment_succeeded")
@@ -7190,7 +10376,8 @@ def _parse_template_attrs(raw: str) -> Dict[str, str]:
 
 
 def _json_for_html(data: Any) -> str:
-    return json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
+    text = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
+    return text.replace("{{", "{\\u007b").replace("{%", "{\\u0025")
 
 
 def _money_label(cents: Any, currency: str = "USD") -> str:
@@ -7234,99 +10421,34 @@ def _activity_score(activity: Dict[str, Any]) -> int:
     )
 
 
-async def _server_list_activities(env, *, limit: int = 1000, atype: str = "", fmt: str = "", search: str = "", tag: str = "", status: str = "catalog") -> Dict[str, Any]:
+async def _server_list_activities(env, *, limit: int = 1000, atype: str = "", fmt: str = "", search: str = "", tag: str = "", status: str = "catalog", host_id: str = "") -> Dict[str, Any]:
     limit = max(1, min(1000, int(limit or 1000)))
     if status not in {"catalog", "published", "waitlist", "draft", "archived", "all"}:
         status = "catalog"
+    # SSR has no host session for private statuses — never list them publicly.
+    if status in _HOST_SCOPED_LIST_STATUSES and not host_id:
+        return {"activities": [], "pagination": {"page": 1, "page_size": limit, "total": 0, "total_pages": 1}}
     enc = env.ENCRYPTION_KEY
-    base_q = (
-        "SELECT a.id,a.title,a.description,a.type,a.format,a.schedule_type,"
-        "a.created_at,a.status,a.slug,a.image_url,a.price_cents,a.price_currency,"
-        "a.max_students,a.level,a.is_featured,u.name AS host_name_enc,"
-        "(SELECT COUNT(*) FROM enrollments WHERE activity_id=a.id AND status='active') AS participant_count,"
-        "(SELECT COUNT(*) FROM activity_interest WHERE activity_id=a.id AND status='interested') AS interest_count,"
-        "(SELECT COUNT(*) FROM sessions WHERE activity_id=a.id) AS session_count"
-        " FROM activities a JOIN users u ON a.host_id=u.id"
+    sql, binds = _build_activity_list_query(
+        atype=atype or None,
+        fmt=fmt or None,
+        tag=tag or None,
+        status=status,
+        host_id=host_id or None,
+        featured_first=True,
+        limit=limit,
     )
 
-    async def fetch_rows():
-        order = " ORDER BY a.is_featured DESC, a.created_at DESC LIMIT " + str(limit)
-        join = ""
-        clauses = []
-        binds = []
-        if tag:
-            tag_row = await env.DB.prepare("SELECT id FROM tags WHERE name=?").bind(tag).first()
-            if not tag_row:
-                return _empty_d1_result()
-            join = " JOIN activity_tags at2 ON at2.activity_id=a.id"
-            clauses.append("at2.tag_id=?")
-            binds.append(tag_row.id)
-        if status == "catalog":
-            clauses.append("COALESCE(a.status,'published') IN ('published','waitlist')")
-        elif status != "all":
-            clauses.append("a.status=?")
-            binds.append(status)
-        if atype:
-            clauses.append("a.type=?")
-            binds.append(atype)
-        if fmt:
-            clauses.append("a.format=?")
-            binds.append(fmt)
-        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-        stmt = env.DB.prepare(base_q + join + where + order)
-        return await stmt.bind(*binds).all() if binds else await stmt.all()
-
     try:
-        res = await fetch_rows()
+        stmt = env.DB.prepare(sql)
+        res = await stmt.bind(*binds).all() if binds else await stmt.all()
     except Exception as exc:
         if _is_no_such_table_error(exc):
             return {"activities": [], "pagination": {"page": 1, "page_size": limit, "total": 0, "total_pages": 1}}
         raise
 
     rows = list(res.results or [])
-    tag_map = {}
-    if rows:
-        try:
-            placeholders = ",".join(["?"] * len(rows))
-            tag_res = await env.DB.prepare(
-                "SELECT at2.activity_id,t.name FROM tags t JOIN activity_tags at2 ON at2.tag_id=t.id"
-                f" WHERE at2.activity_id IN ({placeholders})"
-            ).bind(*[row.id for row in rows]).all()
-            for tag_row in tag_res.results or []:
-                tag_map.setdefault(tag_row.activity_id, []).append(tag_row.name)
-        except Exception:
-            tag_map = {}
-
-    activities = []
-    search_l = (search or "").lower()
-    for row in rows:
-        desc = await decrypt_aes(row.description or "", enc)
-        host_name = await decrypt_aes(row.host_name_enc or "", enc)
-        if search_l and search_l not in (row.title or "").lower() and search_l not in (desc or "").lower():
-            continue
-        tags = tag_map.get(row.id, [])
-        activities.append({
-            "id": row.id,
-            "title": row.title,
-            "description": desc,
-            "type": row.type,
-            "format": row.format,
-            "schedule_type": row.schedule_type,
-            "status": getattr(row, "status", "published"),
-            "slug": getattr(row, "slug", "") or "",
-            "image_url": getattr(row, "image_url", "") or "",
-            "price_cents": int(getattr(row, "price_cents", 0) or 0),
-            "price_currency": getattr(row, "price_currency", "USD") or "USD",
-            "max_students": getattr(row, "max_students", 0) or 0,
-            "level": getattr(row, "level", "") or "",
-            "is_featured": bool(getattr(row, "is_featured", 0)),
-            "host_name": host_name,
-            "participant_count": int(getattr(row, "participant_count", 0) or 0),
-            "interest_count": int(getattr(row, "interest_count", 0) or 0),
-            "session_count": int(getattr(row, "session_count", 0) or 0),
-            "tags": tags,
-            "created_at": row.created_at,
-        })
+    activities = await _serialize_activity_rows(rows, enc, search=search or "")
     return {"activities": activities, "pagination": {"page": 1, "page_size": limit, "total": len(activities), "total_pages": 1}}
 
 
@@ -7404,6 +10526,24 @@ def _server_activity_card_html(activity: Dict[str, Any], *, home: bool = False) 
     )
 
 
+async def _serve_activity_detail(env, req, activity_ref: str):
+    """Serve the activity page, with status 404 when the activity is missing or not public.
+
+    The body stays the same: page requests carry no token, so the host of a draft
+    relies on the page's own script to load it.
+    """
+    status = 200
+    try:
+        act = await env.DB.prepare(
+            "SELECT status FROM activities WHERE slug=? OR id=? LIMIT 1"
+        ).bind(activity_ref, activity_ref).first()
+        if not act or not _activity_status_is_public(getattr(act, "status", "published")):
+            status = 404
+    except Exception as exc:
+        await capture_exception(exc, req, env, "_serve_activity_detail")
+    return await serve_static("/activity-detail.html", env, req, status=status)
+
+
 async def _server_activity_detail_payload(env, activity_ref: str) -> Optional[Dict[str, Any]]:
     if not activity_ref:
         return None
@@ -7421,6 +10561,8 @@ async def _server_activity_detail_payload(env, activity_ref: str) -> Optional[Di
             return None
         raise
     if not act:
+        return None
+    if not _activity_status_is_public(getattr(act, "status", "published")):
         return None
 
     ses_res = await env.DB.prepare(
@@ -7444,8 +10586,8 @@ async def _server_activity_detail_payload(env, activity_ref: str) -> Optional[Di
         "SELECT COUNT(*) AS cnt FROM enrollments WHERE activity_id=? AND status='active'"
     ).bind(act.id).first()
     interest_count_row = await env.DB.prepare(
-        "SELECT COUNT(*) AS cnt FROM activity_interest WHERE activity_id=? AND status='interested'"
-    ).bind(act.id).first()
+        "SELECT COUNT(*) AS cnt FROM activity_interest WHERE activity_id=? AND status='interested' AND user_id<>?"
+    ).bind(act.id, act.host_uid).first()
 
     legacy_metadata = {}
     raw_metadata = await decrypt_aes(getattr(act, "legacy_metadata", "") or "", enc)
@@ -7507,6 +10649,1828 @@ def _template_activity_ref(req) -> str:
     return (params.get("slug") or params.get("id") or [""])[0]
 
 
+def _request_origin(req) -> str:
+    if req and getattr(req, "url", None):
+        parsed = urlparse(str(req.url))
+        if parsed.scheme in ("http", "https") and parsed.hostname:
+            scheme = parsed.scheme
+            if scheme == "http" and getattr(req, "headers", None):
+                try:
+                    xf_proto = str(req.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+                except Exception:
+                    xf_proto = ""
+                if xf_proto == "https":
+                    scheme = "https"
+            return f"{scheme}://{parsed.netloc}"
+    return "https://learn.alphaonelabs.com"
+
+
+def _resolve_activity_image_url(raw_url: Any, origin: str) -> str:
+    raw = str(raw_url or "").strip()
+    if not raw or raw.startswith("//"):
+        return ""
+    if raw.startswith(("http://", "https://")):
+        parsed = urlparse(raw)
+        if parsed.scheme in ("http", "https") and parsed.hostname:
+            return raw
+        return ""
+    if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", raw):
+        return ""
+    if raw.startswith("/"):
+        return origin.rstrip("/") + raw
+    return origin.rstrip("/") + "/media/" + raw.lstrip("/")
+
+
+def _clean_social_text(raw: Any, max_len: int = 200) -> str:
+    text = str(raw or "").strip()
+    if not text or text == "[decryption error]":
+        return ""
+    text = re.sub(r"(?m)^\s*>+\s*", "", text)
+    text = re.sub(r"\s+", " ", re.sub(r"[#*_`\[\]]", "", text)).strip()
+    if len(text) > max_len:
+        clipped = text[: max_len - 1].rsplit(" ", 1)[0].strip()
+        text = (clipped or text[: max_len - 1]).rstrip() + "…"
+    return text
+
+
+def _escape_template_braces(value: str) -> str:
+    return value.replace("{%", "&#123;%").replace("{{", "&#123;&#123;")
+
+
+_RASTER_IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif")
+
+
+def _is_raster_image_url(url: str) -> bool:
+    if not url:
+        return False
+    path = urlparse(url).path.lower().rstrip("/")
+    return path.endswith(_RASTER_IMAGE_EXTENSIONS)
+
+
+def _activity_social_details(req, payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    origin = _request_origin(req)
+    default_desc = "Alpha One Labs activity details, sessions, creator, classroom, and checkout."
+    if not payload or not payload.get("activity"):
+        return {
+            "title": "Activity Details - Alpha One Labs",
+            "raw_title": "Activity Details",
+            "description": default_desc,
+            "host_name": "",
+            "canonical_url": f"{origin}/activity",
+            "banner_url": f"{origin}/images/logo.png",
+            "course_image_url": "",
+            "og_image_url": f"{origin}/images/logo.png",
+            "og_image_alt": "Alpha One Labs",
+            "is_png_banner": False,
+            "is_svg_banner": False,
+        }
+
+    act = payload["activity"]
+    raw_title = _clean_social_text(act.get("title"), max_len=110) or "Activity Details"
+    title = f"{raw_title} - Alpha One Labs"
+    host_name = _clean_social_text(act.get("host_name"), max_len=80)
+    clean_desc = _clean_social_text(act.get("description"), max_len=200)
+    type_label = _activity_type_label(act.get("type") or "")
+
+    if host_name and clean_desc:
+        description = _clean_social_text(f"Hosted by {host_name} · {clean_desc}", max_len=200)
+    elif clean_desc:
+        description = clean_desc
+    elif host_name:
+        description = f"{type_label} hosted by {host_name} on Alpha One Labs."
+    else:
+        description = f"{type_label} on Alpha One Labs."
+
+    canonical_ref = str(act.get("slug") or act.get("id") or "").strip()
+    encoded_ref = quote(canonical_ref, safe="") if canonical_ref else ""
+    canonical_url = f"{origin}/activity/{encoded_ref}" if encoded_ref else f"{origin}/activity"
+    ver_payload = "|".join([
+        "v2",
+        raw_title,
+        clean_desc,
+        host_name,
+        str(act.get("image_url") or ""),
+        str(act.get("type") or ""),
+        str(act.get("format") or ""),
+        str(act.get("price_cents") or 0),
+        str(act.get("price_currency") or ""),
+        str(act.get("updated_at") or ""),
+    ])
+    ver_tag = hashlib.sha256(ver_payload.encode("utf-8")).hexdigest()[:8]
+    banner_svg_url = (
+        f"{origin}/activity/{encoded_ref}/og-image.svg?v={ver_tag}"
+        if encoded_ref
+        else f"{origin}/images/logo.png"
+    )
+    banner_png_url = (
+        f"{origin}/activity/{encoded_ref}/og-image.png?v={ver_tag}"
+        if encoded_ref
+        else f"{origin}/images/logo.png"
+    )
+    course_image_url = _resolve_activity_image_url(act.get("image_url"), origin)
+    use_png_banner = bool(encoded_ref) and _png_atlas_supports_text("d64", raw_title.upper())
+    if not encoded_ref:
+        og_image_url = course_image_url or f"{origin}/images/logo.png"
+    elif use_png_banner:
+        og_image_url = banner_png_url
+    elif course_image_url and _is_raster_image_url(course_image_url):
+        og_image_url = course_image_url
+    else:
+        og_image_url = banner_svg_url
+    og_image_alt = f"{raw_title} hosted by {host_name}" if host_name else raw_title
+    is_png_banner = bool(encoded_ref) and og_image_url == banner_png_url
+    is_svg_banner = bool(encoded_ref) and og_image_url == banner_svg_url
+
+    return {
+        "title": title,
+        "raw_title": raw_title,
+        "description": description,
+        "host_name": host_name,
+        "canonical_url": canonical_url,
+        "banner_url": banner_svg_url,
+        "banner_png_url": banner_png_url,
+        "course_image_url": course_image_url,
+        "og_image_url": og_image_url,
+        "og_image_alt": og_image_alt,
+        "is_png_banner": is_png_banner,
+        "is_svg_banner": is_svg_banner,
+    }
+
+
+def _render_activity_social_meta_html(req, payload: Optional[Dict[str, Any]]) -> str:
+    meta = _activity_social_details(req, payload)
+
+    def esc(v: Any) -> str:
+        return _escape_template_braces(_html.escape(str(v or ""), quote=True))
+
+    tags = [
+        f'<link rel="canonical" href="{esc(meta["canonical_url"])}" />',
+        '<meta property="og:type" content="website" />',
+        '<meta property="og:site_name" content="Alpha One Labs" />',
+        f'<meta property="og:title" content="{esc(meta["title"])}" />',
+        f'<meta property="og:description" content="{esc(meta["description"])}" />',
+        f'<meta property="og:url" content="{esc(meta["canonical_url"])}" />',
+        f'<meta property="og:image" content="{esc(meta["og_image_url"])}" />',
+        f'<meta property="og:image:alt" content="{esc(meta["og_image_alt"])}" />',
+    ]
+    if meta["is_png_banner"]:
+        tags.extend([
+            '<meta property="og:image:type" content="image/png" />',
+            '<meta property="og:image:width" content="1200" />',
+            '<meta property="og:image:height" content="630" />',
+        ])
+    elif meta.get("is_svg_banner"):
+        tags.extend([
+            '<meta property="og:image:type" content="image/svg+xml" />',
+            '<meta property="og:image:width" content="1200" />',
+            '<meta property="og:image:height" content="630" />',
+        ])
+    tags.extend([
+        '<meta name="twitter:card" content="summary_large_image" />',
+        f'<meta name="twitter:title" content="{esc(meta["title"])}" />',
+        f'<meta name="twitter:description" content="{esc(meta["description"])}" />',
+        f'<meta name="twitter:image" content="{esc(meta["og_image_url"])}" />',
+        f'<meta name="twitter:image:alt" content="{esc(meta["og_image_alt"])}" />',
+    ])
+    if meta["host_name"]:
+        tags.append(f'<meta name="author" content="{esc(meta["host_name"])}" />')
+    return "\n  ".join(tags)
+
+
+def _wrap_svg_lines(text: str, max_chars: int, max_lines: int) -> list:
+    words = (text or "").split()
+    if not words:
+        return []
+    lines = []
+    current = ""
+    for idx, word in enumerate(words):
+        if len(word) > max_chars:
+            word = word[: max_chars - 1] + "…"
+        candidate = f"{current} {word}".strip() if current else word
+        if len(candidate) <= max_chars:
+            current = candidate
+        else:
+            lines.append(current)
+            if len(lines) >= max_lines:
+                last = lines[-1]
+                if len(last) >= max_chars:
+                    lines[-1] = last[: max_chars - 1].rstrip() + "…"
+                elif not last.endswith("…"):
+                    lines[-1] = last + "…"
+                return lines
+            current = word
+        if idx == len(words) - 1 and current:
+            lines.append(current)
+    return lines[:max_lines]
+
+
+def _build_activity_og_svg(req, payload: Dict[str, Any]) -> str:
+    act = payload["activity"]
+    meta = _activity_social_details(req, payload)
+
+    def svg_esc(v: Any) -> str:
+        return _html.escape(str(v or ""), quote=True)
+
+    font_display = "'Barlow Condensed', 'Arial Narrow', Impact, 'Arial Black', sans-serif"
+    font_body = "Inter, system-ui, -apple-system, 'Segoe UI', Arial, sans-serif"
+    font_mono = "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace"
+
+    type_label = _activity_type_label(act.get("type") or "").upper()
+    fmt_raw = str(act.get("format") or "").strip()
+    fmt_label = {"live": "LIVE", "self_paced": "SELF-PACED", "hybrid": "HYBRID"}.get(
+        fmt_raw, fmt_raw.replace("_", " ").upper()
+    )
+    badge = f"{type_label} · {fmt_label}" if fmt_label else type_label
+    price_label = _money_label(act.get("price_cents"), act.get("price_currency") or "USD").upper()
+    cover_url = meta["course_image_url"] or f"{_request_origin(req)}/images/features/study_groups.jpg"
+
+    title_lines = _wrap_svg_lines(meta["raw_title"].upper(), 23, 3)
+    title_size = 72 if len(title_lines) <= 2 else 58
+    title_line_height = 66 if title_size == 72 else 54
+    title_start_y = 266 if len(title_lines) <= 2 else 234
+    title_svg = "".join(
+        f'<text x="64" y="{title_start_y + i * title_line_height}" fill="#ffffff" '
+        f'font-family="{font_display}" letter-spacing="-0.015em" '
+        f'font-size="{title_size}" font-weight="900">{svg_esc(line)}</text>'
+        for i, line in enumerate(title_lines)
+    )
+
+    raw_desc = _clean_social_text(act.get("description"), max_len=140)
+    desc_lines = _wrap_svg_lines(raw_desc, 56, 2)
+    desc_start_y = title_start_y + max(len(title_lines), 1) * title_line_height + 20
+    desc_svg = "".join(
+        f'<text x="64" y="{desc_start_y + i * 32}" fill="#e0e0e0" '
+        f'font-family="{font_body}" '
+        f'font-size="22" font-weight="400">{svg_esc(line)}</text>'
+        for i, line in enumerate(desc_lines)
+    )
+
+    host_name = meta["host_name"] or "Alpha One Labs"
+    host_initial = host_name[0].upper() if host_name else "A"
+    brand_w = 180
+    badge_x = 64 + brand_w + 10
+    badge_width = max(140, min(420, len(badge) * 10 + 30))
+    price_x = badge_x + badge_width + 10
+    price_width = max(84, len(price_label) * 11 + 28)
+
+    backdrop_svg = (
+        f'<image href="{svg_esc(cover_url)}" x="0" y="0" '
+        'width="1200" height="630" preserveAspectRatio="xMidYMid slice" />'
+        '<rect width="1200" height="630" fill="url(#og-scrim)" />'
+    )
+
+    brand_fonts_css = (
+        '@import url("https://fonts.googleapis.com/css2?'
+        'family=Barlow+Condensed:wght@700;800;900&amp;'
+        'family=Inter:wght@400;500;600;700;800&amp;'
+        'family=JetBrains+Mono:wght@500;700&amp;display=swap");'
+    )
+    scrim_def = (
+        '<linearGradient id="og-scrim" x1="0%" y1="0%" x2="100%" y2="0%">'
+        '<stop offset="0%" stop-color="#080808" stop-opacity="0.97" />'
+        '<stop offset="44%" stop-color="#080808" stop-opacity="0.92" />'
+        '<stop offset="64%" stop-color="#080808" stop-opacity="0.68" />'
+        '<stop offset="100%" stop-color="#080808" stop-opacity="0.22" />'
+        '</linearGradient>'
+    )
+
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">'
+        f'<defs><style>{brand_fonts_css}</style>{scrim_def}</defs>'
+        '<rect width="1200" height="630" fill="#080808" />'
+        f'{backdrop_svg}'
+        '<rect x="0" y="0" width="1200" height="8" fill="#d4af37" />'
+        f'<rect x="64" y="52" width="{brand_w}" height="34" rx="2" '
+        'fill="#0e0e0e" fill-opacity="0.72" stroke="#ffffff" stroke-opacity="0.25" stroke-width="1" />'
+        f'<text x="82" y="74" fill="#fafafa" font-family="{font_mono}" '
+        'font-size="12" font-weight="700" letter-spacing="0.14em">ALPHA ONE LABS</text>'
+        f'<rect x="{badge_x}" y="52" width="{badge_width}" height="34" rx="2" '
+        'fill="#141414" fill-opacity="0.88" stroke="#d4af37" stroke-width="1.2" />'
+        f'<text x="{badge_x + 15}" y="74" fill="#d4af37" font-family="{font_mono}" '
+        f'font-size="12" font-weight="700" letter-spacing="0.14em">{svg_esc(badge)}</text>'
+        f'<rect x="{price_x}" y="52" width="{price_width}" height="34" rx="2" fill="#d4af37" />'
+        f'<text x="{price_x + 14}" y="74" fill="#080808" font-family="{font_mono}" '
+        f'font-size="12" font-weight="700" letter-spacing="0.14em">{svg_esc(price_label)}</text>'
+        f'{title_svg}'
+        f'{desc_svg}'
+        '<rect x="64" y="530" width="44" height="44" rx="4" fill="#d4af37" />'
+        f'<text x="86" y="561" text-anchor="middle" fill="#080808" '
+        f'font-family="{font_display}" '
+        f'font-size="28" font-weight="900">{svg_esc(host_initial)}</text>'
+        f'<text x="122" y="548" fill="#ffffff" font-family="{font_body}" '
+        f'font-size="20" font-weight="700">Hosted by {svg_esc(host_name)}</text>'
+        f'<text x="122" y="570" fill="#d4af37" font-family="{font_mono}" '
+        'font-size="12" font-weight="700" letter-spacing="0.12em">LEARN.ALPHAONELABS.COM</text>'
+        '</svg>'
+    )
+
+
+# Pre-rasterized 4-bit AA glyph atlas matching design-system/brand.css
+# (Barlow Condensed 900, Inter 500/700, JetBrains Mono 700).
+_OG_FONT_ATLAS_B64 = (
+    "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"
+    "P5vNYlQCd//uz/rB2noo+8aR7ZPl9n//A7+YIzE="
+)
+_OG_FONT_ATLAS_CACHE = None
+
+
+def _get_og_font_atlas():
+    global _OG_FONT_ATLAS_CACHE
+    if _OG_FONT_ATLAS_CACHE is None:
+        raw = zlib.decompress(base64.b64decode(_OG_FONT_ATLAS_B64))
+        meta_json, px_bytes = raw.split(b"\n", 1)
+        _OG_FONT_ATLAS_CACHE = (json.loads(meta_json.decode("utf-8")), px_bytes)
+    return _OG_FONT_ATLAS_CACHE
+
+# Pre-baked 300x158 Option 2 scrimmed default backdrop (study_groups.jpg)
+_OG_DEFAULT_BG_B64 = (
+    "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"
+    "CkuU0aqw4rT/BxDh3Vk="
+)
+_OG_DEFAULT_BG_1200_CACHE = None
+
+
+def _get_default_og_bg_1200() -> bytes:
+    global _OG_DEFAULT_BG_1200_CACHE
+    if _OG_DEFAULT_BG_1200_CACHE is None:
+        raw = zlib.decompress(base64.b64decode(_OG_DEFAULT_BG_B64))
+        gw, gh, w, h = 300, 158, 1200, 630
+        out = bytearray(w * h * 3)
+        for gy in range(gh):
+            row_in = raw[gy * gw * 3 : (gy + 1) * gw * 3]
+            row_out = b"".join(row_in[i : i + 3] * 4 for i in range(0, gw * 3, 3))
+            y0 = gy * 4
+            for dy in range(4):
+                if y0 + dy < h:
+                    out[(y0 + dy) * w * 3 : (y0 + dy + 1) * w * 3] = row_out
+        _OG_DEFAULT_BG_1200_CACHE = bytes(out)
+    return _OG_DEFAULT_BG_1200_CACHE
+
+
+
+def _lerp_palette(bg, fg) -> bytes:
+    out = []
+    for i in range(16):
+        out.extend([
+            bg[0] + (fg[0] - bg[0]) * i // 15,
+            bg[1] + (fg[1] - bg[1]) * i // 15,
+            bg[2] + (fg[2] - bg[2]) * i // 15,
+        ])
+    return bytes(out)
+
+
+_OG_PNG_PALETTE = (
+    _lerp_palette((8, 8, 8), (250, 250, 250))      # 0..15:  #fafafa on #080808
+    + _lerp_palette((8, 8, 8), (179, 179, 179))    # 16..31: #b3b3b3 on #080808
+    + _lerp_palette((24, 24, 24), (212, 175, 55))  # 32..47: #d4af37 on #181818
+    + _lerp_palette((212, 175, 55), (8, 8, 8))     # 48..63: #080808 on #d4af37
+    + _lerp_palette((8, 8, 8), (36, 36, 36))       # 64..79: #242424 border on #080808
+)
+
+
+_PNG_CHAR_REPLACEMENTS = str.maketrans({
+    "’": "'",
+    "‘": "'",
+    "“": '"',
+    "”": '"',
+    "—": "-",
+    "–": "-",
+    "\u00a0": " ",
+    "•": "·",
+})
+
+
+def _normalize_png_text(text: str) -> str:
+    folded = (text or "").translate(_PNG_CHAR_REPLACEMENTS)
+    decomposed = unicodedata.normalize("NFKD", folded)
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+
+
+def _png_atlas_supports_text(font_key: str, text: str) -> bool:
+    font_meta, _ = _get_og_font_atlas()
+    gmap = font_meta[font_key]["g"]
+    for ch in _normalize_png_text(text):
+        if not ch.isspace() and ch not in gmap:
+            return False
+    return True
+
+
+def _build_huff_lut(counts, vals):
+    lut = [None] * 256
+    slow = {}
+    code = 0
+    vi = 0
+    for bits in range(1, 17):
+        for _ in range(counts[bits - 1]):
+            sym = vals[vi]
+            vi += 1
+            if bits <= 8:
+                shift = 8 - bits
+                base = code << shift
+                entry = (sym, bits)
+                for suffix in range(1 << shift):
+                    lut[base | suffix] = entry
+            else:
+                slow[(bits, code)] = sym
+            code += 1
+        code <<= 1
+    return lut, slow
+
+
+def _decode_jpeg_dc_rgb(data: bytes):
+    if not data or not data.startswith(b"\xff\xd8"):
+        return None
+    pos = 2
+    qt, ht_dc, ht_ac, comps = {}, {}, {}, []
+    w = h = 0
+    scan_data = None
+    while pos + 4 <= len(data):
+        if data[pos] != 0xFF:
+            pos += 1
+            continue
+        while pos < len(data) and data[pos] == 0xFF:
+            pos += 1
+        if pos >= len(data):
+            break
+        marker = data[pos]
+        pos += 1
+        if marker in (0xD8, 0xD9) or (0xD0 <= marker <= 0xD7):
+            continue
+        if pos + 2 > len(data):
+            break
+        seg_len = struct.unpack(">H", data[pos : pos + 2])[0]
+        if seg_len < 2 or pos + seg_len > len(data):
+            break
+        seg = data[pos + 2 : pos + seg_len]
+        pos += seg_len
+        if marker == 0xDB:
+            i = 0
+            while i < len(seg):
+                tq, pq = seg[i] & 0x0F, seg[i] >> 4
+                i += 1
+                if pq == 0:
+                    if i + 64 > len(seg):
+                        return None
+                    qt[tq] = list(seg[i : i + 64])
+                    i += 64
+                elif pq == 1:
+                    if i + 128 > len(seg):
+                        return None
+                    qt[tq] = list(struct.unpack(">64H", seg[i : i + 128]))
+                    i += 128
+                else:
+                    return None
+        elif marker == 0xC0:
+            if len(seg) < 6:
+                return None
+            _, h, w, nf = struct.unpack(">BHHB", seg[:6])
+            if nf <= 0 or len(seg) < 6 + nf * 3:
+                return None
+            comps = [
+                (seg[6 + k * 3], seg[7 + k * 3] >> 4, seg[7 + k * 3] & 0x0F, seg[8 + k * 3])
+                for k in range(nf)
+            ]
+        elif marker == 0xC2:
+            return None
+        elif marker == 0xC4:
+            i = 0
+            while i < len(seg):
+                if i + 17 > len(seg):
+                    return None
+                tc, th = seg[i] >> 4, seg[i] & 0x0F
+                counts = seg[i + 1 : i + 17]
+                i += 17
+                total = sum(counts)
+                if tc not in (0, 1) or i + total > len(seg):
+                    return None
+                vals = seg[i : i + total]
+                i += total
+                (ht_dc if tc == 0 else ht_ac)[th] = _build_huff_lut(counts, vals)
+        elif marker == 0xDA:
+            if len(seg) < 1:
+                return None
+            ns = seg[0]
+            if ns <= 0 or len(seg) < 1 + ns * 2:
+                return None
+            sc = [(seg[1 + k * 2], seg[2 + k * 2] >> 4, seg[2 + k * 2] & 0x0F) for k in range(ns)]
+            raw_scan = bytearray()
+            j = pos
+            n = len(data)
+            while j < n:
+                b = data[j]
+                if b == 0xFF and j + 1 < n:
+                    nxt = data[j + 1]
+                    if nxt == 0x00:
+                        raw_scan.append(0xFF)
+                        j += 2
+                        continue
+                    if 0xD0 <= nxt <= 0xD7:
+                        return None
+                    break
+                raw_scan.append(b)
+                j += 1
+            scan_data = (sc, bytes(raw_scan))
+            break
+    if not w or not h or not comps or not scan_data or w > 6000 or h > 6000:
+        return None
+    sc, bb = scan_data
+    mh = max(c[1] for c in comps)
+    mv = max(c[2] for c in comps)
+    if mh <= 0 or mv <= 0:
+        return None
+    mw_n = (w + mh * 8 - 1) // (mh * 8)
+    mh_n = (h + mv * 8 - 1) // (mv * 8)
+    cmap = {c[0]: c for c in comps}
+    bit_buf = 0
+    bit_len = 0
+    bi = 0
+    nb = len(bb)
+
+    def fill_bits():
+        nonlocal bit_buf, bit_len, bi
+        while bit_len <= 24 and bi < nb:
+            bit_buf = (bit_buf << 8) | bb[bi]
+            bi += 1
+            bit_len += 8
+
+    def rbits(n_bits: int) -> int:
+        nonlocal bit_buf, bit_len
+        if n_bits == 0:
+            return 0
+        if bit_len < n_bits:
+            fill_bits()
+        if bit_len < n_bits:
+            v = bit_buf << (n_bits - bit_len)
+            bit_buf = bit_len = 0
+            return v & ((1 << n_bits) - 1)
+        bit_len -= n_bits
+        v = (bit_buf >> bit_len) & ((1 << n_bits) - 1)
+        bit_buf &= (1 << bit_len) - 1
+        return v
+
+    def rhuff(tbl) -> int:
+        nonlocal bit_buf, bit_len
+        lut, slow = tbl
+        if bit_len < 8:
+            fill_bits()
+        if bit_len >= 8:
+            top8 = (bit_buf >> (bit_len - 8)) & 0xFF
+            hit = lut[top8]
+            if hit is not None:
+                sym, used = hit
+                bit_len -= used
+                bit_buf &= (1 << bit_len) - 1
+                return sym
+        code = 0
+        for bits in range(1, 17):
+            if bit_len == 0:
+                fill_bits()
+            if bit_len == 0:
+                return 0
+            bit_len -= 1
+            code = (code << 1) | ((bit_buf >> bit_len) & 1)
+            bit_buf &= (1 << bit_len) - 1
+            v = slow.get((bits, code))
+            if v is not None:
+                return v
+        return 0
+
+    dc = [0] * len(sc)
+    ow, oh = mw_n * mh, mh_n * mv
+    yp = [128] * (ow * oh)
+    cbp = [128] * (ow * oh)
+    crp = [128] * (ow * oh)
+    for my in range(mh_n):
+        for mx in range(mw_n):
+            for ci, (cs, td, ta) in enumerate(sc):
+                if cs not in cmap or td not in ht_dc or ta not in ht_ac:
+                    return None
+                _, hs, vs, tq = cmap[cs]
+                if tq not in qt:
+                    return None
+                dt, at, q0 = ht_dc[td], ht_ac[ta], qt[tq][0]
+                for v in range(vs):
+                    for u in range(hs):
+                        s = rhuff(dt)
+                        d = rbits(s)
+                        if s and d < (1 << (s - 1)):
+                            d -= (1 << s) - 1
+                        dc[ci] += d
+                        k = 1
+                        while k < 64:
+                            rs = rhuff(at)
+                            if rs == 0:
+                                break
+                            r, sa = rs >> 4, rs & 0x0F
+                            if sa == 0 and r == 15:
+                                k += 16
+                            else:
+                                k += r + 1
+                                if sa:
+                                    rbits(sa)
+                        val = max(0, min(255, ((dc[ci] * q0) >> 3) + 128))
+                        if ci == 0:
+                            yp[(my * mv + v) * ow + mx * mh + u] = val
+                        else:
+                            tgt = cbp if ci == 1 else crp
+                            sx, sy = max(1, mh // max(1, hs)), max(1, mv // max(1, vs))
+                            for dy in range(sy):
+                                for dx in range(sx):
+                                    tgt[(my * mv + v * sy + dy) * ow + mx * mh + u * sx + dx] = val
+    rgb = bytearray(ow * oh * 3)
+    for i in range(ow * oh):
+        yv, cb, cr = yp[i], cbp[i] - 128, crp[i] - 128
+        rgb[i * 3] = max(0, min(255, int(yv + 1.402 * cr)))
+        rgb[i * 3 + 1] = max(0, min(255, int(yv - 0.344136 * cb - 0.714136 * cr)))
+        rgb[i * 3 + 2] = max(0, min(255, int(yv + 1.772 * cb)))
+    return ow, oh, rgb
+
+
+def _decode_png_rgb(data: bytes):
+    if not data or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return None
+    pos = 8
+    w = h = bit_depth = color_type = 0
+    palette = None
+    trns = None
+    idat = bytearray()
+    while pos + 8 <= len(data):
+        length = struct.unpack(">I", data[pos : pos + 4])[0]
+        ctype = data[pos + 4 : pos + 8]
+        if pos + 12 + length > len(data):
+            break
+        chunk = data[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IHDR" and len(chunk) >= 13:
+            w, h, bit_depth, color_type, _, _, interlace = struct.unpack(">IIBBBBB", chunk[:13])
+            if bit_depth != 8 or interlace != 0:
+                return None
+        elif ctype == b"PLTE":
+            palette = chunk
+        elif ctype == b"tRNS":
+            trns = chunk
+        elif ctype == b"IDAT":
+            idat.extend(chunk)
+        elif ctype == b"IEND":
+            break
+    bpp = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(color_type)
+    if not w or not h or not idat or bpp is None or w > 4096 or h > 4096:
+        return None
+    if color_type == 3 and not palette:
+        return None
+    stride = w * bpp
+    expected_raw_len = h * (stride + 1)
+    # Reject oversized raw buffers before zlib inflation so Workers stay well under 128 MiB
+    if expected_raw_len + 2 * stride > 32 * 1024 * 1024:
+        return None
+    try:
+        decomp = zlib.decompressobj()
+        raw = decomp.decompress(bytes(idat), expected_raw_len + 1)
+        if not decomp.eof and len(raw) <= expected_raw_len:
+            raw += decomp.flush(expected_raw_len + 1 - len(raw))
+    except Exception:
+        return None
+    if len(raw) != expected_raw_len or not decomp.eof:
+        return None
+    step = max(1, w // 240)
+    dw = (w + step - 1) // step
+    dh = (h + step - 1) // step
+    rgb = bytearray(dw * dh * 3)
+    trns_gray = ((trns[0] << 8) | trns[1]) if (color_type == 0 and trns and len(trns) >= 2) else None
+    trns_rgb = (
+        ((trns[0] << 8) | trns[1], (trns[2] << 8) | trns[3], (trns[4] << 8) | trns[5])
+        if (color_type == 2 and trns and len(trns) >= 6)
+        else None
+    )
+    prev_row = bytearray(stride)
+    curr_row = bytearray(stride)
+    out_i = 0
+    for y in range(h):
+        f = raw[y * (stride + 1)]
+        row_in = y * (stride + 1) + 1
+        if f == 0:
+            curr_row[:] = raw[row_in : row_in + stride]
+        elif f == 1:
+            for i in range(stride):
+                a = curr_row[i - bpp] if i >= bpp else 0
+                curr_row[i] = (raw[row_in + i] + a) & 0xFF
+        elif f == 2:
+            for i in range(stride):
+                curr_row[i] = (raw[row_in + i] + prev_row[i]) & 0xFF
+        elif f == 3:
+            for i in range(stride):
+                a = curr_row[i - bpp] if i >= bpp else 0
+                curr_row[i] = (raw[row_in + i] + ((a + prev_row[i]) >> 1)) & 0xFF
+        elif f == 4:
+            for i in range(stride):
+                a = curr_row[i - bpp] if i >= bpp else 0
+                b = prev_row[i]
+                c = prev_row[i - bpp] if i >= bpp else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                curr_row[i] = (raw[row_in + i] + pr) & 0xFF
+        else:
+            return None
+        if y % step == 0:
+            for sx in range(0, w, step):
+                p = sx * bpp
+                if color_type == 2:
+                    r, g, b = curr_row[p], curr_row[p + 1], curr_row[p + 2]
+                    if trns_rgb is not None and (r, g, b) == trns_rgb:
+                        rgb[out_i] = rgb[out_i + 1] = rgb[out_i + 2] = 8
+                    else:
+                        rgb[out_i], rgb[out_i + 1], rgb[out_i + 2] = r, g, b
+                elif color_type == 6:
+                    a = curr_row[p + 3]
+                    rgb[out_i] = (curr_row[p] * a + 8 * (255 - a)) // 255
+                    rgb[out_i + 1] = (curr_row[p + 1] * a + 8 * (255 - a)) // 255
+                    rgb[out_i + 2] = (curr_row[p + 2] * a + 8 * (255 - a)) // 255
+                elif color_type == 0:
+                    v = curr_row[p]
+                    if trns_gray is not None and v == trns_gray:
+                        v = 8
+                    rgb[out_i] = rgb[out_i + 1] = rgb[out_i + 2] = v
+                elif color_type == 4:
+                    a = curr_row[p + 1]
+                    v = (curr_row[p] * a + 8 * (255 - a)) // 255
+                    rgb[out_i] = rgb[out_i + 1] = rgb[out_i + 2] = v
+                elif color_type == 3 and palette:
+                    pi = curr_row[p]
+                    idx = pi * 3
+                    if idx + 2 < len(palette):
+                        a = trns[pi] if (trns and pi < len(trns)) else 255
+                        if a == 255:
+                            rgb[out_i] = palette[idx]
+                            rgb[out_i + 1] = palette[idx + 1]
+                            rgb[out_i + 2] = palette[idx + 2]
+                        else:
+                            rgb[out_i] = (palette[idx] * a + 8 * (255 - a)) // 255
+                            rgb[out_i + 1] = (palette[idx + 1] * a + 8 * (255 - a)) // 255
+                            rgb[out_i + 2] = (palette[idx + 2] * a + 8 * (255 - a)) // 255
+                out_i += 3
+        prev_row, curr_row = curr_row, prev_row
+    return dw, dh, rgb
+
+
+def _decode_activity_image_rgb(data: Optional[bytes]):
+    if not data or len(data) > 5 * 1024 * 1024:
+        return None
+    try:
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return _decode_png_rgb(data)
+        if data.startswith(b"\xff\xd8"):
+            return _decode_jpeg_dc_rgb(data)
+    except Exception as exc:
+        print(f"[og] Cover image decode failed: {exc}")
+        return None
+    return None
+
+
+async def _js_obj_to_bytes(obj) -> Optional[bytes]:
+    if obj is None:
+        return None
+    if isinstance(obj, (bytes, bytearray)):
+        return bytes(obj)
+    if hasattr(obj, "arrayBuffer"):
+        ab = await obj.arrayBuffer()
+        return bytes(js.Uint8Array.new(ab))
+    body = getattr(obj, "body", None)
+    if isinstance(body, (bytes, bytearray)):
+        return bytes(body)
+    return None
+
+
+async def _load_activity_image_bytes(env, req, raw_url: Any) -> Optional[bytes]:
+    raw = str(raw_url or "").strip()
+    if not raw or raw.startswith("//"):
+        return None
+    origin = _request_origin(req)
+    origin_host = (urlparse(origin).hostname or "").lower()
+    rel_path = ""
+    if raw.startswith(("http://", "https://")):
+        parsed = urlparse(raw)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return None
+        if parsed.hostname.lower() == origin_host and parsed.path.startswith(("/media/", "/images/")):
+            rel_path = parsed.path
+    elif re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", raw):
+        return None
+    elif raw.startswith("/"):
+        rel_path = raw
+    else:
+        rel_path = "/media/" + raw.lstrip("/")
+
+    if rel_path.startswith("/media/"):
+        bucket = getattr(env, "MY_BUCKET", None)
+        if bucket:
+            for key in (rel_path.lstrip("/"), rel_path[len("/media/"):].lstrip("/")):
+                try:
+                    obj = await bucket.get(key)
+                    data = await _js_obj_to_bytes(obj)
+                    if data:
+                        return data
+                except Exception:
+                    pass
+    elif rel_path.startswith("/images/"):
+        key = rel_path.lstrip("/")
+        try:
+            sc = getattr(env, "__STATIC_CONTENT", None)
+            if sc is not None:
+                val = await sc.get(key, "arrayBuffer")
+                if isinstance(val, (bytes, bytearray)):
+                    return bytes(val)
+                if val is not None:
+                    return bytes(js.Uint8Array.new(val))
+        except Exception:
+            pass
+        try:
+            assets = getattr(env, "ASSETS", None)
+            if assets is not None:
+                asset_url = "https://assets.local/" + key
+                try:
+                    resp = await assets.fetch(js.Request.new(asset_url))
+                except Exception:
+                    resp = await assets.fetch(asset_url)
+                if 200 <= int(getattr(resp, "status", 0) or 0) < 300:
+                    data = await _js_obj_to_bytes(resp)
+                    if data:
+                        return data
+        except Exception:
+            pass
+    elif raw.startswith(("http://", "https://")) and hasattr(js, "fetch"):
+        host = (urlparse(raw).hostname or "").lower()
+        if host in ("localhost", "127.0.0.1", "0.0.0.0", "::1") or host.startswith(("10.", "192.168.", "169.254.")):
+            return None
+        try:
+            resp = await js.fetch(raw)
+            if 200 <= int(getattr(resp, "status", 0) or 0) < 300:
+                return await _js_obj_to_bytes(resp)
+        except Exception:
+            return None
+    return None
+
+
+def _is_safe_public_http_url(raw_url: str) -> bool:
+    try:
+        parsed = urlparse(raw_url)
+    except Exception:
+        return False
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    host = parsed.hostname.lower().strip("[]")
+    if host in ("localhost", "127.0.0.1", "0.0.0.0", "::1"):
+        return False
+    if host.startswith(("10.", "192.168.", "169.254.")):
+        return False
+    if host.startswith("172."):
+        parts = host.split(".")
+        if len(parts) >= 2 and parts[1].isdigit() and 16 <= int(parts[1]) <= 31:
+            return False
+    return True
+
+
+def _build_activity_og_png(req, payload: Dict[str, Any], bg_rgb=None, prebaked_bg: bool = False) -> bytes:
+    act = payload["activity"]
+    meta = _activity_social_details(req, payload)
+    font_meta, px_bytes = _get_og_font_atlas()
+    w, h = 1200, 630
+    has_custom_rgb = bg_rgb is not None and bg_rgb[0] > 0 and bg_rgb[1] > 0 and len(bg_rgb[2]) >= bg_rgb[0] * bg_rgb[1] * 3
+    use_rgb = has_custom_rgb or prebaked_bg
+
+    def resolve_glyph(font_key: str, ch: str):
+        gmap = font_meta[font_key]["g"]
+        if ch in gmap:
+            return gmap[ch]
+        if ch.isspace():
+            return gmap.get(" ")
+        return gmap.get("?") or gmap.get(" ")
+
+    def measure_text(font_key: str, text: str, tracking: int = 0) -> int:
+        total = 0
+        for ch in text:
+            g = resolve_glyph(font_key, ch)
+            if g:
+                total += g[0] + tracking
+        return max(0, total - tracking)
+
+    def wrap_px(font_key: str, text: str, max_px: int, max_lines: int, tracking: int = 0) -> list:
+        words = (text or "").split()
+        if not words or max_lines <= 0:
+            return []
+        tokens = []
+        for word in words:
+            if measure_text(font_key, word, tracking) <= max_px:
+                tokens.append(word)
+                continue
+            chunk = ""
+            for ch in word:
+                nxt = chunk + ch
+                if chunk and measure_text(font_key, nxt, tracking) > max_px:
+                    tokens.append(chunk)
+                    chunk = ch
+                else:
+                    chunk = nxt
+            if chunk:
+                tokens.append(chunk)
+        lines = []
+        current = ""
+        for idx, token in enumerate(tokens):
+            candidate = f"{current} {token}".strip() if current else token
+            if measure_text(font_key, candidate, tracking) <= max_px or not current:
+                current = candidate
+            else:
+                lines.append(current)
+                if len(lines) >= max_lines:
+                    while len(lines[-1]) > 1 and measure_text(font_key, lines[-1] + "…", tracking) > max_px:
+                        lines[-1] = lines[-1][:-1].rstrip()
+                    if not lines[-1].endswith("…"):
+                        lines[-1] += "…"
+                    return lines
+                current = token
+            if idx == len(tokens) - 1 and current:
+                lines.append(current)
+        return lines[:max_lines]
+
+    if use_rgb:
+        if has_custom_rgb:
+            sw, sh, srgb = bg_rgb
+            gw, gh = 300, 158
+            scale = max(gw / sw, gh / sh)
+            crop_w, crop_h = gw / scale, gh / scale
+            x_off = (sw - crop_w) * 0.75
+            y_off = (sh - crop_h) * 0.5
+            x_map = []
+            scrim = []
+            for gx in range(gw):
+                u = gx / gw
+                if u < 0.44:
+                    alpha = 0.97 - 0.05 * (u / 0.44)
+                elif u < 0.64:
+                    alpha = 0.92 - 0.24 * ((u - 0.44) / 0.20)
+                else:
+                    alpha = 0.68 - 0.46 * ((u - 0.64) / 0.36)
+                scrim.append((int((1.0 - alpha) * 256), int(8 * alpha * 256)))
+                fx = max(0.0, min(sw - 1.001, x_off + gx / scale))
+                ix = int(fx)
+                x_map.append((ix, int((fx - ix) * 256)))
+
+            buf = bytearray(w * h * 3)
+            row_buf = bytearray(w * 3)
+            for gy in range(gh):
+                fy = max(0.0, min(sh - 1.001, y_off + gy / scale))
+                iy = int(fy)
+                wy = int((fy - iy) * 256)
+                wy0 = 256 - wy
+                row0 = iy * sw * 3
+                row1 = min(sh - 1, iy + 1) * sw * 3
+                for gx in range(gw):
+                    ix, wx = x_map[gx]
+                    wx0 = 256 - wx
+                    p00 = row0 + ix * 3
+                    p10 = row0 + min(sw - 1, ix + 1) * 3
+                    p01 = row1 + ix * 3
+                    p11 = row1 + min(sw - 1, ix + 1) * 3
+                    keep, base = scrim[gx]
+                    w00, w10, w01, w11 = wx0 * wy0, wx * wy0, wx0 * wy, wx * wy
+                    r = (((srgb[p00] * w00 + srgb[p10] * w10 + srgb[p01] * w01 + srgb[p11] * w11) >> 16) * keep + base) >> 8
+                    g = (((srgb[p00 + 1] * w00 + srgb[p10 + 1] * w10 + srgb[p01 + 1] * w01 + srgb[p11 + 1] * w11) >> 16) * keep + base) >> 8
+                    b = (((srgb[p00 + 2] * w00 + srgb[p10 + 2] * w10 + srgb[p01 + 2] * w01 + srgb[p11 + 2] * w11) >> 16) * keep + base) >> 8
+                    row_buf[gx * 12 : gx * 12 + 12] = bytes((r, g, b)) * 4
+                y0 = gy * 4
+                for dy in range(4):
+                    if y0 + dy < h:
+                        buf[(y0 + dy) * w * 3 : (y0 + dy + 1) * w * 3] = row_buf
+        else:
+            buf = bytearray(_get_default_og_bg_1200())
+
+        _PAL_RGB = {
+            0: (8, 8, 8),
+            16: (224, 224, 224),
+            32: (20, 20, 20),
+            47: (212, 175, 55),
+            48: (212, 175, 55),
+            79: (70, 70, 70),
+        }
+        _RAMP_FG = {
+            0: (255, 255, 255),
+            16: (224, 224, 224),
+            32: (212, 175, 55),
+            48: (8, 8, 8),
+        }
+
+        def fill_rect(x: int, y: int, rw: int, rh: int, idx: int) -> None:
+            x0, y0, x1, y1 = max(0, x), max(0, y), min(w, x + rw), min(h, y + rh)
+            if x1 <= x0 or y1 <= y0:
+                return
+            span = bytes(_PAL_RGB.get(idx, (14, 14, 14))) * (x1 - x0)
+            for py in range(y0, y1):
+                buf[py * w * 3 + x0 * 3 : py * w * 3 + x1 * 3] = span
+
+        def draw_text(x: int, y: int, font_key: str, text: str, ramp_base: int, tracking: int = 0) -> None:
+            fr, fg_c, fb = _RAMP_FG[ramp_base]
+            cx = x
+            for ch in text:
+                g = resolve_glyph(font_key, ch)
+                if not g:
+                    continue
+                adv, ox, oy, mw, mh, off = g
+                for idx in range(mw * mh):
+                    b = px_bytes[off + (idx >> 1)]
+                    q = (b >> 4) if (idx & 1 == 0) else (b & 0x0F)
+                    if q > 0:
+                        px = cx + ox + (idx % mw)
+                        py = y + oy + (idx // mw)
+                        if 0 <= px < w and 0 <= py < h:
+                            p = (py * w + px) * 3
+                            if q == 15:
+                                buf[p], buf[p + 1], buf[p + 2] = fr, fg_c, fb
+                            else:
+                                iq = 15 - q
+                                buf[p] = (buf[p] * iq + fr * q) // 15
+                                buf[p + 1] = (buf[p + 1] * iq + fg_c * q) // 15
+                                buf[p + 2] = (buf[p + 2] * iq + fb * q) // 15
+                cx += adv + tracking
+    else:
+        buf = bytearray(w * h)
+
+        def fill_rect(x: int, y: int, rw: int, rh: int, idx: int) -> None:
+            x0, y0, x1, y1 = max(0, x), max(0, y), min(w, x + rw), min(h, y + rh)
+            if x1 <= x0 or y1 <= y0:
+                return
+            span = bytes([idx]) * (x1 - x0)
+            for py in range(y0, y1):
+                buf[py * w + x0 : py * w + x1] = span
+
+        def draw_text(x: int, y: int, font_key: str, text: str, ramp_base: int, tracking: int = 0) -> None:
+            cx = x
+            for ch in text:
+                g = resolve_glyph(font_key, ch)
+                if not g:
+                    continue
+                adv, ox, oy, mw, mh, off = g
+                if mw > 0 and mh > 0:
+                    for idx in range(mw * mh):
+                        b = px_bytes[off + (idx >> 1)]
+                        q = (b >> 4) if (idx & 1 == 0) else (b & 0x0F)
+                        if q > 0:
+                            px = cx + ox + (idx % mw)
+                            py = y + oy + (idx // mw)
+                            if 0 <= px < w and 0 <= py < h:
+                                buf[py * w + px] = ramp_base + q
+                cx += adv + tracking
+
+    def outline_rect(x: int, y: int, rw: int, rh: int, thick: int, idx: int) -> None:
+        fill_rect(x, y, rw, thick, idx)
+        fill_rect(x, y + rh - thick, rw, thick, idx)
+        fill_rect(x, y, thick, rh, idx)
+        fill_rect(x + rw - thick, y, thick, rh, idx)
+
+    type_label = _normalize_png_text(_activity_type_label(act.get("type") or "").upper())
+    fmt_raw = str(act.get("format") or "").strip()
+    fmt_label = {"live": "LIVE", "self_paced": "SELF-PACED", "hybrid": "HYBRID"}.get(
+        fmt_raw, _normalize_png_text(fmt_raw.replace("_", " ").upper())
+    )
+    badge = f"{type_label} · {fmt_label}" if fmt_label else type_label
+    price_label = _normalize_png_text(
+        _money_label(act.get("price_cents"), act.get("price_currency") or "USD").upper()
+    )
+
+    fill_rect(0, 0, w, 8, 48)
+
+    brand_text = "ALPHA ONE LABS"
+    brand_w = measure_text("m14", brand_text, tracking=2) + 34
+    fill_rect(64, 52, brand_w, 34, 32)
+    outline_rect(64, 52, brand_w, 34, 1, 79)
+    draw_text(81, 62, "m14", brand_text, 0, tracking=2)
+
+    badge_x = 64 + brand_w + 10
+    badge_w = measure_text("m14", badge, tracking=2) + 32
+    fill_rect(badge_x, 52, badge_w, 34, 32)
+    outline_rect(badge_x, 52, badge_w, 34, 1, 47)
+    draw_text(badge_x + 16, 62, "m14", badge, 32, tracking=2)
+
+    price_x = badge_x + badge_w + 10
+    price_w = measure_text("m14", price_label, tracking=2) + 30
+    fill_rect(price_x, 52, price_w, 34, 48)
+    draw_text(price_x + 15, 62, "m14", price_label, 48, tracking=2)
+
+    title_upper = _normalize_png_text(meta["raw_title"]).upper()
+    title_lines = wrap_px("d64", title_upper, 680, 2, tracking=0)
+    title_key = "d64"
+    title_lh = 64
+    if len(wrap_px("d64", title_upper, 680, 10, tracking=0)) > 2:
+        title_key = "d52"
+        title_lines = wrap_px("d52", title_upper, 680, 3, tracking=0)
+        title_lh = 52
+    title_y = 200 if len(title_lines) <= 2 else 172
+    for idx, line in enumerate(title_lines):
+        draw_text(64, title_y + idx * title_lh, title_key, line, 0, tracking=0)
+
+    raw_desc = _normalize_png_text(_clean_social_text(act.get("description"), max_len=140))
+    desc_lines = wrap_px("b23", raw_desc, 640, 2, tracking=0)
+    desc_y = title_y + max(len(title_lines), 1) * title_lh + 22
+    for idx, line in enumerate(desc_lines):
+        draw_text(64, desc_y + idx * 32, "b23", line, 16, tracking=0)
+
+    host_name = _normalize_png_text(meta["host_name"]) or "Alpha One Labs"
+    host_initial = host_name[0].upper() if host_name else "A"
+    fill_rect(64, 530, 44, 44, 48)
+    ig = resolve_glyph("d32", host_initial) or font_meta["d32"]["g"]["A"]
+    ix = 64 + (44 - ig[0]) // 2
+    iy = 530 + (44 - ig[4]) // 2 - ig[2]
+    draw_text(ix, iy, "d32", host_initial, 48, tracking=0)
+    draw_text(122, 530, "b23b", f"Hosted by {host_name}", 0, tracking=0)
+    draw_text(122, 560, "m14", "LEARN.ALPHAONELABS.COM", 32, tracking=2)
+
+    if not use_rgb:
+        outline_rect(1036, 72, 100, 100, 2, 79)
+        outline_rect(1062, 98, 48, 48, 2, 47)
+
+    def png_chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    if use_rgb:
+        scanlines = b"".join(b"\x00" + bytes(buf[y * w * 3 : (y + 1) * w * 3]) for y in range(h))
+        return (
+            b"\x89PNG\r\n\x1a\n"
+            + png_chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + png_chunk(b"IDAT", zlib.compress(scanlines, 1))
+            + png_chunk(b"IEND", b"")
+        )
+    scanlines = b"".join(b"\x00" + bytes(buf[y * w : (y + 1) * w]) for y in range(h))
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + png_chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 3, 0, 0, 0))
+        + png_chunk(b"PLTE", _OG_PNG_PALETTE)
+        + png_chunk(b"IDAT", zlib.compress(scanlines, 6))
+        + png_chunk(b"IEND", b"")
+    )
+
+
+async def render_activity_og_image(req, env, activity_ref: str, fmt: str = "svg"):
+    is_head = getattr(req, "method", "GET").upper() == "HEAD"
+    cache_key = None
+    try:
+        cache = js.caches.default
+        if not is_head and getattr(req, "url", None):
+            parsed = urlparse(str(req.url))
+            q = f"?{parsed.query}" if parsed.query else ""
+            cache_key = f"{parsed.scheme}://{parsed.netloc}{parsed.path}{q}"
+            cached = await cache.match(cache_key)
+            if cached:
+                return cached
+    except Exception:
+        cache = None
+
+    payload = await _server_activity_detail_payload(env, activity_ref)
+    if not payload or not payload.get("activity"):
+        return Response(
+            "Activity not found",
+            status=404,
+            headers={"Content-Type": "text/plain; charset=utf-8", **_CORS},
+        )
+    if fmt == "png":
+        bg_rgb = None
+        img_url = (payload["activity"].get("image_url") or "") if not is_head else ""
+        if img_url:
+            try:
+                raw_img = await _load_activity_image_bytes(env, req, img_url)
+                bg_rgb = _decode_activity_image_rgb(raw_img)
+                if bg_rgb is None and hasattr(js, "fetch"):
+                    abs_img = _resolve_activity_image_url(img_url, _request_origin(req))
+                    if abs_img and _is_safe_public_http_url(abs_img):
+                        cf_resp = await js.fetch(
+                            abs_img,
+                            to_js(
+                                {"cf": {"image": {"width": 300, "height": 158, "fit": "cover", "format": "png"}}},
+                                dict_converter=js.Object.fromEntries,
+                            ),
+                        )
+                        if 200 <= int(getattr(cf_resp, "status", 0) or 0) < 300:
+                            bg_rgb = _decode_activity_image_rgb(await _js_obj_to_bytes(cf_resp))
+            except Exception as exc:
+                print(f"[og] Cover image load/decode failed for {activity_ref}: {exc}")
+                bg_rgb = None
+        png_bytes = _build_activity_og_png(req, payload, bg_rgb=bg_rgb, prebaked_bg=(bg_rgb is None))
+        headers = {
+            "Content-Type": "image/png",
+            "Cache-Control": "public, max-age=300",
+            **_SECURITY_HEADERS,
+            **_CORS,
+        }
+        if is_head:
+            return Response("", status=200, headers=headers)
+        if hasattr(js, "Response"):
+            resp = js.Response.new(
+                js.Uint8Array.new(to_js(png_bytes)),
+                to_js({"status": 200, "headers": headers}, dict_converter=js.Object.fromEntries),
+            )
+        else:
+            resp = Response(png_bytes, status=200, headers=headers)
+        if cache is not None and cache_key and hasattr(resp, "clone"):
+            try:
+                await cache.put(cache_key, resp.clone())
+            except Exception:
+                pass
+        return resp
+    svg = _build_activity_og_svg(req, payload)
+    body = "" if is_head else svg
+    resp = Response(
+        body,
+        status=200,
+        headers={
+            "Content-Type": "image/svg+xml; charset=utf-8",
+            "Cache-Control": "public, max-age=300",
+            **_SECURITY_HEADERS,
+            **_CORS,
+        },
+    )
+    if not is_head and cache is not None and cache_key and hasattr(resp, "clone"):
+        try:
+            await cache.put(cache_key, resp.clone())
+        except Exception:
+            pass
+    return resp
+
+
 async def _server_waiting_rooms_html(env, kind: str = "learn") -> str:
     kind = kind if kind in {"learn", "teach", ""} else "learn"
     enc = env.ENCRYPTION_KEY
@@ -7550,10 +12514,10 @@ async def _server_waiting_rooms_html(env, kind: str = "learn") -> str:
         return marker + '<div class="bg-white dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-700 p-8 text-center text-gray-500">No open waiting rooms yet.</div>'
     return marker + "".join(rows)
 
-
 async def _server_records_for_models(env, models: list, owner_user_id: Optional[str] = None, limit: int = 250) -> list:
     if not models:
         return []
+
     # Alias web.Message and web.DirectMessage to web.PeerMessage for backward compat
     expanded_models = []
     for m in models:
@@ -7563,37 +12527,69 @@ async def _server_records_for_models(env, models: list, owner_user_id: Optional[
             expanded_models.append("web.PeerMessage")
         elif m == "web.PeerMessage" and "web.Message" not in expanded_models:
             expanded_models.append("web.Message")
+
     models = expanded_models
     placeholders = ",".join(["?"] * len(models))
     binds = list(models)
     owner_clause = ""
+
     if owner_user_id is not None:
         owner_clause = " AND user_id=?"
         binds.append(owner_user_id)
-    binds.append(max(1, min(500, int(limit or 250))))
-    try:
-        res = await env.DB.prepare(
-            "SELECT legacy_model,legacy_pk,payload,created_at,updated_at FROM legacy_records"
-            f" WHERE legacy_model IN ({placeholders})" + owner_clause +
-            " ORDER BY updated_at DESC LIMIT ?"
-        ).bind(*binds).all()
-    except Exception as exc:
-        if _is_no_such_table_error(exc):
-            return []
-        raise
+
+    limit = max(1, min(500, int(limit or 250)))
+
+    # Unpublished stories are dropped after decryption, so read further pages
+    # to stop them from using up the limit.
+    has_stories = SUCCESS_STORY_MODEL in models
+    batch = 250 if has_stories else limit
+    pages = 8 if has_stories else 1
     records = []
-    for row in res.results or []:
+
+    for page in range(pages):
         try:
-            payload = await decrypt_aes(row.payload or "", env.ENCRYPTION_KEY)
-            record = json.loads(payload) if payload else {}
-            if isinstance(record, dict):
-                summary = _legacy_feature_summary(record)
-                if _is_test_success_story_record(summary):
-                    continue
-                records.append(summary)
+            res = await env.DB.prepare(
+                "SELECT legacy_model,legacy_pk,payload,created_at,updated_at FROM legacy_records"
+                f" WHERE legacy_model IN ({placeholders})" + owner_clause +
+                " ORDER BY updated_at DESC LIMIT ? OFFSET ?"
+            ).bind(*binds, batch, page * batch).all()
         except Exception as exc:
-            await capture_exception(exc, where="template_records.decrypt")
-    return records
+            if _is_no_such_table_error(exc):
+                return []
+            raise
+
+        rows = res.results or []
+
+        for row in rows:
+            if len(records) >= limit:
+                break
+
+            try:
+                payload = await decrypt_aes(row.payload or "", env.ENCRYPTION_KEY)
+                record = json.loads(payload) if payload else {}
+
+                if isinstance(record, dict):
+                    summary = _legacy_feature_summary(record)
+                    fields = record.get("fields") or {}
+                    moderated = False
+
+                    if summary["model"] == SUCCESS_STORY_MODEL:
+                        if not _success_story_is_public(fields):
+                            continue
+                        moderated = "moderation_status" in fields
+
+                    if not moderated and _is_test_success_story_record(summary):
+                        continue
+
+                    records.append(summary)
+
+            except Exception as exc:
+                await capture_exception(exc, where="template_records.decrypt")
+
+        if len(rows) < batch or len(records) >= limit:
+            break
+
+    return records[:limit]
 
 
 async def _template_records(context: Dict[str, Any], env, models: list, owner_user_id: Optional[str] = None) -> list:
@@ -7655,11 +12651,25 @@ async def _render_data_tag(name: str, attrs: Dict[str, str], env, req, context: 
         if not activities:
             return '<div class="col-span-full a1s-panel p-8 text-center a1s-muted">No activities found yet.</div>'
         return "".join(_server_activity_card_html(a) for a in activities)
-    if name == "activity_detail_json":
-        ref = _template_activity_ref(req)
+    async def cached_activity_detail(ref: str) -> Optional[Dict[str, Any]]:
         if not ref:
-            return ""
-        payload = await _server_activity_detail_payload(env, ref)
+            return None
+        cache = context.setdefault("_activity_detail_cache", {})
+        if ref not in cache:
+            cache[ref] = await _server_activity_detail_payload(env, ref)
+        return cache[ref]
+
+    if name == "activity_meta":
+        payload = await cached_activity_detail(activity_ref)
+        meta = _activity_social_details(req, payload)
+        field = (attrs.get("field") or "title").strip()
+        value = meta.get("description" if field == "description" else "title", "")
+        return _escape_template_braces(_html_escape(value))
+    if name == "activity_social_meta":
+        payload = await cached_activity_detail(activity_ref)
+        return _render_activity_social_meta_html(req, payload)
+    if name == "activity_detail_json":
+        payload = await cached_activity_detail(activity_ref)
         if not payload:
             return ""
         return '<script id="server-activity-detail-data" type="application/json">' + _json_for_html(payload) + '</script>'
@@ -7669,6 +12679,15 @@ async def _render_data_tag(name: str, attrs: Dict[str, str], env, req, context: 
         models = [m.strip() for m in (attrs.get("models") or "").split(",") if m.strip()]
         auth_required = _template_attr_bool(attrs.get("auth_required"), False)
         model_set = set(models)
+        if model_set == {SUCCESS_STORY_MODEL}:
+            if "_success_stories" not in context:
+                context["_success_stories"] = await _public_success_stories(env)
+            stories = context["_success_stories"]
+            if name == "records_count":
+                return str(len(stories))
+            if not stories:
+                return '<div class="rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-8 text-center text-gray-500 dark:text-gray-400">No stories found yet.</div>'
+            return "".join(_ssr_success_story_card(story) for story in stories)
         if model_set == FORUM_RECORD_MODELS:
             if name == "records_count":
                 return str(len((await _server_forum_payload(env))["topics"]))
@@ -7784,8 +12803,9 @@ async def _render_template_source(source: str, env, req=None, context: Optional[
         html = html[:match.start()] + include + html[match.end():]
 
     tag_re = re.compile(r"{%\s*([A-Za-z_][\w]*)\s*([^%]*?)%}")
+    pos = 0
     while True:
-        match = tag_re.search(html)
+        match = tag_re.search(html, pos)
         if not match:
             break
         tag_name = match.group(1)
@@ -7794,6 +12814,7 @@ async def _render_template_source(source: str, env, req=None, context: Optional[
         else:
             replacement = await _render_data_tag(tag_name, _parse_template_attrs(match.group(2)), env, req, context)
         html = html[:match.start()] + replacement + html[match.end():]
+        pos = match.start() + len(replacement)
 
     var_re = re.compile(r"{{\s*([A-Za-z_][\w.]*)\s*}}")
     def replace_var(match):
@@ -7807,7 +12828,7 @@ async def _render_template_source(source: str, env, req=None, context: Optional[
     return var_re.sub(replace_var, html)
 
 
-async def serve_static(path: str, env, req=None):
+async def serve_static(path: str, env, req=None, status: int = 200):
     if path in ("/", ""):
         key = "index.html"
     else:
@@ -7817,6 +12838,13 @@ async def serve_static(path: str, env, req=None):
 
     ext  = key.rsplit(".", 1)[-1] if "." in key else "html"
     mime = _MIME.get(ext, "text/plain")
+
+    edge_key = None
+    url = urlparse(req.url) if req else None
+    if status == 200 and url and url.path in _EDGE_CACHED_PAGES and not url.query:
+        hit, edge_key = await _edge_cache_get(req)
+        if hit is not None:
+            return hit
     content = await _load_static_text(env, key)
 
     if content is None:
@@ -7845,15 +12873,15 @@ async def serve_static(path: str, env, req=None):
                     )
         except Exception as exc:
             await capture_exception(exc, req, env, "serve_static.template")
-    return Response(
-        content,
-        headers={
-            "Content-Type": mime,
-            "Cache-Control": _static_cache_control(ext, key),
-            **_SECURITY_HEADERS,
-            **_CORS,
-        },
-    )
+            edge_key = None  # don't keep a page that is missing its data
+    headers = {
+        "Content-Type": mime,
+        "Cache-Control": _static_cache_control(ext, key) if status == 200 else "no-store",
+        **_SECURITY_HEADERS,
+        **_CORS,
+    }
+    await _edge_cache_put(edge_key, content, headers, "serve_static")
+    return Response(content, status=status, headers=headers)
 
 class ClassroomDO(DurableObject):
     """Room-scoped virtual classroom Durable Object managing WebRTC signaling, presence,
@@ -7998,6 +13026,12 @@ class ClassroomDO(DurableObject):
 
     async def on_fetch(self, request):
         """Handle WebSocket upgrade requests for classroom real-time sessions."""
+        parsed = urlparse(getattr(request, "url", ""))
+        if parsed.path in ("/check", "/rate-limit", "/rate-limiter"):
+            if not hasattr(self, "_limiter") or self._limiter is None:
+                self._limiter = RateLimiterDO(self.ctx, self.env)
+            return await self._limiter.on_fetch(request)
+
         upgrade = request.headers.get("Upgrade") or ""
         if upgrade.lower() != "websocket":
             path = urlparse(request.url).path
@@ -9590,9 +14624,8 @@ async def api_list_message_requests(req, env):
         user_ids = list({r.from_user_id for r in rows})
         user_map = {}
         if user_ids:
-            placeholders = ",".join(["?"] * len(user_ids))
-            u_res = await env.DB.prepare(f"SELECT id, name, username FROM users WHERE id IN ({placeholders})").bind(*user_ids).all()
-            for u in (u_res.results or []):
+            u_rows = await _d1_select_in(env, "SELECT id, name, username FROM users WHERE id", user_ids)
+            for u in u_rows:
                 dec_name = await decrypt_aes(u.name or "", enc)
                 dec_uname = await decrypt_aes(getattr(u, "username", "") or "", enc)
                 user_map[u.id] = (
@@ -9653,9 +14686,8 @@ async def api_activity_contacts(req, env, activity_id: str):
     pids = list(participants)
     user_map = {}
     if pids:
-        placeholders = ",".join(["?"] * len(pids))
-        u_res = await env.DB.prepare(f"SELECT id, name, username FROM users WHERE id IN ({placeholders})").bind(*pids).all()
-        for u in (u_res.results or []):
+        u_rows = await _d1_select_in(env, "SELECT id, name, username FROM users WHERE id", pids)
+        for u in u_rows:
             dec_name = await decrypt_aes(u.name or "", enc)
             dec_uname = await decrypt_aes(getattr(u, "username", "") or "", enc)
             user_map[u.id] = (
@@ -9810,9 +14842,8 @@ async def api_list_message_threads(req, env):
         other_ids = list({r.to_user_id if r.from_user_id == user["id"] else r.from_user_id for r in threads_rows})
         user_map = {}
         if other_ids:
-            placeholders = ",".join(["?"] * len(other_ids))
-            u_res = await env.DB.prepare(f"SELECT id, name, username FROM users WHERE id IN ({placeholders})").bind(*other_ids).all()
-            for u in (u_res.results or []):
+            u_rows = await _d1_select_in(env, "SELECT id, name, username FROM users WHERE id", other_ids)
+            for u in u_rows:
                 dec_name = await decrypt_aes(u.name or "", enc)
                 dec_uname = await decrypt_aes(getattr(u, "username", "") or "", enc)
                 user_map[u.id] = (
@@ -10008,6 +15039,1001 @@ async def api_remove_avatar(req, env):
         return err("Failed to remove avatar", 500)
 
     return ok(None, "Avatar removed")
+
+
+_PRESIGNED_UPLOAD_MIN_EXPIRES = 60
+_PRESIGNED_UPLOAD_DEFAULT_EXPIRES = 300
+_PRESIGNED_UPLOAD_MAX_EXPIRES = 900
+
+_MAX_DIRECT_WORKER_MATERIAL_BYTES = 25 * 1024 * 1024
+
+_UPLOAD_POLICY = {
+    "avatar": {
+        "max_bytes": 10 * 1024 * 1024,
+        "mime_to_ext": {
+            "image/jpeg": "jpg",
+            "image/png": "png",
+            "image/webp": "webp",
+        },
+        "ext_to_mime": {
+            "jpg": "image/jpeg",
+            "jpeg": "image/jpeg",
+            "png": "image/png",
+            "webp": "image/webp",
+        },
+    },
+    "material": {
+        "max_bytes": 50 * 1024 * 1024,
+        "mime_to_ext": {
+            "application/pdf": "pdf",
+            "image/jpeg": "jpg",
+            "image/png": "png",
+            "image/webp": "webp",
+            "text/plain": "txt",
+            "text/csv": "csv",
+            "text/markdown": "md",
+            "text/x-python": "py",
+            "application/json": "json",
+            "application/zip": "zip",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+        },
+        "ext_to_mime": {
+            "pdf": "application/pdf",
+            "jpg": "image/jpeg",
+            "jpeg": "image/jpeg",
+            "png": "image/png",
+            "webp": "image/webp",
+            "txt": "text/plain",
+            "csv": "text/csv",
+            "md": "text/markdown",
+            "py": "text/x-python",
+            "json": "application/json",
+            "zip": "application/zip",
+            "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        },
+    },
+}
+
+_SAFE_UPLOAD_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _env_str(env, *names: str, default: str = "") -> str:
+    for name in names:
+        val = getattr(env, name, None)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return default
+
+
+def _normalize_upload_content_type(raw: Any) -> str:
+    ct = str(raw or "").split(";", 1)[0].strip().lower()
+    if ct == "image/jpg":
+        return "image/jpeg"
+    return ct
+
+
+def _parse_optional_positive_int(raw: Any, field: str, max_val: int):
+    if raw is None or raw == "":
+        return None, None
+    if isinstance(raw, bool):
+        return None, err(f"{field} must be a positive integer", 400)
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return None, err(f"{field} must be a positive integer", 400)
+    if val <= 0:
+        return None, err(f"{field} must be greater than 0", 400)
+    if val > max_val:
+        return None, err(f"{field} must be {max_val} bytes or smaller", 400)
+    return val, None
+
+
+def _validate_upload_key(
+    raw_key: str,
+    purpose: str,
+    user_id: str,
+    activity_id: str = "",
+    content_type: str = "",
+):
+    """Validate that an R2 object key sits strictly inside an authorized prefix."""
+    key = str(raw_key or "").strip()
+    if (
+        not key
+        or key.startswith("/")
+        or "\\" in key
+        or ".." in key
+        or "//" in key
+        or "?" in key
+        or "#" in key
+        or any(ch.isspace() or ord(ch) < 32 for ch in key)
+    ):
+        return None, err("Invalid bucket path", 400)
+
+    parts = key.split("/")
+    if len(parts) != 3:
+        return None, err("Forbidden: unauthorized bucket path", 403)
+
+    prefix, owner_seg, fname = parts
+    expected_prefix = "avatars" if purpose == "avatar" else "materials"
+    expected_owner = user_id if purpose == "avatar" else activity_id
+    if prefix != expected_prefix or not expected_owner or owner_seg != expected_owner:
+        return None, err("Forbidden: unauthorized bucket path", 403)
+
+    if not _SAFE_UPLOAD_FILENAME_RE.fullmatch(fname) or "." not in fname:
+        return None, err("Invalid bucket filename", 400)
+
+    ext = fname.rsplit(".", 1)[-1].lower()
+    policy = _UPLOAD_POLICY[purpose]
+    if ext not in policy["ext_to_mime"]:
+        return None, err("Unsupported file extension for bucket path", 400)
+
+    if content_type and policy["ext_to_mime"][ext] != content_type:
+        return None, err("Bucket path extension does not match content_type", 400)
+
+    return key, None
+
+
+def _aws_sigv4_sign(key: bytes, msg: str) -> bytes:
+    return _hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
+
+
+def _get_r2_presign_config(env):
+    access_key = _env_str(env, "R2_ACCESS_KEY_ID")
+    secret_key = _env_str(env, "R2_SECRET_ACCESS_KEY")
+    account_id = _env_str(env, "R2_ACCOUNT_ID", "CLOUDFLARE_ACCOUNT_ID")
+    endpoint = _env_str(env, "R2_S3_ENDPOINT").rstrip("/")
+    bucket_name = _env_str(env, "R2_BUCKET_NAME", default="alphaonelabs-production")
+    if not endpoint and account_id:
+        endpoint = f"https://{account_id}.r2.cloudflarestorage.com"
+    if not access_key or not secret_key or not endpoint or not bucket_name:
+        return None
+    parsed = urlparse(endpoint)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    return {
+        "access_key": access_key,
+        "secret_key": secret_key,
+        "endpoint": endpoint,
+        "origin": f"{parsed.scheme}://{parsed.netloc}",
+        "host": parsed.netloc,
+        "base_path": parsed.path.rstrip("/"),
+        "bucket_name": bucket_name,
+        "region": _env_str(env, "R2_REGION", default="auto"),
+    }
+
+
+def _generate_r2_presigned_put_url(
+    cfg: Dict[str, str],
+    r2_key: str,
+    content_type: str,
+    content_length: int,
+    expires_in: int = _PRESIGNED_UPLOAD_DEFAULT_EXPIRES,
+    now: Optional[datetime.datetime] = None,
+):
+    """Build an AWS SigV4 pre-signed PUT URL for direct browser-to-R2 uploads."""
+    now_dt = now or datetime.datetime.now(datetime.timezone.utc)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=datetime.timezone.utc)
+    amz_date = now_dt.strftime("%Y%m%dT%H%M%SZ")
+    date_stamp = now_dt.strftime("%Y%m%d")
+    expires_at = (now_dt + datetime.timedelta(seconds=expires_in)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    region = cfg["region"]
+    service = "s3"
+    credential_scope = f"{date_stamp}/{region}/{service}/aws4_request"
+
+    raw_path = f"{cfg['base_path']}/{cfg['bucket_name']}/{r2_key}".lstrip("/")
+    canonical_uri = "/" + "/".join(quote(seg, safe="-_.~") for seg in raw_path.split("/"))
+
+    query_params = [
+        ("X-Amz-Algorithm", "AWS4-HMAC-SHA256"),
+        ("X-Amz-Credential", f"{cfg['access_key']}/{credential_scope}"),
+        ("X-Amz-Date", amz_date),
+        ("X-Amz-Expires", str(expires_in)),
+        ("X-Amz-SignedHeaders", "content-length;content-type;host"),
+    ]
+    canonical_querystring = "&".join(
+        f"{quote(k, safe='-_.~')}={quote(v, safe='-_.~')}"
+        for k, v in sorted(query_params, key=lambda kv: kv[0])
+    )
+    canonical_headers = (
+        f"content-length:{int(content_length)}\n"
+        f"content-type:{content_type}\n"
+        f"host:{cfg['host']}\n"
+    )
+    signed_headers = "content-length;content-type;host"
+    canonical_request = "\n".join([
+        "PUT",
+        canonical_uri,
+        canonical_querystring,
+        canonical_headers,
+        signed_headers,
+        "UNSIGNED-PAYLOAD",
+    ])
+    hashed_request = hashlib.sha256(canonical_request.encode("utf-8")).hexdigest()
+    string_to_sign = "\n".join([
+        "AWS4-HMAC-SHA256",
+        amz_date,
+        credential_scope,
+        hashed_request,
+    ])
+    k_date = _aws_sigv4_sign(("AWS4" + cfg["secret_key"]).encode("utf-8"), date_stamp)
+    k_region = _aws_sigv4_sign(k_date, region)
+    k_service = _aws_sigv4_sign(k_region, service)
+    k_signing = _aws_sigv4_sign(k_service, "aws4_request")
+    signature = _hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    endpoint_parsed = urlparse(cfg["endpoint"])
+    origin = cfg.get("origin") or f"{endpoint_parsed.scheme}://{endpoint_parsed.netloc}"
+    upload_url = (
+        f"{origin}{canonical_uri}"
+        f"?{canonical_querystring}&X-Amz-Signature={signature}"
+    )
+    return upload_url, expires_at
+
+
+async def api_create_presigned_upload_url(req, env):
+    """POST /api/uploads/presigned-url — issue a time-limited R2 PUT URL for avatars or materials."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+
+    purpose = str(body.get("purpose") or "").strip().lower()
+    if purpose not in _UPLOAD_POLICY:
+        return err("Invalid upload purpose; expected 'avatar' or 'material'", 400)
+
+    policy = _UPLOAD_POLICY[purpose]
+    content_type = _normalize_upload_content_type(body.get("content_type") or "")
+    if content_type not in policy["mime_to_ext"]:
+        return err(f"Unsupported content_type for {purpose}", 400)
+
+    size_bytes, size_err = _parse_optional_positive_int(
+        body.get("size_bytes"), "size_bytes", policy["max_bytes"]
+    )
+    if size_err:
+        return size_err
+    if size_bytes is None:
+        return err("size_bytes is required", 400)
+
+    raw_exp = body.get("expires_in")
+    if raw_exp is None or raw_exp == "":
+        expires_in = _PRESIGNED_UPLOAD_DEFAULT_EXPIRES
+    elif isinstance(raw_exp, bool):
+        return err("expires_in must be an integer between 60 and 900", 400)
+    else:
+        try:
+            expires_in = int(raw_exp)
+        except (TypeError, ValueError):
+            return err("expires_in must be an integer between 60 and 900", 400)
+        if expires_in < _PRESIGNED_UPLOAD_MIN_EXPIRES or expires_in > _PRESIGNED_UPLOAD_MAX_EXPIRES:
+            return err("expires_in must be between 60 and 900 seconds", 400)
+
+    act_id = ""
+    if purpose == "material":
+        activity_id = str(body.get("activity_id") or "").strip()
+        if not activity_id:
+            return err("activity_id is required for material uploads", 400)
+        act, error_resp = await _require_activity_host(env, user, activity_id)
+        if error_resp:
+            return error_resp
+        act_id = act.id
+        session_id = str(body.get("session_id") or "").strip()
+        if session_id:
+            ses = await env.DB.prepare(
+                "SELECT id FROM sessions WHERE id=? AND activity_id=? LIMIT 1"
+            ).bind(session_id, act_id).first()
+            if not ses:
+                return err("Session not found for this activity", 404)
+
+    raw_key = body.get("r2_key") if "r2_key" in body else body.get("key")
+    if raw_key is not None:
+        r2_key, key_err = _validate_upload_key(
+            str(raw_key), purpose, user["id"], activity_id=act_id, content_type=content_type
+        )
+        if key_err:
+            return key_err
+        bucket = getattr(env, "MY_BUCKET", None) or getattr(env, "R2", None)
+        head_fn = getattr(bucket, "head", None) if bucket is not None else None
+        if callable(head_fn):
+            head_res = head_fn(r2_key)
+            if inspect.isawaitable(head_res) and await head_res:
+                return err("An object already exists at this bucket path", 409)
+    else:
+        ext = policy["mime_to_ext"][content_type]
+        owner_id = user["id"] if purpose == "avatar" else act_id
+        prefix = "avatars" if purpose == "avatar" else "materials"
+        r2_key = f"{prefix}/{owner_id}/{new_id()}.{ext}"
+
+    cfg = _get_r2_presign_config(env)
+    if not cfg:
+        return err("Direct R2 upload is not configured", 503)
+
+    upload_url, expires_at = _generate_r2_presigned_put_url(
+        cfg, r2_key, content_type, size_bytes, expires_in
+    )
+    r2_public_url = _env_str(env, "R2_PUBLIC_URL").rstrip("/")
+    is_public = purpose == "avatar"
+    public_url = f"{r2_public_url}/{r2_key}" if (r2_public_url and is_public) else f"/media/{r2_key}"
+
+    return ok({
+        "upload_url": upload_url,
+        "method": "PUT",
+        "headers": {"Content-Type": content_type},
+        "r2_key": r2_key,
+        "public_url": public_url,
+        "purpose": purpose,
+        "size_bytes": size_bytes,
+        "expires_in": expires_in,
+        "expires_at": expires_at,
+        "max_size_bytes": policy["max_bytes"],
+    }, "Pre-signed upload URL generated")
+
+
+async def api_complete_upload(req, env):
+    """POST /api/uploads/complete — verify authorized R2 upload and record D1 metadata."""
+    user = verify_token(req.headers.get("Authorization"), env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+
+    purpose = str(body.get("purpose") or "").strip().lower()
+    if purpose not in _UPLOAD_POLICY:
+        return err("Invalid upload purpose; expected 'avatar' or 'material'", 400)
+
+    policy = _UPLOAD_POLICY[purpose]
+    content_type = _normalize_upload_content_type(body.get("content_type") or "")
+    if content_type and content_type not in policy["mime_to_ext"]:
+        return err(f"Unsupported content_type for {purpose}", 400)
+
+    size_bytes, size_err = _parse_optional_positive_int(
+        body.get("size_bytes"), "size_bytes", policy["max_bytes"]
+    )
+    if size_err:
+        return size_err
+
+    act_id = ""
+    session_id = ""
+    title = ""
+    if purpose == "material":
+        activity_id = str(body.get("activity_id") or "").strip()
+        if not activity_id:
+            return err("activity_id is required for material uploads", 400)
+        act, error_resp = await _require_activity_host(env, user, activity_id)
+        if error_resp:
+            return error_resp
+        act_id = act.id
+        title = str(body.get("title") or body.get("filename") or "").strip()[:200]
+        if not title:
+            return err("title is required for material uploads", 400)
+        session_id = str(body.get("session_id") or "").strip()
+        if session_id:
+            ses = await env.DB.prepare(
+                "SELECT id FROM sessions WHERE id=? AND activity_id=? LIMIT 1"
+            ).bind(session_id, act_id).first()
+            if not ses:
+                return err("Session not found for this activity", 404)
+
+    raw_key = str(body.get("r2_key") or "").strip()
+    if not raw_key:
+        return err("r2_key is required", 400)
+
+    r2_key, key_err = _validate_upload_key(
+        raw_key, purpose, user["id"], activity_id=act_id, content_type=content_type
+    )
+    if key_err:
+        return key_err
+
+    if not content_type:
+        ext = r2_key.rsplit(".", 1)[-1].lower()
+        content_type = policy["ext_to_mime"][ext]
+
+    bucket = getattr(env, "MY_BUCKET", None) or getattr(env, "R2", None)
+    head_fn = getattr(bucket, "head", None) if bucket is not None else None
+    if not callable(head_fn):
+        return err("Media bucket is not configured for upload verification", 503)
+    try:
+        head_res = head_fn(r2_key)
+        if not inspect.isawaitable(head_res):
+            return err("Storage verification failed: invalid bucket response", 500)
+        obj = await head_res
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_complete_upload.head")
+        return err("Failed to verify uploaded object in storage", 500)
+    if not obj:
+        return err("Uploaded object not found in storage", 404)
+    obj_size = getattr(obj, "size", None)
+    if (
+        not isinstance(obj_size, (int, float))
+        or isinstance(obj_size, bool)
+        or not math.isfinite(obj_size)
+        or int(obj_size) != obj_size
+    ):
+        return err("Could not verify uploaded object size", 400)
+    actual_size = int(obj_size)
+    if actual_size <= 0 or actual_size > policy["max_bytes"]:
+        return err(
+            f"Uploaded file exceeds maximum allowed size of {policy['max_bytes']} bytes",
+            400,
+        )
+    if size_bytes is not None and actual_size != size_bytes:
+        return err("Uploaded file size does not match declared size_bytes", 400)
+    size_bytes = actual_size
+
+    r2_public_url = _env_str(env, "R2_PUBLIC_URL").rstrip("/")
+    public_url = f"{r2_public_url}/{r2_key}" if r2_public_url else f"/media/{r2_key}"
+
+    if purpose == "avatar":
+        enc = env.ENCRYPTION_KEY
+        await _ensure_user_profile(env, user["id"], enc)
+        try:
+            await env.DB.prepare(
+                "UPDATE user_profiles SET avatar_url=?,avatar_r2_key=?,updated_at=datetime('now') WHERE user_id=?"
+            ).bind(public_url, r2_key, user["id"]).run()
+        except Exception as e:
+            await capture_exception(e, req, env, "api_complete_upload.avatar_db")
+            return err("Failed to record avatar metadata", 500)
+        return ok({"avatar_url": public_url, "r2_key": r2_key}, "Avatar uploaded successfully")
+
+    description = str(body.get("description") or "").strip()[:2000]
+    material_type = str(body.get("material_type") or "").strip()[:40]
+    raw_order = body.get("display_order")
+    if isinstance(raw_order, bool):
+        return err("display_order must be an integer", 400)
+    try:
+        display_order = int(raw_order or 0)
+    except (TypeError, ValueError):
+        return err("display_order must be an integer", 400)
+
+    is_downloadable = 1 if body.get("is_downloadable", True) else 0
+    requires_enrollment = 1 if body.get("requires_enrollment", True) else 0
+    if requires_enrollment == 1 or is_downloadable == 0:
+        public_url = f"/media/{r2_key}"
+    due_date = str(body.get("due_date") or "").strip()[:40] or None
+
+    try:
+        mat = await _insert_activity_material_record(
+            env,
+            act_id=act_id,
+            user_id=user["id"],
+            title=title,
+            description=description,
+            material_type=material_type,
+            public_url=public_url,
+            r2_key=r2_key,
+            session_id=session_id,
+            display_order=display_order,
+            is_downloadable=is_downloadable,
+            requires_enrollment=requires_enrollment,
+            due_date=due_date,
+            content_type=content_type,
+            size_bytes=size_bytes,
+        )
+    except Exception as e:
+        await capture_exception(e, req, env, "api_complete_upload.material_db")
+        try:
+            del_fn = getattr(bucket, "delete", None)
+            if callable(del_fn):
+                del_res = del_fn(r2_key)
+                if inspect.isawaitable(del_res):
+                    await del_res
+        except Exception:
+            pass
+        return err("Failed to record material metadata", 500)
+
+    return ok({"material": mat}, "Material recorded successfully")
+
+
+def _is_unique_constraint_error(exc: Exception) -> bool:
+    """Return True when an exception indicates a SQLite UNIQUE constraint violation."""
+    msg = (str(exc) or "").lower()
+    return "unique constraint" in msg or "constraint failed" in msg
+
+
+def _infer_material_type(content_type: str, explicit_type: str = "") -> str:
+    mt = str(explicit_type or "").strip()[:40]
+    if mt:
+        return mt
+    if content_type == "application/pdf":
+        return "pdf"
+    if content_type.startswith("image/"):
+        return "image"
+    if content_type == "application/vnd.openxmlformats-officedocument.presentationml.presentation":
+        return "slides"
+    if content_type in ("text/x-python", "application/json"):
+        return "code"
+    return "document"
+
+
+def _format_material_row_dict(row) -> Dict[str, Any]:
+    """Serialize an activity_materials DB row into an API material dictionary."""
+    meta = _parse_material_metadata(getattr(row, "legacy_metadata", ""))
+    return {
+        "id": row.id,
+        "activity_id": row.activity_id,
+        "session_id": getattr(row, "session_id", None),
+        "title": row.title,
+        "description": getattr(row, "description", "") or "",
+        "material_type": getattr(row, "material_type", "") or "document",
+        "file_url": getattr(row, "file_url", None),
+        "file_r2_key": getattr(row, "file_r2_key", None),
+        "external_url": getattr(row, "external_url", None),
+        "display_order": int(getattr(row, "display_order", 0) or 0),
+        "is_downloadable": bool(int(getattr(row, "is_downloadable", 0) or 0)),
+        "requires_enrollment": bool(int(getattr(row, "requires_enrollment", 1) or 0)),
+        "due_date": getattr(row, "due_date", None),
+        "content_type": meta.get("content_type"),
+        "size_bytes": meta.get("size_bytes"),
+    }
+
+
+async def _insert_activity_material_record(
+    env,
+    *,
+    act_id: str,
+    user_id: str,
+    title: str,
+    description: str = "",
+    material_type: str = "",
+    public_url: str = "",
+    r2_key: str = "",
+    external_url: str = "",
+    session_id: str = "",
+    display_order: int = 0,
+    is_downloadable: int = 1,
+    requires_enrollment: int = 1,
+    due_date: Optional[str] = None,
+    content_type: str = "",
+    size_bytes: Optional[int] = None,
+):
+    material_id = new_id()
+    resolved_type = _infer_material_type(content_type, material_type)
+    metadata = {"uploaded_by": user_id}
+    if content_type:
+        metadata["content_type"] = content_type
+    if size_bytes is not None:
+        metadata["size_bytes"] = size_bytes
+    metadata_json = json.dumps(metadata)
+
+    async def _run_insert():
+        await env.DB.prepare(
+            "INSERT INTO activity_materials "
+            "(id,activity_id,session_id,title,description,material_type,file_url,file_r2_key,"
+            "external_url,display_order,is_downloadable,requires_enrollment,due_date,legacy_metadata,updated_at) "
+            "VALUES (?,?,NULLIF(?,''),?,?,?,NULLIF(?,''),NULLIF(?,''),NULLIF(?,''),?,?,?,NULLIF(?,''),?,datetime('now'))"
+        ).bind(  # D1 cannot bind None, so empty strings become NULL in the SQL
+            material_id,
+            act_id,
+            session_id or "",
+            title,
+            description,
+            resolved_type,
+            public_url or "",
+            r2_key or "",
+            external_url or "",
+            display_order,
+            is_downloadable,
+            requires_enrollment,
+            due_date or "",
+            metadata_json,
+        ).run()
+
+    try:
+        await _run_insert()
+    except Exception as exc:
+        if _is_no_such_table_error(exc):
+            await init_db(env)
+            await _run_insert()
+        elif r2_key and _is_unique_constraint_error(exc):
+            existing = await env.DB.prepare(
+                "SELECT id,activity_id,session_id,title,description,material_type,"
+                "file_url,file_r2_key,external_url,display_order,is_downloadable,"
+                "requires_enrollment,due_date,legacy_metadata"
+                " FROM activity_materials WHERE file_r2_key=? LIMIT 1"
+            ).bind(r2_key).first()
+            if existing and getattr(existing, "activity_id", None) == act_id:
+                return _format_material_row_dict(existing)
+            raise
+        else:
+            raise
+
+    return {
+        "id": material_id,
+        "activity_id": act_id,
+        "session_id": session_id or None,
+        "title": title,
+        "description": description,
+        "material_type": resolved_type,
+        "file_url": public_url or None,
+        "file_r2_key": r2_key or None,
+        "external_url": external_url or None,
+        "display_order": display_order,
+        "is_downloadable": bool(is_downloadable),
+        "requires_enrollment": bool(requires_enrollment),
+        "due_date": due_date,
+        "content_type": content_type or None,
+        "size_bytes": size_bytes,
+    }
+
+
+async def _parse_multipart_material(req):
+    """Parse multipart/form-data upload into (fields_dict, filename, content_type, file_bytes)."""
+    ct_header = (req.headers.get("Content-Type") or req.headers.get("content-type") or "").strip()
+    fields: Dict[str, str] = {}
+    file_name = ""
+    file_ct = ""
+    file_bytes = b""
+
+    form_fn = getattr(req, "form_data", None) or getattr(req, "formData", None)
+    if callable(form_fn):
+        form = await form_fn()
+        file_obj = form.get("file") if hasattr(form, "get") else None
+        for key in ("title", "description", "material_type", "session_id", "requires_enrollment", "is_downloadable", "display_order", "due_date"):
+            val = form.get(key) if hasattr(form, "get") else None
+            if isinstance(val, str):
+                fields[key] = val
+        if file_obj is not None and not isinstance(file_obj, str):
+            file_name = str(getattr(file_obj, "name", "") or "")
+            file_ct = str(getattr(file_obj, "content_type", None) or getattr(file_obj, "type", "") or "")
+            ab_fn = getattr(file_obj, "array_buffer", None) or getattr(file_obj, "arrayBuffer", None)
+            if callable(ab_fn):
+                buf = await ab_fn()
+                if isinstance(buf, (bytes, bytearray)):
+                    file_bytes = bytes(buf)
+                elif hasattr(buf, "to_py"):
+                    file_bytes = bytes(buf.to_py())
+                else:
+                    file_bytes = bytes(js.Uint8Array.new(buf))
+            elif callable(getattr(file_obj, "bytes", None)):
+                raw_b = await file_obj.bytes()
+                file_bytes = bytes(raw_b.to_py()) if hasattr(raw_b, "to_py") else bytes(raw_b)
+        return fields, file_name, file_ct, file_bytes
+
+    raw_bytes = b""
+    bytes_fn = getattr(req, "bytes", None)
+    if callable(bytes_fn):
+        raw = await bytes_fn()
+        raw_bytes = bytes(raw.to_py()) if hasattr(raw, "to_py") else bytes(raw)
+    else:
+        ab_fn = getattr(req, "array_buffer", None) or getattr(req, "arrayBuffer", None)
+        if callable(ab_fn):
+            raw = await ab_fn()
+            raw_bytes = bytes(raw.to_py()) if hasattr(raw, "to_py") else bytes(raw)
+        else:
+            raw_body = getattr(req, "_body", None)
+            if isinstance(raw_body, (bytes, bytearray)):
+                raw_bytes = bytes(raw_body)
+            else:
+                raw_text = await req.text()
+                raw_bytes = raw_text.encode("latin-1") if isinstance(raw_text, str) else bytes(raw_text or b"")
+
+    header_bytes = f"Content-Type: {ct_header}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8")
+    msg = BytesParser(policy=_email_default_policy).parsebytes(header_bytes + raw_bytes)
+    if not msg.is_multipart():
+        raise ValueError("Invalid multipart payload")
+
+    for part in msg.iter_parts():
+        name = part.get_param("name", header="content-disposition")
+        if not name:
+            continue
+        disp_filename = part.get_filename()
+        payload = part.get_payload(decode=True) or b""
+        if disp_filename is not None or name == "file":
+            file_name = str(disp_filename or "")
+            file_ct = str(part.get_content_type() or "")
+            file_bytes = payload
+        else:
+            fields[str(name)] = payload.decode("utf-8", errors="replace")
+
+    return fields, file_name, file_ct, file_bytes
+
+
+async def api_list_activity_materials(activity_ref: str, req, env):
+    """GET /api/activities/:id/materials — list course materials with enrollment gating."""
+    user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+    act = await env.DB.prepare(
+        "SELECT id, host_id FROM activities WHERE id=? OR slug=? LIMIT 1"
+    ).bind(activity_ref, activity_ref).first()
+    if not act:
+        return err("Activity not found", 404)
+    act_id = act.id
+
+    is_host = bool(user and (act.host_id == user["id"] or user.get("role") == "admin"))
+    is_enrolled = False
+    if user and not is_host:
+        enr = await env.DB.prepare(
+            "SELECT id FROM enrollments WHERE activity_id=? AND user_id=? AND status IN ('active','completed') LIMIT 1"
+        ).bind(act_id, user["id"]).first()
+        is_enrolled = enr is not None
+
+    params = parse_qs(urlparse(str(getattr(req, "url", "") or "")).query)
+    session_id = (params.get("session_id") or [""])[0].strip()
+    limit = _query_int(params, "limit", 50, 1, 100)
+    offset = _query_int(params, "offset", 0, 0, 10000)
+
+    sql = (
+        "SELECT id,activity_id,session_id,title,description,material_type,"
+        "file_url,file_r2_key,external_url,display_order,is_downloadable,"
+        "requires_enrollment,due_date,created_at,updated_at,legacy_metadata"
+        " FROM activity_materials WHERE activity_id=?"
+    )
+    binds = [act_id]
+    if session_id:
+        sql += " AND session_id=?"
+        binds.append(session_id)
+    sql += " ORDER BY display_order ASC, created_at ASC LIMIT ? OFFSET ?"
+    binds.extend([limit + 1, offset])
+
+    try:
+        res = await env.DB.prepare(sql).bind(*binds).all()
+        rows = list(res.results or [])
+    except Exception as exc:
+        if _is_no_such_table_error(exc):
+            rows = []
+        else:
+            await capture_exception(exc, req, env, "api_list_activity_materials")
+            return err("Could not load course materials", 500)
+
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+
+    materials = []
+    for r in rows:
+        req_enr = bool(int(getattr(r, "requires_enrollment", 1) or 0))
+        dl_ok = bool(int(getattr(r, "is_downloadable", 0) or 0))
+        can_access = is_host or (not req_enr) or is_enrolled
+        can_download = is_host or (can_access and dl_ok)
+        meta = _parse_material_metadata(getattr(r, "legacy_metadata", ""))
+        r2_key = getattr(r, "file_r2_key", None) or ""
+        ext_url = getattr(r, "external_url", None) or ""
+        download_url = f"/api/activities/{act_id}/materials/{r.id}" if (r2_key and can_download) else None
+        materials.append({
+            "id": r.id,
+            "activity_id": r.activity_id,
+            "session_id": getattr(r, "session_id", None),
+            "title": r.title,
+            "description": getattr(r, "description", "") or "",
+            "material_type": getattr(r, "material_type", "") or "document",
+            "display_order": int(getattr(r, "display_order", 0) or 0),
+            "is_downloadable": dl_ok,
+            "requires_enrollment": req_enr,
+            "locked": not can_access,
+            "can_download": can_download,
+            "download_url": download_url,
+            "file_url": (getattr(r, "file_url", None) if can_download else None),
+            "external_url": (ext_url if can_access and ext_url else None),
+            "content_type": meta.get("content_type"),
+            "size_bytes": meta.get("size_bytes"),
+            "due_date": getattr(r, "due_date", None),
+            "created_at": getattr(r, "created_at", None),
+        })
+
+    return ok({
+        "materials": materials,
+        "has_more": has_more,
+        "limit": limit,
+        "offset": offset,
+    })
+
+
+async def api_create_activity_material(activity_ref: str, req, env):
+    """POST /api/activities/:id/materials — upload a course material to R2 or attach an external URL."""
+    user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+    act, error_resp = await _require_activity_host(env, user, activity_ref)
+    if error_resp:
+        return error_resp
+    act_id = act.id
+
+    ct_header = (req.headers.get("Content-Type") or req.headers.get("content-type") or "").strip().lower()
+    policy = _UPLOAD_POLICY["material"]
+
+    if ct_header.startswith("multipart/form-data"):
+        bucket = getattr(env, "MY_BUCKET", None) or getattr(env, "R2", None)
+        if not bucket or not callable(getattr(bucket, "put", None)):
+            return err("Media bucket is not configured", 503)
+
+        try:
+            fields, file_name, raw_ct, file_bytes = await _parse_multipart_material(req)
+        except Exception:
+            return err("Invalid multipart upload payload", 400)
+
+        if not file_bytes:
+            return err("file is required", 400)
+        if len(file_bytes) > _MAX_DIRECT_WORKER_MATERIAL_BYTES:
+            return err(f"File must be {_MAX_DIRECT_WORKER_MATERIAL_BYTES // (1024 * 1024)} MB or smaller for direct upload", 413)
+
+        content_type = _normalize_upload_content_type(raw_ct)
+        if content_type in ("", "application/octet-stream") and "." in file_name:
+            guessed_ext = file_name.rsplit(".", 1)[-1].lower()
+            content_type = policy["ext_to_mime"].get(guessed_ext, "")
+        if content_type not in policy["mime_to_ext"]:
+            return err("Unsupported material file type", 400)
+
+        title = str(fields.get("title") or file_name or "").strip()[:200]
+        if not title:
+            return err("title is required", 400)
+        description = str(fields.get("description") or "").strip()[:2000]
+        material_type = str(fields.get("material_type") or "").strip()[:40]
+        session_id = str(fields.get("session_id") or "").strip()
+        if session_id:
+            ses = await env.DB.prepare(
+                "SELECT id FROM sessions WHERE id=? AND activity_id=? LIMIT 1"
+            ).bind(session_id, act_id).first()
+            if not ses:
+                return err("Session not found for this activity", 404)
+
+        raw_order = fields.get("display_order")
+        try:
+            display_order = int(raw_order or 0)
+        except (TypeError, ValueError):
+            return err("display_order must be an integer", 400)
+
+        req_enr_raw = str(fields.get("requires_enrollment") or "1").strip().lower()
+        dl_raw = str(fields.get("is_downloadable") or "1").strip().lower()
+        requires_enrollment = 0 if req_enr_raw in ("0", "false", "no", "off") else 1
+        is_downloadable = 0 if dl_raw in ("0", "false", "no", "off") else 1
+        due_date = str(fields.get("due_date") or "").strip()[:40] or None
+
+        ext = policy["mime_to_ext"][content_type]
+        r2_key = f"materials/{act_id}/{new_id()}.{ext}"
+        try:
+            put_opts = to_js(
+                {"httpMetadata": {"contentType": content_type}},
+                dict_converter=js.Object.fromEntries,
+            )
+            await bucket.put(r2_key, to_js(file_bytes, create_pyproxies=False), put_opts)
+        except Exception as exc:
+            await capture_exception(exc, req, env, "api_create_activity_material.r2_put")
+            return err("Failed to upload material to storage", 500)
+
+        public_url = f"/media/{r2_key}"
+        try:
+            mat = await _insert_activity_material_record(
+                env,
+                act_id=act_id,
+                user_id=user["id"],
+                title=title,
+                description=description,
+                material_type=material_type,
+                public_url=public_url,
+                r2_key=r2_key,
+                session_id=session_id,
+                display_order=display_order,
+                is_downloadable=is_downloadable,
+                requires_enrollment=requires_enrollment,
+                due_date=due_date,
+                content_type=content_type,
+                size_bytes=len(file_bytes),
+            )
+        except Exception as exc:
+            await capture_exception(exc, req, env, "api_create_activity_material.db")
+            try:
+                del_fn = getattr(bucket, "delete", None)
+                if callable(del_fn):
+                    del_res = del_fn(r2_key)
+                    if inspect.isawaitable(del_res):
+                        await del_res
+            except Exception:
+                pass
+            return err("Failed to record material metadata", 500)
+
+        return ok({"material": mat}, "Material uploaded successfully")
+
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+
+    title = str(body.get("title") or "").strip()[:200]
+    if not title:
+        return err("title is required", 400)
+
+    ext_url = str(body.get("external_url") or "").strip()[:2000]
+    if not ext_url:
+        return err("external_url or multipart file upload is required", 400)
+    parsed_ext = urlparse(ext_url)
+    if parsed_ext.scheme not in ("http", "https") or not parsed_ext.hostname:
+        return err("external_url must be a valid http or https URL", 400)
+
+    session_id = str(body.get("session_id") or "").strip()
+    if session_id:
+        ses = await env.DB.prepare(
+            "SELECT id FROM sessions WHERE id=? AND activity_id=? LIMIT 1"
+        ).bind(session_id, act_id).first()
+        if not ses:
+            return err("Session not found for this activity", 404)
+
+    raw_order = body.get("display_order")
+    if isinstance(raw_order, bool):
+        return err("display_order must be an integer", 400)
+    try:
+        display_order = int(raw_order or 0)
+    except (TypeError, ValueError):
+        return err("display_order must be an integer", 400)
+
+    description = str(body.get("description") or "").strip()[:2000]
+    material_type = str(body.get("material_type") or "link").strip()[:40] or "link"
+    requires_enrollment = 1 if body.get("requires_enrollment", True) else 0
+    is_downloadable = 1 if body.get("is_downloadable", True) else 0
+    due_date = str(body.get("due_date") or "").strip()[:40] or None
+
+    try:
+        mat = await _insert_activity_material_record(
+            env,
+            act_id=act_id,
+            user_id=user["id"],
+            title=title,
+            description=description,
+            material_type=material_type,
+            external_url=ext_url,
+            session_id=session_id,
+            display_order=display_order,
+            is_downloadable=is_downloadable,
+            requires_enrollment=requires_enrollment,
+            due_date=due_date,
+        )
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_create_activity_material.link_db")
+        return err("Failed to record material link", 500)
+
+    return ok({"material": mat}, "Material added successfully")
+
+
+async def api_get_activity_material(activity_ref: str, material_id: str, req, env):
+    """GET /api/activities/:id/materials/:file_id — stream an activity material from R2."""
+    act = await env.DB.prepare(
+        "SELECT id FROM activities WHERE id=? OR slug=? LIMIT 1"
+    ).bind(activity_ref, activity_ref).first()
+    if not act:
+        return err("Activity not found", 404)
+
+    row = await env.DB.prepare(
+        "SELECT id, title, file_r2_key, legacy_metadata FROM activity_materials WHERE id=? AND activity_id=? LIMIT 1"
+    ).bind(material_id, act.id).first()
+    return await _stream_material_row(row, req, env, default_attachment=False)
+
+
+async def api_delete_activity_material(activity_ref: str, material_id: str, req, env):
+    """DELETE /api/activities/:id/materials/:file_id — delete material row and R2 object (host only)."""
+    user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+    act, error_resp = await _require_activity_host(env, user, activity_ref)
+    if error_resp:
+        return error_resp
+
+    row = await env.DB.prepare(
+        "SELECT id, file_r2_key FROM activity_materials WHERE id=? AND activity_id=? LIMIT 1"
+    ).bind(material_id, act.id).first()
+    if not row:
+        return err("Material not found", 404)
+
+    del_res = await env.DB.prepare(
+        "DELETE FROM activity_materials WHERE id=? AND activity_id=?"
+    ).bind(material_id, act.id).run()
+    meta = getattr(del_res, "meta", None)
+    changes = (meta.get("changes") if isinstance(meta, dict) else getattr(meta, "changes", None)) if meta is not None else None
+    if changes == 0:
+        return err("Material not found", 404)
+
+    r2_key = getattr(row, "file_r2_key", None) or ""
+    if r2_key:
+        bucket = getattr(env, "MY_BUCKET", None) or getattr(env, "R2", None)
+        del_fn = getattr(bucket, "delete", None) if bucket is not None else None
+        if callable(del_fn):
+            try:
+                res = del_fn(str(r2_key).lstrip("/"))
+                if inspect.isawaitable(res):
+                    await res
+            except Exception as exc:
+                await capture_exception(exc, req, env, "api_delete_activity_material.r2_delete")
+
+    return ok({"id": material_id, "deleted": True}, "Material deleted")
 
 
 async def api_get_public_profile(username: str, _req, env):
@@ -10246,12 +16272,600 @@ async def api_classroom_breakouts(req, env, room_id: str):
         await capture_exception(exc, req, env, "api_classroom_breakouts")
         return err("Failed to retrieve breakouts", 500)
 
+# ---------------------------------------------------------------------------
+# Success Stories (stored in legacy_records as web.SuccessStory)
+# ---------------------------------------------------------------------------
 
+SUCCESS_STORY_MODEL = "web.SuccessStory"
+# Unpublished rows use other model names, so a reader that knows nothing about
+# moderation (such as the previous release after a rollback) never sees them.
+STORY_PENDING_MODEL = "web.SuccessStoryPending"
+STORY_REJECTED_MODEL = "web.SuccessStoryRejected"
+STORY_ROW_MODELS = (SUCCESS_STORY_MODEL, STORY_PENDING_MODEL, STORY_REJECTED_MODEL)
+SUCCESS_STORY_CATEGORIES = (
+    "Course completion", "Certification", "Project", "Career",
+    "Competition", "Teaching", "Other",
+)
+_STORY_MAX_PENDING = 5
+_STORY_MAX_IMAGE_BYTES = 2 * 1024 * 1024
+_STORY_IMAGE_TYPES = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
+_STORY_IMAGE_FIELDS = ("featured_image", "image", "thumbnail", "cover_image", "photo", "picture")
+
+
+def _success_story_is_public(fields: Dict[str, Any]) -> bool:
+    # Imported stories have no moderation_status and must stay visible.
+    return "moderation_status" not in fields or fields["moderation_status"] == "published"
+
+
+def _story_escape(value: Any) -> str:
+    # The template engine rescans its own output, so "{" must not survive.
+    return _html_escape(value).replace("{", "&#123;")
+
+
+def _story_safe_url(value: Any, schemes=("http", "https")) -> str:
+    """Return the URL if it is safe to use in href/src, else an empty string."""
+    raw = str(value or "").strip()
+    if not raw or len(raw) > 500 or "\\" in raw or any(c.isspace() or ord(c) < 32 for c in raw):
+        return ""
+    try:
+        parsed = urlparse(raw)
+        if parsed.scheme.lower() not in schemes or not parsed.hostname or "@" in parsed.netloc:
+            return ""
+    except ValueError:
+        return ""
+    return raw
+
+
+def _story_display_url(value: Any) -> str:
+    raw = str(value or "").strip()
+    if raw.startswith("/") and not raw.startswith("//") and "\\" not in raw:
+        return raw
+    return _story_safe_url(raw)
+
+
+def _story_upload_url(pk: str, fields: Dict[str, Any]) -> str:
+    key = str(fields.get("image_key") or "")
+    if not key:
+        return ""
+    version = key.rsplit("/", 1)[-1].split(".")[0]
+    return f"/api/success-stories/{quote(str(pk))}/image?v={quote(version)}"
+
+def _validate_story(body: Dict[str, Any], partial: bool = False):
+    """Return (clean_values, error_message). Unknown keys (e.g. author) are ignored."""
+    clean: Dict[str, str] = {}
+
+    for key, label, max_len in (
+        ("title", "Title", 120),
+        ("description", "Description", 5000),
+        ("category", "Category", 40),
+    ):
+        if key not in body:
+            if partial:
+                continue
+            return None, f"{label} is required"
+
+        value = body[key]
+
+        if not isinstance(value, str) or "\x00" in value:
+            return None, f"{label} must be text"
+
+        value = value.strip()
+
+        if not value:
+            return None, f"{label} is required"
+
+        if len(value) > max_len:
+            return None, f"{label} must be {max_len} characters or fewer"
+
+        clean[key] = value
+
+    if "category" in clean and clean["category"] not in SUCCESS_STORY_CATEGORIES:
+        return None, "Choose a valid category"
+
+    # A linked image can change after approval, so only uploads are accepted.
+    if body.get("image_url"):
+        return None, "Image links are not supported. Upload the image instead."
+
+    if "url" in body:
+        value = body["url"]
+
+        if not isinstance(value, str):
+            return None, "Link must be text"
+
+        if value.strip() and not _story_safe_url(value):
+            return None, "Link must be a valid http/https URL (max 500 characters)"
+
+        clean["url"] = value.strip()
+
+    return clean, None
+
+def _decode_story_image(body: Dict[str, Any]):
+    """Return ((bytes, mime) or None, error_message)."""
+    data = body.get("image_data")
+    if not data:
+        return None, None
+    mime = body.get("image_type")
+    if not isinstance(data, str) or not isinstance(mime, str) or mime not in _STORY_IMAGE_TYPES:
+        return None, "Image must be a JPG, PNG or WebP file"
+    if "," in data:
+        data = data.split(",", 1)[1]
+    if len(data) > _STORY_MAX_IMAGE_BYTES * 4 // 3 + 4:
+        return None, "Image must be 2 MB or smaller"
+    try:
+        raw = base64.b64decode(data, validate=True)
+    except Exception:
+        return None, "Invalid image data"
+    if len(raw) > _STORY_MAX_IMAGE_BYTES:
+        return None, "Image must be 2 MB or smaller"
+    matches = {
+        "image/jpeg": raw.startswith(b"\xff\xd8\xff"),
+        "image/png": raw.startswith(b"\x89PNG\r\n\x1a\n"),
+        "image/webp": raw[:4] == b"RIFF" and raw[8:12] == b"WEBP",
+    }
+    if not matches[mime]:
+        return None, "File content does not match the image type"
+    return (raw, mime), None
+
+
+async def _put_story_image(env, image) -> str:
+    raw, mime = image
+    # Not under media/: that prefix is served to anyone by serve_r2_media.
+    key = f"success-stories/{new_id()}.{_STORY_IMAGE_TYPES[mime]}"
+    options = to_js({"httpMetadata": {"contentType": mime}}, dict_converter=js.Object.fromEntries)
+    await env.MY_BUCKET.put(key, to_js(raw, create_pyproxies=False), options)
+    return key
+
+
+async def _delete_story_image(env, key: str):
+    if not key or not getattr(env, "MY_BUCKET", None):
+        return
+    try:
+        await env.MY_BUCKET.delete(key)
+    except Exception as exc:
+        await capture_exception(exc, where="success_story.image_delete")
+
+
+async def _load_success_stories(env, models=STORY_ROW_MODELS, where: str = "", binds=(),
+                                keep=None, listed=None, limit: int = 250) -> list:
+    """Return [(row, record, fields)] accepted by keep(fields) and listed(story)."""
+    stories = []
+    batch = 250
+    placeholders = ",".join(["?"] * len(models))
+    for offset in range(0, 2000, batch):
+        try:
+            res = await env.DB.prepare(
+                "SELECT id,legacy_pk,user_id,payload,created_at,updated_at FROM legacy_records"
+                f" WHERE legacy_model IN ({placeholders})" + where +
+                " ORDER BY updated_at DESC LIMIT ? OFFSET ?"
+            ).bind(*models, *binds, batch, offset).all()
+        except Exception as exc:
+            if _is_no_such_table_error(exc):
+                return []
+            raise
+        rows = res.results or []
+        for story in await _decrypt_story_rows(env, rows):
+            fields = story[2]
+            if (keep is None or keep(fields)) and (listed is None or listed(story)):
+                stories.append(story)
+        if len(rows) < batch or len(stories) >= limit:
+            break
+    return stories[:limit]
+
+
+async def _decrypt_story_rows(env, rows) -> list:
+    stories = []
+    for row in rows:
+        try:
+            record = json.loads(await decrypt_aes(row.payload or "", env.ENCRYPTION_KEY))
+            stories.append((row, record, record.get("fields") or {}))
+        except Exception as exc:
+            await capture_exception(exc, where="success_story.decrypt")
+    return stories
+
+async def _success_story_authors(env, user_ids) -> Dict[str, Dict[str, str]]:
+    ids = sorted({uid for uid in user_ids if uid})
+    authors: Dict[str, Dict[str, str]] = {}
+    for start in range(0, len(ids), 90):
+        chunk = ids[start:start + 90]
+        try:
+            res = await env.DB.prepare(
+                "SELECT u.id,u.name,u.role,p.avatar_url,p.is_profile_public FROM users u"
+                " LEFT JOIN user_profiles p ON p.user_id=u.id"
+                f" WHERE u.id IN ({','.join(['?'] * len(chunk))})"
+            ).bind(*chunk).all()
+        except Exception as exc:
+            await capture_exception(exc, where="success_story.authors")
+            break
+        for row in res.results or []:
+            if row.role == "deleted":
+                authors[row.id] = {"name": "Former member", "avatar_url": ""}
+                continue
+            # Same rule as the public profile page: private stays anonymous.
+            if not getattr(row, "is_profile_public", 0):
+                continue
+            name = await decrypt_aes(row.name or "", env.ENCRYPTION_KEY)
+            avatar = str(row.avatar_url or "")
+            if not re.match(r"^(https://|/r2/|data:image/(png|jpe?g|webp);base64,)", avatar):
+                avatar = ""
+            authors[row.id] = {"name": "" if name == "[decryption error]" else name, "avatar_url": avatar}
+    return authors
+
+
+async def _success_story_views(env, stories) -> list:
+    authors = await _success_story_authors(env, [row.user_id for row, _, _ in stories])
+    views = []
+    for row, record, fields in stories:
+        summary = _legacy_feature_summary(record)
+        full = str(fields.get("description") or "") if "moderation_status" in fields else ""
+        views.append({
+            "id": row.legacy_pk,
+            "title": summary["title"],
+            "description": full or summary["description"],
+            "category": str(fields.get("category") or ""),
+            "url": _story_display_url(summary["url"]),
+            "image_url": _story_display_url(summary["image_url"]),
+            "status": fields.get("moderation_status", "published"),
+            "date": (summary["created_at"] or str(row.created_at or ""))[:10],
+            "updated_at": fields.get("updated_at", ""),
+            "author": authors.get(row.user_id) or {"name": "", "avatar_url": ""},
+        })
+    return views
+
+
+def _ssr_success_story_card(story: Dict[str, Any]) -> str:
+    author = story["author"]
+    name = _story_escape(author["name"] or "Community member")
+    avatar = (
+        f'<img src="{_story_escape(author["avatar_url"])}" alt="" class="w-8 h-8 rounded-full object-cover">'
+        if author["avatar_url"] else
+        '<span class="w-8 h-8 rounded-full bg-teal-100 dark:bg-teal-900 flex items-center justify-center text-teal-600 dark:text-teal-300"><i class="fa-solid fa-user"></i></span>'
+    )
+    image = (
+        f'<img src="{_story_escape(story["image_url"])}" alt="" loading="lazy" class="w-full sm:w-44 aspect-video sm:aspect-square object-cover rounded-xl shrink-0">'
+        if story["image_url"] else ""
+    )
+    category = (
+        f'<span class="rounded-full bg-gray-100 dark:bg-gray-900 px-3 py-1">{_story_escape(story["category"])}</span>'
+        if story["category"] else ""
+    )
+    link = (
+        f'<a href="{_story_escape(story["url"])}" target="_blank" rel="noopener noreferrer" class="rounded-full bg-teal-100 dark:bg-teal-900/30 px-3 py-1 text-teal-700 dark:text-teal-300 hover:underline">View project or certificate</a>'
+        if story["url"] else ""
+    )
+    return (
+        f'<article data-story-id="{_story_escape(story["id"])}" class="bg-white dark:bg-gray-800 rounded-2xl shadow-sm border border-gray-200 dark:border-gray-700 p-4">'
+        '<div class="flex flex-col sm:flex-row items-start gap-4">'
+        f'{image}<div class="min-w-0 flex-1 w-full">'
+        f'<div class="flex items-center gap-2 mb-2 text-sm text-gray-600 dark:text-gray-400">{avatar}'
+        f'<span class="font-medium">{name}</span><span>{_story_escape(story["date"])}</span></div>'
+        f'<h3 class="text-lg font-bold text-gray-900 dark:text-gray-100 mb-2 break-words">{_story_escape(story["title"])}</h3>'
+        f'<p class="text-sm text-gray-600 dark:text-gray-300 whitespace-pre-wrap break-words">{_story_escape(story["description"])}</p>'
+        f'<div data-story-actions class="mt-3 flex flex-wrap gap-2 text-xs text-gray-600 dark:text-gray-300">{category}{link}</div>'
+        '</div></div></article>'
+    )
+
+
+def _is_listed_story(story) -> bool:
+    _, record, fields = story
+    if not _success_story_is_public(fields):
+        return False
+    return "moderation_status" in fields or not _is_test_success_story_record(_legacy_feature_summary(record))
+
+async def _public_success_stories(env) -> list:
+    stories = await _load_success_stories(env, (SUCCESS_STORY_MODEL,), listed=_is_listed_story)
+    return await _success_story_views(env, stories)
+
+
+async def _find_success_story(env, pk: str):
+    found = await _load_success_stories(env, where=" AND legacy_pk=?", binds=(pk,), limit=1)
+    return found[0] if found else None
+
+def _story_time() -> str:
+    """Sortable UTC time, with microseconds, in the column's format."""
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")
+
+def _story_row_model(fields: Dict[str, Any]) -> str:
+    return {"pending": STORY_PENDING_MODEL, "rejected": STORY_REJECTED_MODEL}.get(
+        fields.get("moderation_status"), SUCCESS_STORY_MODEL)
+
+
+async def _write_success_story(env, row, record) -> bool:
+    """Save an updated story. False means it changed or there is no free slot."""
+    payload = await encrypt_aes(json.dumps(record), env.ENCRYPTION_KEY)
+    model = _story_row_model(record["fields"])
+    if model == STORY_PENDING_MODEL:
+        # For pending rows updated_at is when they entered review: keep it
+        # while they stay pending, so it gives the queue a stable order.
+        time_sql = "CASE WHEN legacy_model=? THEN updated_at ELSE ? END"
+        time_binds = [STORY_PENDING_MODEL, _story_time()]
+    else:
+        time_sql, time_binds = "datetime('now')", []
+    sql = (f"UPDATE legacy_records SET legacy_model=?, payload=?, updated_at={time_sql}"
+           " WHERE id=? AND payload=?")
+    binds = [model, payload, *time_binds, row.id, row.payload]
+    if model == STORY_PENDING_MODEL:
+        # Entering review needs a free slot. An already pending row keeps its own.
+        sql += (" AND (legacy_model=? OR"
+                " (SELECT COUNT(*) FROM legacy_records WHERE legacy_model=? AND user_id=?) < ?)")
+        binds += [STORY_PENDING_MODEL, STORY_PENDING_MODEL, row.user_id, _STORY_MAX_PENDING]
+    result = await env.DB.prepare(sql).bind(*binds).run()
+    return getattr(getattr(result, "meta", None), "changes", None) != 0
+
+async def _current_role(env, user) -> str:
+    """The account's role now, or "" if it is missing or deleted."""
+    if not user:
+        return ""
+    account = await env.DB.prepare("SELECT role FROM users WHERE id=?").bind(user["id"]).first()
+    if not account or account.role == "deleted":
+        return ""
+    return await decrypt_aes(account.role or "", env.ENCRYPTION_KEY)
+
+
+async def _is_story_moderator(req, env, user) -> bool:
+    if _is_basic_auth_valid(req, env):
+        return True
+    # A token outlives account deletion and demotion, so check the account too.
+    return bool(user and user.get("role") == "admin") and await _current_role(env, user) == "admin"
+
+
+async def api_create_success_story(req, env):
+    """POST /api/success-stories"""
+    user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+    body, bad_resp = await parse_json_object(req)
+    if bad_resp:
+        return bad_resp
+    clean, error = _validate_story(body)
+    if error:
+        return err(error)
+    image, error = _decode_story_image(body)
+    if error:
+        return err(error)
+    if image and not getattr(env, "MY_BUCKET", None):
+        return err("Image upload is not available.", 503)
+
+    image_key = ""
+    write_attempted = False
+    try:
+        if not await _current_role(env, user):
+            return err("Authentication required", 401)
+        story_id = new_id()
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        fields = {
+            "title": clean["title"],
+            "description": clean["description"],
+            "category": clean["category"],
+            "url": clean.get("url", ""),
+            "author": user["id"],
+            "created_at": now,
+            "updated_at": now,
+            "moderation_status": "pending",
+        }
+        if image:
+            image_key = await _put_story_image(env, image)
+            fields["image_key"] = image_key
+        record = {"model": SUCCESS_STORY_MODEL, "pk": story_id, "fields": fields}
+        payload = await encrypt_aes(json.dumps(record), env.ENCRYPTION_KEY)
+        write_attempted = True
+        # One statement, so concurrent requests cannot both take the last slot.
+        result = await env.DB.prepare(
+            "INSERT INTO legacy_records (id, legacy_model, legacy_pk, user_id, payload, created_at, updated_at)"
+            " SELECT ?, ?, ?, ?, ?, datetime('now'), ?"
+            " WHERE (SELECT COUNT(*) FROM legacy_records WHERE legacy_model=? AND user_id=?) < ?"
+        ).bind(
+            story_id, STORY_PENDING_MODEL, story_id, user["id"], payload, _story_time(),
+            STORY_PENDING_MODEL, user["id"], _STORY_MAX_PENDING,
+        ).run()
+        if getattr(getattr(result, "meta", None), "changes", None) == 0:
+            await _delete_story_image(env, image_key)
+            return err("You already have several stories awaiting review", 429)
+    except Exception as exc:
+        # After a write was attempted the row may exist, so keep its image.
+        if not write_attempted:
+            await _delete_story_image(env, image_key)
+        await capture_exception(exc, req, env, f"api_create_success_story image_key={image_key}")
+        return err("Could not save your story. Check your submissions before trying again.", 500)
+    return json_resp({"success": True, "data": {"id": story_id, "status": "pending"}}, 201)
+
+
+async def api_my_success_stories(req, env):
+    """GET /api/success-stories/mine"""
+    user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+    try:
+        if not await _current_role(env, user):
+            return err("Authentication required", 401)
+        stories = await _load_success_stories(env, where=" AND user_id=?", binds=(user["id"],))
+        return ok({"stories": await _success_story_views(env, stories),
+                   "categories": list(SUCCESS_STORY_CATEGORIES)})
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_my_success_stories")
+        return err("Could not load your stories", 500)
+
+
+async def api_change_success_story(req, env, story_id: str):
+    """PATCH or DELETE /api/success-stories/{id} (owner only)."""
+    user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+    if not user:
+        return err("Authentication required", 401)
+    new_key = ""
+    write_attempted = False
+    try:
+        role = await _current_role(env, user)
+        if not role:
+            return err("Authentication required", 401)
+        story = await _find_success_story(env, story_id)
+        if not story:
+            return err("Story not found", 404)
+        row, record, fields = story
+        if not row.user_id or row.user_id != user["id"]:
+            # Do not reveal that an unpublished story exists.
+            if _success_story_is_public(fields):
+                return err("You can only change your own stories", 403)
+            return err("Story not found", 404)
+
+        body, bad_resp = await parse_json_object(req)
+        if bad_resp:
+            return bad_resp
+        # Both edit and delete must be based on the version that is stored now.
+        if str(body.get("updated_at") or "") != str(fields.get("updated_at") or ""):
+            return err("This story changed since you opened it. Copy any new text, reload and try again.", 409)
+
+        old_key = str(fields.get("image_key") or "")
+        was_pending = fields.get("moderation_status") == "pending"
+        if req.method.upper() == "DELETE":
+            result = await env.DB.prepare(
+                "DELETE FROM legacy_records WHERE id=? AND payload=?"
+            ).bind(row.id, row.payload).run()
+            if getattr(getattr(result, "meta", None), "changes", None) == 0:
+                return err("This story changed while you were deleting it. Reload and try again.", 409)
+            await _delete_story_image(env, old_key)
+            return ok(None, "Story deleted")
+
+        clean, error = _validate_story(body, partial=True)
+        if error:
+            return err(error)
+        image, error = _decode_story_image(body)
+        if error:
+            return err(error)
+        remove_image = body.get("remove_image") is True
+        if not clean and not image and not remove_image:
+            return err("Nothing to update")
+        if image and not getattr(env, "MY_BUCKET", None):
+            return err("Image upload is not available.", 503)
+
+        for key in ("title", "description", "category", "url"):
+            if key in clean:
+                fields[key] = clean[key]
+        if "description" in clean and "content" in fields:
+            fields["content"] = clean["description"]
+        if image or remove_image:
+            for key in _STORY_IMAGE_FIELDS + ("image_key",):
+                fields.pop(key, None)
+            if image:
+                new_key = await _put_story_image(env, image)
+                fields["image_key"] = new_key
+        fields["updated_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        # Every edit, including an admin's own, goes back to review.
+        fields["moderation_status"] = "pending"
+        record["fields"] = fields
+        write_attempted = True
+        if not await _write_success_story(env, row, record):
+            await _delete_story_image(env, new_key)
+            current = await _find_success_story(env, story_id)
+            # Only an unchanged story can have been refused for lack of a slot.
+            if current and current[0].payload == row.payload and not was_pending:
+                pending = await _load_success_stories(
+                    env, (STORY_PENDING_MODEL,), " AND user_id=?", (user["id"],))
+                if len(pending) >= _STORY_MAX_PENDING:
+                    return err("You already have several stories awaiting review", 429)
+            return err("This story changed while you were editing. Reload and try again.", 409)
+        if old_key and old_key != fields.get("image_key"):
+            await _delete_story_image(env, old_key)
+        return ok({"id": story_id, "status": fields.get("moderation_status", "published")}, "Story updated")
+    except Exception as exc:
+        # After a write was attempted the row may use the new image, so keep it.
+        if not write_attempted:
+            await _delete_story_image(env, new_key)
+        await capture_exception(exc, req, env, f"api_change_success_story image_key={new_key}")
+        return err("Could not change the story. Reload before trying again.", 500)
+
+
+async def api_moderate_success_stories(req, env, story_id: str = ""):
+    """GET /api/admin/success-stories and PATCH /api/admin/success-stories/{id}."""
+    user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+    try:
+        if not await _is_story_moderator(req, env, user):
+            return err("Moderator access required", 403) if user else err("Authentication required", 401)
+
+        if req.method.upper() == "GET":
+            params = parse_qs(urlparse(req.url).query)
+            after_time = (params.get("after_time") or [""])[0][:40]
+            after_id = (params.get("after_id") or [""])[0][:100]
+            size = 50
+            # Continue after the last row seen, so decisions made in the
+            # meantime cannot shift a pending story past the next page.
+            res = await env.DB.prepare(
+                "SELECT id,legacy_pk,user_id,payload,created_at,updated_at FROM legacy_records"
+                " WHERE legacy_model=? AND (updated_at>? OR (updated_at=? AND id>?))"
+                " ORDER BY updated_at ASC, id ASC LIMIT ?"
+            ).bind(STORY_PENDING_MODEL, after_time, after_time, after_id, size + 1).all()
+            rows = res.results or []
+            next_cursor = None
+            if len(rows) > size:
+                last = rows[size - 1]
+                next_cursor = {"after_time": last.updated_at, "after_id": last.id}
+            stories = await _decrypt_story_rows(env, rows[:size])
+            return ok({"stories": await _success_story_views(env, stories),
+                       "next_cursor": next_cursor})
+    
+        body, bad_resp = await parse_json_object(req)
+        if bad_resp:
+            return bad_resp
+        status = body.get("status")
+        if status not in ("published", "rejected"):
+            return err("status must be 'published' or 'rejected'")
+        story = await _find_success_story(env, story_id)
+        if not story:
+            return err("Story not found", 404)
+        row, record, fields = story
+        # The moderator must be deciding on the version they actually saw.
+        stale = fields.get("updated_at") and body.get("updated_at") != fields["updated_at"]
+        if not stale:
+            now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            fields["moderation_status"] = status
+            fields["updated_at"] = now
+            if status == "published":
+                fields.setdefault("published_at", now)
+            record["fields"] = fields
+        if stale or not await _write_success_story(env, row, record):
+            return err("The story changed. Reload and review it again.", 409)
+        return ok({"id": story_id, "status": status}, f"Story {status}")
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_moderate_success_stories")
+        return err("Moderation failed", 500)
+
+
+async def api_success_story_image(req, env, story_id: str):
+    """GET /api/success-stories/{id}/image"""
+    bucket = getattr(env, "MY_BUCKET", None)
+    try:
+        story = await _find_success_story(env, story_id)
+        if not story or not bucket:
+            return err("Image not found", 404)
+        row, _, fields = story
+        public = _success_story_is_public(fields)
+        if not public:
+            user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
+            owner = bool(user and user["id"] == row.user_id and await _current_role(env, user))
+            if not owner and not await _is_story_moderator(req, env, user):
+                return err("Image not found", 404)
+        key = str(fields.get("image_key") or "")
+        obj = await bucket.get(key) if key else None
+        if not obj:
+            return err("Image not found", 404)
+        mime = next((m for m, e in _STORY_IMAGE_TYPES.items() if key.endswith("." + e)),
+                    "application/octet-stream")
+        return Response(getattr(obj, "body", obj), headers={
+            "Content-Type": mime,
+            "X-Content-Type-Options": "nosniff",
+            # Short public cache so unpublishing takes effect quickly.
+            "Cache-Control": "public, max-age=300" if public else "private, no-store",
+            **_CORS,
+        })
+    except Exception as exc:
+        await capture_exception(exc, req, env, "api_success_story_image")
+        return err("Image unavailable", 500)
+
+    
 # ---------------------------------------------------------------------------
 # Main dispatcher
 # ---------------------------------------------------------------------------
 
 async def _dispatch(request, env):
+    """Route a request to its API handler or page renderer."""
     path   = urlparse(request.url).path
     method = request.method.upper()
     admin_path = _clean_path(getattr(env, "ADMIN_URL", ""))
@@ -10260,6 +16874,20 @@ async def _dispatch(request, env):
 
     if method == "OPTIONS":
         return Response("", status=204, headers=_CORS)
+
+    if method in ("GET", "HEAD") and path == "/sitemap.xml":
+        return await serve_sitemap_xml(request, env)
+
+    if method in ("GET", "HEAD") and path == "/robots.txt":
+        return await serve_robots_txt(request, env)
+    if path == "/api/auth/config" and method == "GET":
+        config = _google_oauth_config(env, request.url)
+        return json_resp({"google": bool(config)
+                          and _google_oauth_origin(config[2]) == _google_oauth_origin(request.url)})
+    if path == "/api/auth/google" and method == "GET":
+        return await api_google_oauth_start(request, env)
+    if path == "/api/auth/google/callback" and method == "GET":
+        return await api_google_oauth_callback(request, env)
 
     language_target = _language_prefixed_target(path)
     if method == "GET" and language_target is not None:
@@ -10275,10 +16903,17 @@ async def _dispatch(request, env):
         return _redirect_to_current_route(request, f"/activity/{m_study_group.group(1)}")
     if method == "GET" and route_path in ("/activity", "/activity.html"):
         activity_query = parse_qs(urlparse(request.url).query)
-        if activity_query.get("slug") or activity_query.get("id"):
-            return await serve_static("/activity-detail.html", env, request)
-    if method == "GET" and re.fullmatch(r"/activity/[^/]+", route_path):
-        return await serve_static("/activity-detail.html", env, request)
+        activity_ref = (activity_query.get("slug") or activity_query.get("id") or [""])[0]
+        if activity_ref:
+            return await _serve_activity_detail(env, request, activity_ref)
+    m_activity_og = re.fullmatch(r"/activity/([^/]+)/og-image\.(svg|png)", route_path)
+    if method in ("GET", "HEAD") and m_activity_og:
+        return await render_activity_og_image(
+            request, env, unquote(m_activity_og.group(1)), fmt=m_activity_og.group(2)
+        )
+    m_activity_page = re.fullmatch(r"/activity/([^/]+)", route_path)
+    if method == "GET" and m_activity_page:
+        return await _serve_activity_detail(env, request, unquote(m_activity_page.group(1)))
     m_blog_detail = re.fullmatch(r"/blog/([^/]+)", route_path)
     if method == "GET" and m_blog_detail:
         return await render_blog_detail(request, env, unquote(m_blog_detail.group(1)))
@@ -10323,7 +16958,7 @@ async def _dispatch(request, env):
         return Response("", status=302, headers={"Location": location, **_CORS})
 
     if path.startswith("/media/") and method == "GET":
-        return await serve_r2_media(path, env)
+        return await serve_r2_media(path, env, request)
 
     m_classroom_transcripts = re.fullmatch(r"/api/classroom/([A-Za-z0-9_:-]+)/transcripts", path)
     if m_classroom_transcripts and method == "GET":
@@ -10366,6 +17001,8 @@ async def _dispatch(request, env):
                 worker_context, request, env, path, method
             )
         if path == "/api/init" and method == "POST":
+            if not _is_basic_auth_valid(request, env):
+                return _unauthorized_basic()
             try:
                 await init_db(env)
                 return ok(None, "Database initialised")
@@ -10414,16 +17051,96 @@ async def _dispatch(request, env):
         m_interest = re.fullmatch(r"/api/activities/([A-Za-z0-9_-]+)/interest", path)
         if m_interest and method == "POST":
             return await api_express_activity_interest(m_interest.group(1), request, env)
+        if m_interest and method == "DELETE":
+            return await api_leave_activity_waitlist(m_interest.group(1), request, env)
+
+        m_waitlist = re.fullmatch(r"/api/activities/([A-Za-z0-9_-]+)/waitlist", path)
+        if m_waitlist and method == "GET":
+            return await api_activity_waitlist(m_waitlist.group(1), request, env)
+
+        m_open = re.fullmatch(r"/api/activities/([A-Za-z0-9_-]+)/open", path)
+        if m_open and method == "POST":
+            return await api_open_activity(m_open.group(1), request, env)
 
         m_act_cal = re.fullmatch(r"/api/activities/([A-Za-z0-9_-]+)/calendar\.ics", path)
         if m_act_cal and method == "GET":
             return await api_activity_calendar_ics(m_act_cal.group(1), request, env)
+
+        m_act_reviews = re.fullmatch(r"/api/activities/([A-Za-z0-9_-]+)/reviews", path)
+        if m_act_reviews:
+            ref = m_act_reviews.group(1)
+            if method == "GET":
+                return await api_list_reviews(ref, request, env)
+            if method == "POST":
+                return await api_create_review(ref, request, env)
+            if method == "PUT":
+                return await api_update_review(ref, request, env)
+            if method == "DELETE":
+                return await api_delete_review(ref, request, env)
+
+        m_act_mats = re.fullmatch(r"/api/activities/([A-Za-z0-9_-]+)/materials", path)
+        if m_act_mats and method == "GET":
+            return await api_list_activity_materials(m_act_mats.group(1), request, env)
+        if m_act_mats and method == "POST":
+            return await api_create_activity_material(m_act_mats.group(1), request, env)
+
+        m_act_mat_item = re.fullmatch(r"/api/activities/([A-Za-z0-9_-]+)/materials/([A-Za-z0-9_-]+)", path)
+        if m_act_mat_item and method == "GET":
+            return await api_get_activity_material(m_act_mat_item.group(1), m_act_mat_item.group(2), request, env)
+        if m_act_mat_item and method == "DELETE":
+            return await api_delete_activity_material(m_act_mat_item.group(1), m_act_mat_item.group(2), request, env)
 
         m_act_quizzes = re.fullmatch(r"/api/activities/([A-Za-z0-9_-]+)/quizzes", path)
         if m_act_quizzes and method == "POST":
             return await api_create_quiz(request, env, m_act_quizzes.group(1))
         if m_act_quizzes and method == "GET":
             return await api_list_activity_quizzes(request, env, m_act_quizzes.group(1))
+
+        m_act_assess = re.fullmatch(r"/api/activities/([A-Za-z0-9_-]+)/assessments", path)
+        if m_act_assess and method == "POST":
+            return await api_create_assessment(request, env, m_act_assess.group(1))
+        if m_act_assess and method == "GET":
+            return await api_list_assessments(request, env, m_act_assess.group(1))
+
+        m_assess_res_item = re.fullmatch(r"/api/assessments/([A-Za-z0-9_-]+)/resources/([A-Za-z0-9_-]+)", path)
+        if m_assess_res_item and method == "GET":
+            return await api_download_assessment_resource(request, env, m_assess_res_item.group(1), m_assess_res_item.group(2))
+        if m_assess_res_item and method == "DELETE":
+            return await api_delete_assessment_resource(request, env, m_assess_res_item.group(1), m_assess_res_item.group(2))
+
+        m_assess_res = re.fullmatch(r"/api/assessments/([A-Za-z0-9_-]+)/resources", path)
+        if m_assess_res and method == "POST":
+            return await api_upload_assessment_resource(request, env, m_assess_res.group(1))
+
+        m_assess = re.fullmatch(r"/api/assessments/([A-Za-z0-9_-]+)", path)
+        if m_assess and method == "GET":
+            return await api_get_assessment(request, env, m_assess.group(1))
+        if m_assess and method == "PATCH":
+            return await api_update_assessment(request, env, m_assess.group(1))
+        if m_assess and method == "DELETE":
+            return await api_delete_assessment(request, env, m_assess.group(1))
+
+        m_act_subs = re.fullmatch(r"/api/activities/([A-Za-z0-9_-]+)/submissions", path)
+        if m_act_subs and method == "GET":
+            return await api_activity_submissions(request, env, m_act_subs.group(1))
+
+        m_act_elig = re.fullmatch(r"/api/activities/([A-Za-z0-9_-]+)/eligibility", path)
+        if m_act_elig and method == "GET":
+            return await api_activity_eligibility(request, env, m_act_elig.group(1))
+
+        m_sub_file = re.fullmatch(r"/api/assessments/([A-Za-z0-9_-]+)/submissions/([A-Za-z0-9_-]+)/file", path)
+        if m_sub_file and method == "GET":
+            return await api_download_submission_file(request, env, m_sub_file.group(1), m_sub_file.group(2))
+
+        m_sub_list = re.fullmatch(r"/api/assessments/([A-Za-z0-9_-]+)/submissions", path)
+        if m_sub_list and method == "POST":
+            return await api_submit_assessment(request, env, m_sub_list.group(1))
+        if m_sub_list and method == "GET":
+            return await api_list_assessment_submissions(request, env, m_sub_list.group(1))
+
+        m_sub_grade = re.fullmatch(r"/api/submissions/([A-Za-z0-9_-]+)/grade", path)
+        if m_sub_grade and method == "PATCH":
+            return await api_grade_submission(request, env, m_sub_grade.group(1))
 
         m = re.fullmatch(r"/api/activities/([A-Za-z0-9_-]+)", path)
         if m and method == "GET":
@@ -10441,11 +17158,27 @@ async def _dispatch(request, env):
         if path == "/api/calendar/user.ics" and method == "GET":
             return await api_user_calendar_ics(request, env)
 
+        if path == "/api/calendar/feed" and method == "GET":
+            return await api_get_calendar_feed(request, env)
+
+        if path == "/api/calendar/feed/reset" and method == "POST":
+            return await api_reset_calendar_feed(request, env)
+
         if path == "/api/profile" and method in ("GET", "PATCH", "DELETE"):
             return await (api_delete_account(request, env) if method == "DELETE" else api_profile(request, env))
 
         if path == "/api/profile/avatar" and method in ("POST", "DELETE"):
             return await (api_upload_avatar(request, env) if method == "POST" else api_remove_avatar(request, env))
+
+        if path == "/api/uploads/presigned-url" and method == "POST":
+            return await api_create_presigned_upload_url(request, env)
+
+        if path == "/api/uploads/complete" and method == "POST":
+            return await api_complete_upload(request, env)
+
+        m_mat_dl = re.fullmatch(r"/api/materials/([A-Za-z0-9_-]+)/download", path)
+        if m_mat_dl and method == "GET":
+            return await api_download_material(m_mat_dl.group(1), request, env)
 
         if path == "/api/profile/password" and method == "POST":
             return await api_change_password(request, env)
@@ -10499,6 +17232,16 @@ async def _dispatch(request, env):
 
         if path == "/api/quizzes" and method == "GET":
             return await api_list_quizzes(request, env)
+        m_quiz_attempts = re.fullmatch(r"/api/quizzes/([A-Za-z0-9_-]+)/attempts", path)
+        if m_quiz_attempts and method == "POST":
+            return await api_create_quiz_attempt(request, env, m_quiz_attempts.group(1))
+        m_quiz_answer = re.fullmatch(
+            r"/api/quiz-attempts/([A-Za-z0-9_-]+)/answers/([A-Za-z0-9_-]+)", path
+        )
+        if m_quiz_answer and method == "PUT":
+            return await api_save_quiz_answer(
+                request, env, m_quiz_answer.group(1), m_quiz_answer.group(2)
+            )
         m_quiz_questions = re.fullmatch(r"/api/quizzes/([A-Za-z0-9_-]+)/questions", path)
         if m_quiz_questions and method == "POST":
             return await api_add_quiz_questions(request, env, m_quiz_questions.group(1))
@@ -10532,6 +17275,22 @@ async def _dispatch(request, env):
 
         if path in ("/api/features", "/api/legacy-features") and method == "GET":
             return await api_features(request, env)
+
+        if path == "/api/success-stories" and method == "POST":
+            return await api_create_success_story(request, env)
+        if path == "/api/success-stories/mine" and method == "GET":
+            return await api_my_success_stories(request, env)
+        m_story_image = re.fullmatch(r"/api/success-stories/([A-Za-z0-9_-]{1,64})/image", path)
+        if m_story_image and method == "GET":
+            return await api_success_story_image(request, env, m_story_image.group(1))
+        m_story = re.fullmatch(r"/api/success-stories/([A-Za-z0-9_-]{1,64})", path)
+        if m_story and method in ("PATCH", "DELETE"):
+            return await api_change_success_story(request, env, m_story.group(1))
+        if path == "/api/admin/success-stories" and method == "GET":
+            return await api_moderate_success_stories(request, env)
+        m_story_mod = re.fullmatch(r"/api/admin/success-stories/([A-Za-z0-9_-]{1,64})", path)
+        if m_story_mod and method == "PATCH":
+            return await api_moderate_success_stories(request, env, m_story_mod.group(1))
 
         if path == "/api/donations/checkout" and method == "POST":
             return await api_create_donation_checkout(request, env)
@@ -10748,14 +17507,16 @@ async def _get_pref_map(env, user_ids: list, pref_col: str) -> Optional[dict]:
     allowed = {"enrollment_notify", "session_notify", "system_notify"}
     if pref_col not in allowed:
         pref_col = "system_notify"
-    placeholders = ",".join(["?"] * len(user_ids))
     try:
-        rows = await env.DB.prepare(
-            f"SELECT user_id, {pref_col} AS enabled FROM notification_preferences"
-            f" WHERE user_id IN ({placeholders})"
-        ).bind(*user_ids).all()
-        return {r.user_id: bool(r.enabled) for r in (rows.results or [])}
-    except Exception:
+        rows = await _d1_select_in(
+            env,
+            f"SELECT user_id, {pref_col} AS enabled FROM notification_preferences WHERE user_id",
+            user_ids,
+        )
+        return {r.user_id: bool(r.enabled) for r in rows}
+    except Exception as exc:
+        if not _is_no_such_table_error(exc):
+            await capture_exception(exc, _env=env, where="_get_pref_map")
         return None
 
 
@@ -10767,6 +17528,58 @@ async def emit_event(env, event: str, payload: dict) -> None:
             await handler(env, payload)
         except Exception as exc:
             print(f"[emit_event ERROR] {event}: {type(exc).__name__}: {exc}")
+
+
+def _waitlist_recipients_query(env, act):
+    return env.DB.prepare(
+        "SELECT u.id,u.name,u.email FROM activity_interest i"
+        " JOIN users u ON u.id=i.user_id"
+        " LEFT JOIN notification_preferences np ON np.user_id=u.id"
+        " WHERE i.activity_id=? AND i.status='interested' AND u.id<>?"
+        " AND COALESCE(np.enrollment_notify,1)=1"
+        " AND NOT EXISTS (SELECT 1 FROM enrollments e"
+        " WHERE e.activity_id=i.activity_id AND e.user_id=i.user_id)"
+    ).bind(act.id, act.host_id)
+
+
+@_event_handler("WAITLIST_OPENED")
+async def _on_waitlist_opened(env, p: dict) -> None:
+    act_id = p["activity_id"]
+    title = p["activity_title"]
+    recipients = p["recipients"]
+    key = p["key"]
+    for row in recipients:
+        await _create_notification(
+            env, row.id, "info", "Class open for enrollment",
+            f"'{title}' is now open. Visit the class to enroll.",
+            related_id=act_id, category="enrollment", skip_pref_check=True,
+        )
+
+    frontend = _frontend_url(env)
+    link = frontend + "/activity/" + quote(p["slug"] or act_id, safe="")
+    enc = env.ENCRYPTION_KEY
+
+    async def invite(row):
+        email = await _waitlist_text(row.email, key, enc)
+        if not email:
+            return False
+        name = await _waitlist_text(row.name, key, enc, "Learner")
+        html = _branded_email_html(
+            frontend, "Class open for enrollment",
+            f"Hi {_html_escape(name)}, {_html_escape(title)} is now open for enrollment.",
+            "View class", link, "You received this invitation because you joined the waiting room.",
+        )
+        return await _send_email(email, "Class open for enrollment", html, env)
+
+    for start in range(0, len(recipients), 10):
+        results = await asyncio.gather(
+            *(invite(row) for row in recipients[start:start + 10]), return_exceptions=True
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                print(f"[WAITLIST_OPENED] Email failed: {type(result).__name__}")
+            elif result is False:
+                print("[WAITLIST_OPENED] Email not sent")
 
 
 @_event_handler("USER_ENROLLED")
@@ -10798,7 +17611,7 @@ async def _on_session_created(env, p: dict) -> None:
         await _create_notification(
             env, uid, "info", f"New Session: {p['session_title']}",
             f"A new session was added to '{p['activity_title']}'.",
-            related_id=p["session_id"], category="session", skip_pref_check=True,
+            related_id=p["session_id"], category="session", skip_pref_check=pref_map is not None,
         )
 
 
@@ -10821,7 +17634,7 @@ async def _on_activity_tags_updated(env, p: dict) -> None:
         await _create_notification(
             env, uid, "info", f"Activity Updated: {p['activity_title']}",
             f"New tags were added to '{p['activity_title']}'.",
-            related_id=p["activity_id"], category="system", skip_pref_check=True,
+            related_id=p["activity_id"], category="system", skip_pref_check=pref_map is not None,
         )
 
 
@@ -10845,8 +17658,10 @@ async def _create_notification(env, user_id: str, type_: str, title: str,
                     col = _NOTIF_PREF_MAP.get(category, "system_notify")
                     if not bool(getattr(pref, col, 1)):
                         return
-            except Exception:
-                pass  # table may not exist yet; default to enabled
+            except Exception as exc:
+                # Default to enabled if preferences are unavailable.
+                if not _is_no_such_table_error(exc):
+                    await capture_exception(exc, _env=env, where="_create_notification.preference_lookup")
 
         enc = env.ENCRYPTION_KEY
         await env.DB.prepare(
@@ -11155,5 +17970,6 @@ async def on_scheduled(event, env, ctx):
         init_sentry(env)
         result = await run_scheduled_reminders(env)
         print(json.dumps({"level": "info", "where": "on_scheduled", "result": result}))
+        await _delete_pending_files(env, 200)
     except Exception as exc:
         await capture_exception(exc, None, env, "on_scheduled")

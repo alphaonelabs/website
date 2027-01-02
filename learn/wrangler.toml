@@ -1,12 +1,12 @@
 name = "learn"
-main = "src/worker.py"
+main = "src/main.py"
 compatibility_date = "2024-09-23"
 compatibility_flags = ["python_workers"]
 
 [assets]
 directory = "./public"
 binding = "ASSETS"
-run_worker_first = ["/api/*", "/media/*", "/admin", "/admin/*", "/admin-*", "/ref/*", "/activity/*", "/blog/*", "/en/*", "/es/*", "/fr/*", "/de/*", "/zh/*", "/*.html", "/", "/activity", "/edit-activity", "/classes-map", "/requests", "/waiting-rooms", "/cart", "/checkout-success", "/dashboard", "/donate", "/feedback", "/forgot-password", "/login", "/notification-preferences", "/notifications", "/profile", "/users", "/public-profile", "/referral-leaderboard", "/reset-password", "/status", "/teach", "/verify-email", "/confirm-password-change", "/virtual-classroom", "/whiteboard", "/calculator", "/contributors", "/gsoc", "/about", "/affiliations", "/terms", "/privacy", "/cookies", "/429", "/500", "/features", "/legacy-features", "/forum", "/blog", "/study-groups", "/quizzes", "/surveys", "/challenges", "/progress", "/grade-links", "/calendar", "/memes", "/success-stories", "/feature-votes", "/messages","/mentors", "/mentorship", "/mentor-admin"]
+run_worker_first = ["/api/*", "/media/*", "/sitemap.xml", "/robots.txt", "/admin", "/admin/*", "/admin-*", "/ref/*", "/activity/*", "/blog/*", "/en/*", "/es/*", "/fr/*", "/de/*", "/zh/*", "/*.html", "/", "/activity", "/edit-activity", "/classes-map", "/requests", "/waiting-rooms", "/cart", "/checkout-success", "/dashboard", "/donate", "/feedback", "/forgot-password", "/login", "/notification-preferences", "/notifications", "/profile", "/users", "/public-profile", "/referral-leaderboard", "/reset-password", "/status", "/teach", "/verify-email", "/confirm-password-change", "/virtual-classroom", "/whiteboard", "/calculator", "/contributors", "/gsoc", "/about", "/affiliations", "/terms", "/privacy", "/cookies", "/429", "/500", "/features", "/legacy-features", "/forum", "/blog", "/study-groups", "/quizzes", "/surveys", "/challenges", "/progress", "/grade-links", "/calendar", "/memes", "/success-stories", "/feature-votes", "/messages","/mentors", "/mentorship", "/mentor-admin", "/assessment", "/assessments", "/grading"]
 html_handling = "auto-trailing-slash"
 not_found_handling = "none"
 
@@ -39,6 +39,10 @@ class_name = "ClassroomDO"
 name = "PRESENCE_DO"
 class_name = "PresenceDO"
 
+[[durable_objects.bindings]]
+name = "RATE_LIMITER_DO"
+class_name = "RateLimiterDO"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["ClassroomDO"]
@@ -46,6 +50,10 @@ new_sqlite_classes = ["ClassroomDO"]
 [[migrations]]
 tag = "v2"
 new_sqlite_classes = ["PresenceDO"]
+
+[[migrations]]
+tag = "v3"
+new_sqlite_classes = ["RateLimiterDO"]
 
 [[r2_buckets]]
 binding = "MY_BUCKET"

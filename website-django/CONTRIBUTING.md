@@ -1,5 +1,8 @@
 # Contributing to Alpha One Labs Education Platform
 
+> [!IMPORTANT]
+> **The Django site is retired and no longer accepts pull requests.** This folder is kept only for reference, and PRs that change it will be closed. To contribute, please work on our live platform in [`learn/`](../learn) and start with the [contributing guide](../CONTRIBUTING.md).
+
 First off, thank you for considering contributing to Alpha One Labs! It's people like you that make Alpha One Labs such a great tool for education.
 
 This document provides guidelines and steps for contributing. Following these guidelines helps communicate that you respect the time of the developers managing and developing this open source project. In return, they should reciprocate that respect in addressing your issue, assessing changes, and helping you finalize your pull requests.

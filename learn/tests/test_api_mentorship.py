@@ -1,6 +1,9 @@
 import base64
+import hashlib
+import hmac
 import json
 import sqlite3
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -51,7 +54,8 @@ class SqliteD1:
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(BASE_SCHEMA)
         for name in ("0017_mentorship.sql", "0018_mentorship_cleanup.sql",
-                     "0019_mentor_pricing.sql"):
+                     "0019_mentor_pricing.sql", "0020_mentorship_payments.sql", "0020_mentorship_progress.sql",
+                     "0021_mentorship_feedback.sql", "0022_mentorship_date_slots.sql"):
             self.db.executescript((ROOT / "migrations" / name).read_text(encoding="utf-8"))
     def prepare(self, sql):
         return Stmt(self.db, sql)
@@ -451,3 +455,359 @@ async def test_accept_fails_if_start_passes_before_write(env, monkeypatch):
     status = env.DB.db.execute(
         "SELECT status FROM mentorship_bookings WHERE id=?", (bid,)).fetchone()[0]
     assert status == "pending"
+
+
+class FakeStripe:
+    """Keeps checkouts and refunds in memory behind the worker's two Stripe helpers."""
+
+    def __init__(self, monkeypatch):
+        self.sessions, self.refunds, self.refund_error = {}, [], None
+        monkeypatch.setattr(worker, "_stripe_form_request", self.post)
+        monkeypatch.setattr(worker, "_stripe_get_request", self.get)
+
+    async def post(self, _env, path, fields):
+        if path == "/refunds":
+            if self.refund_error:
+                raise RuntimeError(self.refund_error)
+            self.refunds.append(fields["payment_intent"])
+            return {"id": "re_1"}
+        if path.endswith("/expire"):
+            session = self.sessions[path.split("/")[-2]]
+            if session["status"] != "open":
+                raise RuntimeError("Only open sessions can be expired")
+            session["status"] = "expired"
+            return session
+        sid = f"cs_test_{len(self.sessions) + 1}"
+        self.sessions[sid] = {
+            "id": sid, "url": "https://stripe.test/" + sid, "status": "open", "payment_status": "unpaid",
+            "payment_intent": None, "amount": fields["line_items[0][price_data][unit_amount]"],
+            "metadata": {"kind": fields["metadata[kind]"], "booking_id": fields["metadata[booking_id]"]}}
+        return self.sessions[sid]
+
+    async def get(self, _env, path):
+        return dict(self.sessions[path.split("/")[-1]])
+
+    def pay(self, sid="cs_test_1"):
+        self.sessions[sid].update(status="complete", payment_status="paid", payment_intent="pi_" + sid)
+
+
+@pytest.fixture
+def stripe(monkeypatch):
+    return FakeStripe(monkeypatch)
+
+
+async def paid_booking(env, accept=True):
+    start = (await make_mentor(env))[0]
+    await call(env, "PUT", "/api/mentors/me", "mentor", EDIT)
+    bid = (await book(env, "amy", start))[1]["data"]["id"]
+    if accept:
+        await action(env, bid, "accept", "mentor")
+    return bid
+
+
+async def seen(env, bid, uid="amy"):
+    return (await call(env, "GET", f"{BOOKINGS}/{bid}", uid))[1]["data"]
+
+
+async def webhook(env, session):
+    payload = json.dumps({"type": "checkout.session.completed", "data": {"object": session}})
+    stamp = str(int(time.time()))
+    env.STRIPE_WEBHOOK_SECRET = "whsec_test"
+    signature = hmac.new(b"whsec_test", f"{stamp}.{payload}".encode(), hashlib.sha256).hexdigest()
+    req = MockRequest(method="POST", url="http://localhost/api/stripe/webhook", body=payload,
+                      headers={"Stripe-Signature": f"t={stamp},v1={signature}"})
+    return (await worker._dispatch(req, env)).status
+
+
+async def test_learner_pays_after_acceptance_and_gets_the_link(env, stripe):
+    bid = await paid_booking(env, accept=False)
+    assert await action(env, bid, "pay", "amy") == 409  # not accepted yet
+    await action(env, bid, "accept", "mentor")
+    await action(env, bid, "session", "mentor", {"meeting_link": "https://meet.example.com/a"})
+    assert (await seen(env, bid))["meeting_link"] == ""
+    assert (await seen(env, bid, "mentor"))["meeting_link"] == "https://meet.example.com/a"
+    assert await action(env, bid, "pay", "mentor") == 403
+    _, first = await call(env, "POST", f"{BOOKINGS}/{bid}/pay", "amy")
+    _, again = await call(env, "POST", f"{BOOKINGS}/{bid}/pay", "amy")
+    assert first["data"] == again["data"] == {"checkout_url": "https://stripe.test/cs_test_1"}
+    assert stripe.sessions["cs_test_1"]["amount"] == 2500
+    await action(env, bid, "verify", "amy")
+    assert (await seen(env, bid))["payment_status"] == "unpaid"  # opening the page is not paying
+    stripe.pay()
+    assert await action(env, bid, "verify", "amy") == 200
+    after = await seen(env, bid)
+    assert (after["payment_status"], after["meeting_link"]) == ("paid", "https://meet.example.com/a")
+    assert await action(env, bid, "pay", "amy") == 409
+
+
+async def test_webhook_records_payment_once(env, stripe):
+    bid = await paid_booking(env)
+    await action(env, bid, "pay", "amy")
+    stripe.pay()
+    before = notices(env, "mentor")
+    assert [await webhook(env, stripe.sessions["cs_test_1"]) for _ in range(2)] == [200, 200]
+    assert (await seen(env, bid))["payment_status"] == "paid"
+    assert notices(env, "mentor") == before + 1
+
+
+async def test_expired_checkout_is_replaced(env, stripe):
+    bid = await paid_booking(env)
+    await action(env, bid, "pay", "amy")
+    stripe.sessions["cs_test_1"]["status"] = "expired"
+    _, res = await call(env, "POST", f"{BOOKINGS}/{bid}/pay", "amy")
+    assert res["data"]["checkout_url"].endswith("cs_test_2")
+
+
+@pytest.mark.parametrize("who", ["mentor", "amy"])
+async def test_cancelling_refunds_a_paid_booking(env, stripe, who):
+    bid = await paid_booking(env)
+    await action(env, bid, "pay", "amy")
+    stripe.pay()
+    await action(env, bid, "verify", "amy")
+    assert await action(env, bid, "cancel", who) == 200
+    assert stripe.refunds == ["pi_cs_test_1"]
+    assert (await seen(env, bid))["payment_status"] == "refunded"
+
+
+async def test_failed_refund_can_be_retried(env, stripe):
+    bid = await paid_booking(env)
+    await action(env, bid, "pay", "amy")
+    stripe.pay()
+    await action(env, bid, "verify", "amy")
+    stripe.refund_error = "Insufficient funds"
+    assert await action(env, bid, "cancel", "amy") == 502
+    now = await seen(env, bid)
+    assert (now["status"], now["payment_status"]) == ("cancelled", "paid")
+    stripe.refund_error = "Charge ch_1 has already been refunded."
+    assert await action(env, bid, "refund", "amy") == 200
+    assert (await seen(env, bid))["payment_status"] == "refunded"
+    assert await action(env, bid, "refund", "amy") == 409
+
+
+async def test_cancelling_closes_an_open_checkout(env, stripe):
+    bid = await paid_booking(env)
+    await action(env, bid, "pay", "amy")
+    assert await action(env, bid, "cancel", "mentor") == 200
+    assert stripe.sessions["cs_test_1"]["status"] == "expired"
+    assert stripe.refunds == []
+
+
+async def test_payment_that_lands_during_cancellation_is_refunded(env, stripe):
+    bid = await paid_booking(env)
+    await action(env, bid, "pay", "amy")
+    stripe.pay()  # paid, but not recorded yet
+    assert await action(env, bid, "cancel", "mentor") == 200
+    assert stripe.refunds == ["pi_cs_test_1"]
+    assert await webhook(env, stripe.sessions["cs_test_1"]) == 200
+    assert stripe.refunds == ["pi_cs_test_1"]
+
+
+async def test_unpaid_session_cannot_be_completed(env, stripe):
+    bid = await paid_booking(env)
+    env.DB.db.execute("UPDATE mentorship_bookings SET start_ts=1, end_ts=3601")
+    assert await action(env, bid, "complete", "mentor") == 409
+    assert await action(env, bid, "pay", "amy") == 409
+    assert (await seen(env, bid))["status"] == "expired"
+
+
+async def test_account_deletion_refunds_upcoming_sessions_only(env, stripe):
+    bid = await paid_booking(env)
+    await action(env, bid, "pay", "amy")
+    stripe.pay()
+    await action(env, bid, "verify", "amy")
+    env.DB.db.execute("INSERT INTO mentorship_bookings (id,mentor_id,learner_id,start_ts,end_ts,topic,objectives,"
+                      "status,price_cents,payment_status,payment_intent)"
+                      " VALUES ('past','mentor','amy',1,3601,'','','confirmed',2500,'paid','pi_past')")
+    await worker.mentorship.release(worker, None, env, "mentor")
+    assert stripe.refunds == ["pi_cs_test_1"]
+    assert dict(env.DB.db.execute("SELECT id,status FROM mentorship_bookings")) == {bid: "cancelled", "past": "completed"}
+
+
+async def test_free_and_earlier_bookings_need_no_payment(env):
+    start = (await make_mentor(env))[0]
+    bid = (await book(env, "amy", start))[1]["data"]["id"]
+    await action(env, bid, "accept", "mentor")
+    assert (await seen(env, bid))["payment_status"] == "none"
+    assert await action(env, bid, "pay", "amy") == 409
+
+
+async def test_price_below_stripe_minimum_is_refused(env):
+    await make_mentor(env)
+    assert (await call(env, "PUT", "/api/mentors/me", "mentor", {**EDIT, "price_cents": 49}))[0] == 400
+
+
+async def test_goals_progress_ownership_and_deletion(env):
+    start = (await make_mentor(env))[0]
+    goals = "/api/mentorship/goals"
+    new = {"learner_id": "amy", "title": "Learn SQL"}
+    assert (await call(env, "POST", goals, "mentor", new))[0] == 403
+    bid = (await book(env, "amy", start))[1]["data"]["id"]
+    await action(env, bid, "accept", "mentor")
+    gid = (await call(env, "POST", goals, "mentor", new))[1]["data"]["id"]
+    step = (await call(env, "POST", f"{goals}/{gid}/milestones", "mentor",
+                       {"title": "Joins"}))[1]["data"]["id"]
+    one_step = f"/api/mentorship/milestones/{step}"
+    assert (await call(env, "PATCH", one_step, "amy", {"title": "x"}))[0] == 403
+    assert (await call(env, "PATCH", one_step, "ben", {"status": "completed"}))[0] == 404
+    assert (await call(env, "PATCH", one_step, "amy", {"status": "completed"}))[0] == 200
+    assert (await call(env, "GET", goals, "amy"))[1]["data"][0]["percent"] == 100
+    env.DB.db.execute("UPDATE users SET password_hash='deleted:x' WHERE id='amy'")
+    assert env.DB.db.execute("SELECT COUNT(*) FROM mentorship_milestones").fetchone()[0] == 0
+
+
+async def test_verification_is_admin_only(env):
+    await make_mentor(env)
+    path = "/api/admin/mentors/mentor/verification"
+    body = {"status": "verified"}
+    assert (await call(env, "POST", path, "mentor", body))[0] == 401
+    assert (await call(env, "POST", path, body=body, admin=True))[0] == 200
+    seen = (await call(env, "GET", "/api/mentors/mentor"))[1]["data"]
+    assert (seen["verification"], seen["completed_sessions"]) == ("verified", 0)
+
+
+async def test_dashboard_summary(env):
+    await finished_booking(env)
+
+    data = (
+        await call(env, "GET", "/api/mentorship/summary/learner", "amy")
+    )[1]["data"]
+
+    assert data["counts"] == {"completed": 1}
+    assert data["people"][0]["completed"] == 1
+
+    other = (
+        await call(env, "GET", "/api/mentorship/summary/mentor", "ben")
+    )[1]["data"]
+
+    assert other["people"] == []
+
+async def test_calendar_slot_with_custom_length(env):
+    import datetime as dt
+
+    await make_mentor(env)
+    day = (dt.date.today() + dt.timedelta(days=30)).isoformat()
+    body = {
+        "role": "mentor",
+        "day": day,
+        "tz": "UTC",
+        "slots": [{"start_min": 600, "minutes": 45}],
+    }
+
+    path = "/api/mentorship/slots"
+    bad = {**body, "slots": [{"start_min": 600, "minutes": 0}]}
+
+    assert (await call(env, "PUT", path, "mentor", bad))[0] == 400
+    assert (await call(env, "PUT", path, "mentor", body))[0] == 200
+
+    start = (await call(env, "GET", path + "?role=mentor", "mentor"))[1]["data"][0]["start_ts"]
+
+    assert (await book(env, "amy", start))[0] == 200
+
+    row = env.DB.db.execute(
+        "SELECT end_ts-start_ts FROM mentorship_bookings"
+    ).fetchone()
+
+    assert row[0] == 2700
+
+
+async def test_booking_is_refused_when_the_length_changed(env):
+    start = (await make_mentor(env))[0]
+    body = {"mentor_id": "mentor", "start_ts": start, "topic": "t", "objectives": "o"}
+    assert (await call(env, "POST", BOOKINGS, "amy", {**body, "end_ts": start + 60}))[0] == 409
+    assert count(env, "mentorship_bookings") == 0
+    slots = (await call(env, "GET", "/api/mentors/mentor/slots"))[1]["data"]
+    end = next(s["end_ts"] for s in slots if s["start_ts"] == start)
+    assert (await call(env, "POST", BOOKINGS, "amy", {**body, "end_ts": end}))[0] == 200
+
+
+async def test_feedback_permissions(env):
+    start = (await make_mentor(env))[0]
+    bid = (await book(env, "amy", start))[1]["data"]["id"]
+    path = f"{BOOKINGS}/{bid}/feedback"
+    good = {"rating": 4, "comment": "Good"}
+    assert (await call(env, "POST", path, "mentor", good))[0] == 409
+    await action(env, bid, "accept", "mentor")
+    env.DB.db.execute("UPDATE mentorship_bookings SET start_ts=1, end_ts=3601")
+    await action(env, bid, "complete", "mentor")
+    assert (await call(env, "POST", path, "mentor", good))[0] == 200
+    for method in ("POST", "PUT", "DELETE"):
+        assert (await call(env, method, path, "ben", good))[0] == 404
+    for method in ("PUT", "DELETE"):
+        assert (await call(env, method, path, "amy", good))[0] == 403
+    seen = (await call(env, "GET", "/api/mentorship/feedback", "amy"))[1]["data"]
+    assert seen[0]["feedback"]["comment"] == "Good"
+    public = (await call(env, "GET", "/api/mentors/mentor/reviews"))[1]["data"]
+    assert public["reviews"] == []
+    env.DB.db.execute("UPDATE users SET password_hash='deleted:x' WHERE id='mentor'")
+    row = env.DB.db.execute("SELECT comment FROM mentorship_learner_feedback").fetchone()
+    assert row[0] == ""
+
+
+async def test_cross_site_admin_post_is_blocked(env):
+    await call(env, "POST", "/api/mentors/apply", "mentor", APPLICATION)
+    req = MockRequest(
+        method="POST", url="http://localhost/api/admin/mentors/mentor/approve",
+        headers={"Authorization": "Basic " + base64.b64encode(b"admin:pw").decode(),
+                 "Sec-Fetch-Site": "cross-site"})
+    assert (await worker._dispatch(req, env)).status == 403
+
+
+async def test_nonexistent_local_time_is_rejected(env, monkeypatch):
+    import mentorship_slots
+    await make_mentor(env)
+    monkeypatch.setattr(mentorship_slots, "time",
+                        SimpleNamespace(time=lambda: 1798761600))  # 1 Jan 2027
+    body = {"role": "mentor", "day": "2027-03-14", "tz": "America/New_York",
+            "slots": [{"start_min": 150, "minutes": 30}]}
+    assert (await call(env, "PUT", "/api/mentorship/slots", "mentor", body))[0] == 400
+
+def test_origin_fallback_compares_scheme():
+    import mentorship
+
+    def req(origin):
+        return SimpleNamespace(url="https://example.com/x", headers={"Origin": origin})
+
+    assert mentorship.cross_site(req("http://example.com"))
+    assert mentorship.cross_site(req("https://other.com"))
+    assert not mentorship.cross_site(req("https://example.com"))
+
+
+async def test_review_edit_and_delete_permissions(env):
+    start = (await make_mentor(env))[0]
+    bid = (await book(env, "amy", start))[1]["data"]["id"]
+    base = f"{BOOKINGS}/{bid}"
+    good = {"rating": 4, "comment": "Good"}
+    assert (await call(env, "PUT", f"{base}/review", "amy", good))[0] == 409
+    await action(env, bid, "accept", "mentor")
+    env.DB.db.execute("UPDATE mentorship_bookings SET start_ts=1, end_ts=3601")
+    await action(env, bid, "complete", "mentor")
+    assert (await call(env, "POST", f"{base}/review", "amy", good))[0] == 200
+    assert (await call(env, "POST", f"{base}/feedback", "mentor", good))[0] == 200
+    for method in ("PUT", "DELETE"):
+        assert (await call(env, method, f"{base}/review", "ben", good))[0] == 404
+        assert (await call(env, method, f"{base}/review", "mentor", good))[0] == 403
+    changed = {"rating": 2, "comment": "Changed"}
+    assert (await call(env, "PUT", f"{base}/review", "amy", changed))[0] == 200
+    review = (await call(env, "GET", "/api/mentors/mentor/reviews"))[1]["data"]["reviews"][0]
+    assert (review["rating"], review["review"], review["edited"]) == (2, "Changed", True)
+    assert (await call(env, "PUT", f"{base}/review", "amy", {"rating": 3, "comment": ""}))[0] == 200
+    assert (await call(env, "PUT", f"{base}/feedback", "mentor", {"rating": 3, "comment": ""}))[0] == 400
+    assert (await call(env, "DELETE", f"{base}/review", "amy"))[0] == 200
+    assert (await call(env, "DELETE", f"{base}/review", "amy"))[0] == 404
+    env.DB.db.execute("UPDATE users SET password_hash='deleted:x' WHERE id='amy'")
+    assert env.DB.db.execute(
+        "SELECT COUNT(*) FROM mentorship_learner_feedback").fetchone()[0] == 0
+
+async def test_booking_fails_if_start_passes_before_insert(env, monkeypatch):
+    import mentorship
+    await make_mentor(env)
+
+    async def stale_offer(*args):
+        return {1000: 60}  # already in the past for the database clock
+
+    monkeypatch.setattr(mentorship, "offered", stale_offer)
+    monkeypatch.setattr(mentorship, "time", SimpleNamespace(time=lambda: 0))
+    status, res = await book(env, "amy", 1000)
+    assert status == 409
+    assert res["error"] == "That time is no longer available. Reload and try again."
+    assert count(env, "mentorship_bookings") == 0

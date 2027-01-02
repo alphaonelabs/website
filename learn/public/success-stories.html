@@ -21,17 +21,51 @@
           <a href="/calendar" class="flex items-center py-2 px-3 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg"><i class="fa-solid fa-calendar-days text-teal-500 mr-2"></i>Calendar</a>
         </nav>
       </aside>
-      <section class="flex-1 bg-white dark:bg-black p-4 lg:p-6" data-records-page data-server-rendered="true" data-auth-required="false" data-group="community" data-models="web.SuccessStory" data-title="Success Stories" data-noun="stories">
+            <section class="flex-1 min-w-0 bg-white dark:bg-black p-4 lg:p-6" data-records-page data-server-rendered="true" data-auth-required="false" data-group="community" data-models="web.SuccessStory" data-title="Success Stories" data-noun="stories">
         <div class="flex flex-wrap justify-between items-start gap-4 mb-6">
           <div>
             <p class="text-sm uppercase tracking-wide text-teal-600 dark:text-teal-300 font-bold">Community wins</p>
             <h2 class="text-3xl font-bold mt-1 text-gray-900 dark:text-gray-100">Success Stories</h2>
             <p class="text-gray-600 dark:text-gray-400 mt-2 max-w-3xl">Read success stories from learners and teachers.</p>
           </div>
-          <div class="rounded-lg bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 px-4 py-3 text-sm text-gray-600 dark:text-gray-300">
-            <span id="records-count" class="text-2xl font-black text-teal-600 dark:text-teal-300">{% records_count models="web.SuccessStory" auth_required="false" %}  stories
+          <div class="flex flex-wrap items-center gap-3">
+            <button type="button" id="story-add" class="hidden rounded-lg bg-teal-600 hover:bg-teal-700 text-white font-semibold px-4 py-3">Add Success Story</button>
+            <div class="rounded-lg bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 px-4 py-3 text-sm text-gray-600 dark:text-gray-300">
+              <span id="records-count" class="text-2xl font-black text-teal-600 dark:text-teal-300">{% records_count models="web.SuccessStory" auth_required="false" %}</span> stories
+            </div>
           </div>
         </div>
+
+        <div id="story-message" role="status" aria-live="polite" class="hidden mb-4 rounded-lg p-4 text-sm"></div>
+
+        <form id="story-form" class="hidden mb-6 space-y-4 rounded-2xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-4 lg:p-6 text-gray-900 dark:text-gray-100">
+          <h3 id="story-form-title" class="text-xl font-bold">Add Success Story</h3>
+          <label class="block text-sm font-medium">Story title
+            <input name="title" required maxlength="120" class="mt-1 w-full rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-900 p-2">
+          </label>
+          <label class="block text-sm font-medium">Story description
+            <textarea name="description" required maxlength="5000" rows="6" class="mt-1 w-full rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-900 p-2"></textarea>
+          </label>
+          <label class="block text-sm font-medium">Achievement category
+            <select name="category" required class="mt-1 w-full rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-900 p-2"></select>
+          </label>
+          <label class="block text-sm font-medium">Project or certificate URL (optional)
+            <input name="url" type="url" maxlength="500" placeholder="https://" class="mt-1 w-full rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-900 p-2">
+          </label>
+          <label class="block text-sm font-medium">Cover image (optional, JPG, PNG or WebP, up to 2 MB)
+            <input name="image_file" type="file" accept="image/jpeg,image/png,image/webp" class="mt-1 block w-full text-sm">
+          </label>
+          <label id="story-remove-row" class="hidden text-sm"><input name="remove_image" type="checkbox" class="mr-2">Remove the current image</label>
+          <p class="text-sm text-gray-500 dark:text-gray-400">Stories are reviewed before they appear publicly.</p>
+          <div class="flex gap-3">
+            <button type="submit" id="story-submit" class="rounded-lg bg-teal-600 hover:bg-teal-700 text-white font-semibold px-4 py-2 disabled:opacity-50">Submit</button>
+            <button type="button" id="story-cancel" class="rounded-lg border border-gray-300 dark:border-gray-600 px-4 py-2">Cancel</button>
+          </div>
+        </form>
+
+        <div id="story-mine" class="hidden mb-6 space-y-3"></div>
+        <div id="story-moderation" class="hidden mb-6 space-y-3"></div>
+
         <div id="records-status" class="hidden mb-4"></div>
         <div id="records-list" class="space-y-4">
           {% records_list models="web.SuccessStory" noun="stories" auth_required="false" %}
@@ -40,4 +74,5 @@
     </div>
   </main>
 <script src="/js/current-records.js" defer></script>
+<script src="/js/success-stories.js?v=5" defer></script>
 {% endblock %}

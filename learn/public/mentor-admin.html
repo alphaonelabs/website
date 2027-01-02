@@ -1,27 +1,94 @@
+
 {% extends "base.html" %}
 {% block title %}Mentor applications{% endblock %}
 {% block content %}
 {% include "partials/mentorship-js.html" %}
-<main class="mw"><h1>Mentor applications</h1><nav class="tabs"><a class="tab" href="?status=pending" data-status="pending">Pending</a><a class="tab" href="?status=approved" data-status="approved">Approved</a><a class="tab" href="?status=rejected" data-status="rejected">Rejected</a></nav><p id="msg" role="status"></p><div id="list" class="grid-cards">Loading…</div></main>
+
+<main class="mw">
+  <h1>Mentor applications</h1>
+
+  <nav class="tabs">
+    <a class="tab" href="?status=pending" data-status="pending">Pending</a>
+    <a class="tab" href="?status=approved" data-status="approved">Approved</a>
+    <a class="tab" href="?status=rejected" data-status="rejected">Rejected</a>
+  </nav>
+
+  <p id="msg" role="status"></p>
+  <div id="list" class="grid-cards">Loading…</div>
+</main>
+
 <script>
 const asked = new URLSearchParams(location.search).get('status');
 const status = ['approved', 'rejected'].includes(asked) ? asked : 'pending';
-document.querySelector(`[data-status="${status}"]`).setAttribute('aria-current', 'page');
+
+document.querySelector(`[data-status="${status}"]`)
+  .setAttribute('aria-current', 'page');
+
 async function load() {
   const items = await api('/api/admin/mentors?status=' + status);
-  $('list').innerHTML = items.map(m => `<article class="mc">${who(m, badge(m.status))}<p>${h(m.bio)}</p>
-    <p>${h(m.expertise)} · ${h(m.skills)} · ${h(m.years)} years</p><p>${h(m.links.join(' '))}</p>
-    ${status === 'pending' ? `<div><button class="mb" data-id="${h(m.id)}" data-action="approve">Approve</button>
-    <button class="mb alt" data-id="${h(m.id)}" data-action="reject">Reject</button></div>` : ''}</article>`).join('')
-    || empty(`No ${status} applications.`);
+
+  $('list').innerHTML = items.map(m => `
+    <article class="mc">
+      ${who(m, badge(m.status))}
+
+      <p>${h(m.bio)}</p>
+      <p>${h(m.expertise)} · ${h(m.skills)} · ${h(m.years)} years</p>
+      <p>${h((m.links || []).join(' '))}</p>
+
+      ${status === 'pending' ? `
+        <div>
+          <button class="mb"
+            data-id="${h(m.id)}"
+            data-action="approve">
+            Approve
+          </button>
+
+          <button class="mb alt"
+            data-id="${h(m.id)}"
+            data-action="reject">
+            Reject
+          </button>
+        </div>
+      ` : ''}
+
+      ${status === 'approved' ? `
+        <p>Verification: ${badge(m.verification)}</p>
+        <div>
+          ${
+            ['pending', 'verified', 'rejected']
+              .filter(v => v !== m.verification)
+              .map(v => `
+                <button class="mb alt"
+                  data-id="${h(m.id)}"
+                  data-action="verification"
+                  data-value="${v}">
+                  Mark ${v}
+                </button>
+              `).join('')
+          }
+        </div>
+      ` : ''}
+    </article>
+  `).join('') || empty(`No ${status} applications.`);
 }
+
 $('list').onclick = e => {
   const b = e.target.closest('button[data-action]');
+
   if (b) guard(b, async () => {
-    await api(`/api/admin/mentors/${b.dataset.id}/${b.dataset.action}`, 'POST');
+    await api(
+      `/api/admin/mentors/${b.dataset.id}/${b.dataset.action}`,
+      'POST',
+      b.dataset.value
+        ? {status: b.dataset.value}
+        : undefined
+    );
+
     await load();
   });
 };
+
 guard(null, load);
 </script>
+
 {% endblock %}
