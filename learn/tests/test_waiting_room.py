@@ -236,7 +236,7 @@ async def test_open_retries_after_preparation_failure(env, monkeypatch, failure)
         if failure == "query":
             patch.setattr(Statement, "all", fail)
         else:
-            patch.setattr(worker, "_import_aes_key", fail)
+            patch.setattr(worker, "_get_aes_crypto_key", fail)
         await request(env, "POST", "web/open", status=503)
     assert env.DB.execute("SELECT status FROM activities").fetchone()[0] == "waitlist"
     assert not notified(env) and not env.sent

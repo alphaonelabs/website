@@ -218,8 +218,8 @@ class TestApiLogin:
         env.AUTH_RATE_LIMIT_MAX_ATTEMPTS = 2
         return env
 
-    def _make_user_row(self, username="alice", password="Secret123!", role="member", name="Alice"):
-        pw_hash = worker.hash_password(password, username)
+    async def _make_user_row(self, username="alice", password="Secret123!", role="member", name="Alice"):
+        pw_hash = await worker.make_password_hash(password, username)
         return MockRow(
             id="uid-alice",
             password_hash=pw_hash,
@@ -246,13 +246,13 @@ class TestApiLogin:
         assert r.status == 401
 
     async def test_wrong_password_returns_401(self):
-        row = self._make_user_row()
+        row = await self._make_user_row()
         env = make_env(db=MockDB([make_stmt(first=row)]))
         r = await worker.api_login(self._req({"username": "alice", "password": "wrongpassword"}), env)
         assert r.status == 401
 
     async def test_successful_login(self):
-        row = self._make_user_row()
+        row = await self._make_user_row()
         env = make_env(db=MockDB([make_stmt(first=row)]))
         r = await worker.api_login(
             self._req({"username": "alice", "password": "Secret123!"}), env
@@ -265,7 +265,7 @@ class TestApiLogin:
         assert data["data"]["user"]["role"] == "member"
 
     async def test_login_token_is_verifiable(self):
-        row = self._make_user_row()
+        row = await self._make_user_row()
         env = make_env(db=MockDB([make_stmt(first=row)]))
         r = await worker.api_login(
             self._req({"username": "alice", "password": "Secret123!"}), env
@@ -276,7 +276,7 @@ class TestApiLogin:
 
     async def test_legacy_hash_is_upgraded_on_login(self, capsys):
         legacy = _legacy_hash("password123", "alice")
-        row = self._make_user_row()
+        row = await self._make_user_row()
         row.password_hash = legacy
         db = _RecordingDB([make_stmt(first=row)])
         env = make_env(db=db)
@@ -290,12 +290,12 @@ class TestApiLogin:
         assert user_id == "uid-alice"
         assert old_hash == legacy
         assert new_hash.startswith("pbkdf2_sha256$")
-        assert worker.verify_password("password123", new_hash, "alice") is True
+        assert await worker.check_password("password123", new_hash, "alice") is True
         out = capsys.readouterr().out
         assert "password123" not in out and legacy not in out and new_hash not in out
 
     async def test_new_hash_is_not_rewritten_on_login(self):
-        db = _RecordingDB([make_stmt(first=self._make_user_row())])
+        db = _RecordingDB([make_stmt(first=await self._make_user_row())])
         r = await worker.api_login(self._req({"username": "alice", "password": "Secret123!"}), make_env(db=db))
         assert r.status == 200
         assert db.updates() == []
@@ -303,7 +303,7 @@ class TestApiLogin:
     async def test_django_hash_login_works_and_is_not_rewritten(self):
         salt = "djangosalt"
         dk = hashlib.pbkdf2_hmac("sha256", b"password123", salt.encode("utf-8"), 1000)
-        row = self._make_user_row()
+        row = await self._make_user_row()
         row.password_hash = f"pbkdf2_sha256$1000${salt}${base64.b64encode(dk).decode('ascii')}"
         db = _RecordingDB([make_stmt(first=row)])
         r = await worker.api_login(self._req({"username": "alice", "password": "password123"}), make_env(db=db))
@@ -311,7 +311,7 @@ class TestApiLogin:
         assert db.updates() == []
 
     async def test_legacy_hash_wrong_password_is_not_upgraded(self):
-        row = self._make_user_row()
+        row = await self._make_user_row()
         row.password_hash = _legacy_hash("password123", "alice")
         db = _RecordingDB([make_stmt(first=row)])
         r = await worker.api_login(self._req({"username": "alice", "password": "wrongpassword"}), make_env(db=db))
@@ -319,7 +319,7 @@ class TestApiLogin:
         assert db.updates() == []
 
     async def test_legacy_hash_unverified_email_is_not_upgraded(self):
-        row = self._make_user_row()
+        row = await self._make_user_row()
         row.password_hash = _legacy_hash("password123", "alice")
         row.email_verified = 0
         db = _RecordingDB([make_stmt(first=row)])
@@ -329,7 +329,7 @@ class TestApiLogin:
 
     async def test_failed_upgrade_does_not_break_login(self, capsys):
         legacy = _legacy_hash("password123", "alice")
-        row = self._make_user_row()
+        row = await self._make_user_row()
         row.password_hash = legacy
         failing_update = make_stmt()
         failing_update.bind.return_value.run = AsyncMock(side_effect=Exception("db down"))
@@ -353,7 +353,7 @@ class TestApiLogin:
         assert r.status == 400
 
     async def test_login_is_rate_limited_per_ip(self):
-        row = self._make_user_row()
+        row = await self._make_user_row()
         env = self._rate_limited_env()
         env.DB = MockDB([
             make_stmt(first=row),
@@ -382,7 +382,7 @@ class TestApiLogin:
         assert _parse(third).get("error") == "Too many requests"
 
     async def test_login_rate_limit_resets_after_window(self, monkeypatch):
-        row = self._make_user_row()
+        row = await self._make_user_row()
         env = self._rate_limited_env()
         # Each successful login issues two DB reads: the user row lookup and
         # the user_profiles avatar_url lookup. Four logins in this test = 8 stmts.
@@ -430,7 +430,7 @@ class TestApiChangePassword:
         row = MockRow(
             username=_enc(username),
             email=_enc("alice@example.com"),
-            password_hash=worker.hash_password("Old-Password-1", username),
+            password_hash=await worker.make_password_hash("Old-Password-1", username),
         )
         env = make_env(db=MockDB([
             make_stmt(first=row),

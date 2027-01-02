@@ -1,6 +1,9 @@
 #!/bin/bash
 set -euo pipefail
 
+# The site also works without this, but then every new copy of it starts about half a second slower.
+python3 scripts/compile_worker.py || echo "WARNING: could not compile the Worker's modules ahead of time."
+
 if [ "${SKIP_D1_MIGRATIONS:-}" = "1" ] || [ "${SKIP_D1_MIGRATIONS:-}" = "true" ]; then
   echo "Skipping D1 migrations because SKIP_D1_MIGRATIONS is set."
   exit 0

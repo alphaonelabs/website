@@ -1,6 +1,7 @@
 # Node / Wrangler
 node_modules/
 .wrangler/
+src/compiled_modules.py
 dist/
 *.tgz
 

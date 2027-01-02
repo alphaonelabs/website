@@ -12,6 +12,7 @@ We install lightweight stubs into ``sys.modules`` here (conftest is loaded
 first by pytest) so that ``import worker`` succeeds in tests.
 """
 
+import hashlib
 import sys
 from pathlib import Path
 
@@ -103,6 +104,11 @@ class _CryptoSubtle:
 
     async def importKey(self, fmt, key_data, algo, extractable, usages):
         return key_data  # return raw bytes as fake CryptoKey
+
+    async def deriveBits(self, algo, key, length):
+        assert algo["iterations"] <= 100_000  # Cloudflare's limit
+        return hashlib.pbkdf2_hmac(
+            algo["hash"].replace("-", "").lower(), key, algo["salt"], algo["iterations"], length // 8)
 
     async def encrypt(self, algo, key, data):
         if isinstance(data, (bytes, bytearray)):
