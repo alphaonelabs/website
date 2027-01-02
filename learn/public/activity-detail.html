@@ -782,15 +782,16 @@
       const body = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(body.error || 'Could not save the session. Please try again.');
       dialog.close();
-      await refreshSessions(doneMessage);
     } catch (err) {
       if (!dialog.open) dialog.showModal(); // Chrome lets a second Escape close it while saving
       showDialogError(dialog, err instanceof TypeError ? 'Could not reach the server. Please try again.' : err.message);
+      return;
     } finally {
       dialogSaving = false;
       submit.disabled = false;
       submit.textContent = label;
     }
+    await refreshSessions(doneMessage);
   }
 
   document.getElementById('sessions-list').addEventListener('click', e => {

@@ -79,7 +79,7 @@ head_sampling_rate = 1
 command = "bash migrate.sh"
 
 [triggers]
-crons = ["0 13 * * *", "*/5 * * * *"]
+crons = ["0 13 * * *", "*/5 * * * *", "2-59/5 * * * *"]
 
 [vars]
 ALLOW_ANON_PRESENCE = "true"

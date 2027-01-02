@@ -2185,6 +2185,11 @@ async def init_db(env):
             user_id TEXT NOT NULL,
             PRIMARY KEY (job_id, user_id)
         )""",
+        """CREATE TABLE IF NOT EXISTS session_notification_in_app (
+            job_id TEXT NOT NULL REFERENCES session_notification_jobs(id) ON DELETE CASCADE,
+            user_id TEXT NOT NULL,
+            PRIMARY KEY (job_id, user_id)
+        )""",
     ]
     for sql in legacy_tables:
         await env.DB.prepare(sql).run()
@@ -4031,6 +4036,9 @@ def _generate_vcalendar(
         lines.append(f"X-WR-CALDESC:{_escape_ical_text(calendar_description)}")
 
     for ev in events:
+        start_dt = _parse_iso_datetime(ev.get("start_time"))
+        if not start_dt and ev.get("uid", "").startswith("session-"):
+            continue  # Unscheduled sessions have no calendar slot.
         lines.append("BEGIN:VEVENT")
         lines.append(f"UID:{ev.get('uid', str(uuid.uuid4()) + '@alphaonelabs.com')}")
 
@@ -4041,7 +4049,6 @@ def _generate_vcalendar(
         if updated:
             lines.append(f"LAST-MODIFIED:{dtstamp_str}")
 
-        start_dt = _parse_iso_datetime(ev.get("start_time"))
         end_dt = _parse_iso_datetime(ev.get("end_time"))
 
         if not start_dt:
@@ -17958,14 +17965,19 @@ async def _notify_session_learners(env, p: dict, type_: str, title: str, message
     learners = list(rows.results or [])
     enc = env.ENCRYPTION_KEY
     # Stable IDs make each batch safe to replay after a partial failure.
-    for i in range(0, len(learners), 50):
+    for i in range(0, len(learners), 25):
         statements = []
-        for learner in learners[i:i + 50]:
+        for learner in learners[i:i + 25]:
             statements.append(env.DB.prepare(
                 "INSERT INTO notifications (id,user_id,type,title,message,related_id)"
-                " VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING"
+                " SELECT ?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM session_notification_in_app"
+                " WHERE job_id=? AND user_id=?) ON CONFLICT(id) DO NOTHING"
             ).bind(f"{job_id}:{learner.user_id}", learner.user_id, type_, await encrypt_aes(title, enc),
-                   await encrypt_aes(message[:1].upper() + message[1:], enc), p["session_id"]))
+                   await encrypt_aes(message[:1].upper() + message[1:], enc), p["session_id"],
+                   job_id, learner.user_id))
+            statements.append(env.DB.prepare(
+                "INSERT OR IGNORE INTO session_notification_in_app (job_id,user_id) VALUES (?,?)"
+            ).bind(job_id, learner.user_id))
         await env.DB.batch(statements)
 
     link = p["frontend_url"] + "/activity/" + quote(str(p["activity_ref"]), safe="")
@@ -18323,13 +18335,21 @@ async def api_patch_notification_preferences(req, env):
     }, "Preferences updated")
 
 
-async def run_scheduled_reminders(env):
+async def run_scheduled_reminders(env, *, moved_only=False):
     """Send in-app and email reminders for sessions starting in the next day.
 
-    Cloudflare cron invokes this daily. Notifications use type `session_reminder`
+    A separate cron checks moved sessions between daily scans. Notifications use type `session_reminder`
     and `related_id=session_id` so the job is idempotent for a given session/user.
     """
     enc = env.ENCRYPTION_KEY
+    moved_filter = ""
+    if moved_only:
+        moved_filter = (
+            " AND s.status='rescheduled'"
+            " AND NOT EXISTS (SELECT 1 FROM notifications n WHERE n.user_id=e.user_id"
+            " AND n.type='session_reminder' AND n.related_id=s.id)"
+            " AND NOT EXISTS (SELECT 1 FROM notification_preferences p WHERE p.user_id=e.user_id AND p.session_notify=0)"
+        )
     try:
         rows = await env.DB.prepare(
             "SELECT s.id AS session_id,s.title AS session_title,s.start_time,s.end_time,a.id AS activity_id,a.slug AS activity_slug,a.title AS activity_title,e.user_id,u.email,u.username"
@@ -18338,6 +18358,7 @@ async def run_scheduled_reminders(env):
             " JOIN users u ON u.id=e.user_id"
             " WHERE s.status<>'cancelled'"
             " AND s.start_time IS NOT NULL AND datetime(s.start_time) BETWEEN datetime('now') AND datetime('now', '+26 hours')"
+            f"{moved_filter}"
             " ORDER BY s.start_time ASC LIMIT 500"
         ).all()
     except Exception as exc:
@@ -18391,6 +18412,9 @@ async def on_scheduled(event, env, ctx):
         init_sentry(env)
         if event.cron == "*/5 * * * *":
             await _retry_session_jobs(env)
+            return
+        if event.cron == "2-59/5 * * * *":
+            await run_scheduled_reminders(env, moved_only=True)
             return
         result = await run_scheduled_reminders(env)
         print(json.dumps({"level": "info", "where": "on_scheduled", "result": result}))
