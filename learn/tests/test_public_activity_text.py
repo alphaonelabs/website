@@ -1,6 +1,8 @@
 """Text of public activities is stored unencrypted; everything else stays encrypted."""
 
+import re
 import sqlite3
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -46,15 +48,13 @@ class DB:
         self.batches += 1
         return [await s.all() for s in stmts]
 
-    async def rows(self):
-        return (await self.prepare("SELECT id,description,status FROM activities").all()).results
-
 
 @pytest.fixture
 def env(monkeypatch):
     async def decrypt(value, _key, _secret):
         return "[decryption error]" if "bad" in value else value.replace("v1:", "text of ")
 
+    monkeypatch.setattr(worker, "_public_text_stored", False)
     monkeypatch.setattr(worker, "_get_aes_crypto_key", AsyncMock())
     monkeypatch.setattr(worker, "decrypt_aes_with_key", decrypt)
     monkeypatch.setattr(worker, "encrypt_aes", AsyncMock(return_value="v1:secret"))
@@ -80,7 +80,7 @@ async def test_existing_public_activities_are_converted(env):
     env.DB.add("waiting", "v1:W", status="waitlist")
     env.DB.add("draft", "v1:D", status="draft")
     env.DB.add("broken", "v1:bad")
-    await worker._store_public_text(env, await env.DB.rows())
+    await worker._store_public_text(env)
     assert env.DB.text("a") == "plain:text of A"
     assert env.DB.text("waiting") == "plain:text of W"
     assert env.DB.text("draft") == "v1:D"
@@ -88,12 +88,31 @@ async def test_existing_public_activities_are_converted(env):
     assert env.DB.db.execute("SELECT learning_objectives FROM activities WHERE id='a'").fetchone()[0] == "plain:text of goals"
 
 
+async def test_other_texts_are_converted_without_an_encrypted_description(env):
+    env.DB.add("none", "", "v1:goals")
+    env.DB.add("edited", "plain:new", "v1:goals")
+    await worker._store_public_text(env)
+    rows = env.DB.db.execute("SELECT description,learning_objectives FROM activities ORDER BY id").fetchall()
+    assert rows == [("plain:new", "plain:text of goals"), ("", "plain:text of goals")]
+
+
+async def test_restoring_the_backup_brings_the_originals_back(env):
+    sql = (Path(__file__).parents[1] / "migrations/0024_public_activity_text.sql").read_text()
+    env.DB.add("a", "v1:A", "v1:goals")
+    env.DB.db.executescript(sql)
+    await worker._store_public_text(env)
+    assert env.DB.text("a") == "plain:text of A"
+    undo = re.search(r"--   (UPDATE[\s\S]*?;)", sql)[1].replace("\n--", "\n")
+    env.DB.db.execute(undo)
+    assert env.DB.text("a") == "v1:A"
+
+
 async def test_conversion_works_in_steps_and_then_stops(env):
     for i in range(worker._PUBLIC_TEXT_BATCH + 5):
         env.DB.add(f"a{i}", f"v1:{i}")
     encrypted = "SELECT COUNT(*) FROM activities WHERE description LIKE 'v1:%'"
     for left in (5, 0, 0):
-        await worker._store_public_text(env, await env.DB.rows())
+        await worker._store_public_text(env)
         assert env.DB.db.execute(encrypted).fetchone()[0] == left
     assert env.DB.batches == 2
 
@@ -109,7 +128,7 @@ async def test_a_change_made_meanwhile_is_kept(env, monkeypatch):
         return await batch(stmts)
 
     monkeypatch.setattr(env.DB, "batch", late)
-    await worker._store_public_text(env, await env.DB.rows())
+    await worker._store_public_text(env)
     assert env.DB.text("edited") == "plain:new"
     assert env.DB.text("hidden") == "v1:H"
 
@@ -117,5 +136,5 @@ async def test_a_change_made_meanwhile_is_kept(env, monkeypatch):
 async def test_a_failed_conversion_does_not_break_the_list(env, monkeypatch):
     env.DB.add("a", "v1:A")
     monkeypatch.setattr(env.DB, "batch", AsyncMock(side_effect=RuntimeError("busy")))
-    await worker._store_public_text(env, await env.DB.rows())
+    await worker._store_public_text(env)
     assert env.DB.text("a") == "v1:A"

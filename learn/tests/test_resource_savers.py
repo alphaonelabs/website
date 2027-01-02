@@ -100,6 +100,7 @@ class TestEdgeCachedPages:
     async def test_second_visit_is_served_from_the_cache(self, cache):
         first = await self._serve("/activity")
         second = await self._serve("/activity")
+        assert first.body == b"<p>page</p>"
         assert worker._load_static_text.await_count == 1
         assert second is cache.kept["http://localhost/activity"] and second.body == first.body
         assert second.headers["Cache-Control"] == "public, max-age=60"
