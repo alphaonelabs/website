@@ -2083,6 +2083,23 @@ async def init_db(env):
         )""",
         "CREATE INDEX IF NOT EXISTS idx_submissions_assessment ON assessment_submissions(assessment_id, status)",
         "CREATE INDEX IF NOT EXISTS idx_submissions_user ON assessment_submissions(user_id)",
+        # Files whose row is gone but that are still in storage. The triggers fill it in the
+        # same transaction that removes the row, also when the row goes through a cascade.
+        """CREATE TABLE IF NOT EXISTS pending_file_deletions (
+            r2_key     TEXT PRIMARY KEY,
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )""",
+        """CREATE TRIGGER IF NOT EXISTS trg_assessment_resource_file_deleted
+            AFTER DELETE ON assessment_resources
+            BEGIN
+              INSERT OR IGNORE INTO pending_file_deletions (r2_key) VALUES (OLD.r2_key);
+            END""",
+        """CREATE TRIGGER IF NOT EXISTS trg_assessment_submission_file_deleted
+            AFTER DELETE ON assessment_submissions
+            WHEN OLD.r2_key IS NOT NULL
+            BEGIN
+              INSERT OR IGNORE INTO pending_file_deletions (r2_key) VALUES (OLD.r2_key);
+            END""",
     ]
     for sql in legacy_tables:
         await env.DB.prepare(sql).run()
@@ -4785,15 +4802,6 @@ async def api_delete_account(req, env):
     deleted_email = f"deleted-{uid}@alphaonelabs.invalid"
     try:
         await env.DB.prepare("DELETE FROM calendar_feed_tokens WHERE user_id=?").bind(uid).run()
-        submission_files = []
-        try:
-            file_rows = await env.DB.prepare(
-                "SELECT r2_key FROM assessment_submissions WHERE user_id=? AND r2_key IS NOT NULL"
-            ).bind(uid).all()
-            submission_files = [f.r2_key for f in file_rows.results or []]
-        except Exception as cleanup_exc:
-            if not _is_no_such_table_error(cleanup_exc):
-                raise
         cart_rows = await env.DB.prepare("SELECT id FROM activity_carts WHERE user_id=?").bind(uid).all()
         for cart in cart_rows.results or []:
             await env.DB.prepare("DELETE FROM activity_cart_items WHERE cart_id=?").bind(cart.id).run()
@@ -4850,10 +4858,7 @@ async def api_delete_account(req, env):
         await capture_exception(exc, req, env, "api_delete_account")
         return err("Could not delete account", 500)
 
-    bucket = _r2_bucket(env)
-    if bucket:
-        for r2_key in submission_files:
-            await _r2_delete(bucket, r2_key)
+    await _delete_pending_files(env)
     return ok(None, "Account deleted")
 
 
@@ -5958,8 +5963,13 @@ async def api_delete_quiz(req, env, quiz_id: str):
         ).bind(quiz_id).first()
         if attached:
             return False
-        await env.DB.prepare("DELETE FROM quiz_questions WHERE quiz_id = ?").bind(quiz_id).run()
-        await env.DB.prepare("DELETE FROM quizzes WHERE id = ?").bind(quiz_id).run()
+        try:
+            # The questions go with the quiz through the foreign key cascade.
+            await env.DB.prepare("DELETE FROM quizzes WHERE id = ?").bind(quiz_id).run()
+        except Exception as exc:
+            if "FOREIGN KEY" in str(exc):  # attached to an assessment since the check above
+                return False
+            raise
         return True
 
     deleted = await _quiz_db(env, run)
@@ -5984,6 +5994,19 @@ _ASSESSMENT_FILE_TYPES = {
 }
 _ASSESSMENT_MAX_FILE_BYTES = 8 * 1024 * 1024
 _ASSESSMENT_MAX_RESOURCES = 10
+_ASSESSMENT_MAX_PER_ACTIVITY = 100
+# Base64 adds a third to the file; the rest leaves room for the other JSON fields.
+_ASSESSMENT_MAX_BODY_BYTES = _ASSESSMENT_MAX_FILE_BYTES * 4 // 3 + 64 * 1024
+
+
+async def _parse_upload_body(req):
+    """Like parse_json_object, but refuses an oversized body before reading it into memory."""
+    length = str(req.headers.get("Content-Length") or "").strip()
+    if not length.isdigit():
+        return None, err("Content-Length header is required", 411)
+    if int(length) > _ASSESSMENT_MAX_BODY_BYTES:
+        return None, err("File must be 8 MB or smaller", 413)
+    return await parse_json_object(req)
 
 
 def _r2_bucket(env):
@@ -5999,8 +6022,32 @@ async def _r2_put(bucket, key: str, data: bytes, content_type: str):
 async def _r2_delete(bucket, key: str):
     try:
         await bucket.delete(key)
+        return True
     except Exception as exc:
         print(f"[r2_delete] key={key} error={exc!r}")
+        return False
+
+
+async def _delete_pending_files(env, limit: int = 50) -> int:
+    """Delete stored files whose database row is gone. Failures stay queued for the daily run."""
+    bucket = _r2_bucket(env)
+    if not bucket:
+        return 0
+    deleted = 0
+    try:
+        res = await env.DB.prepare(
+            "SELECT r2_key FROM pending_file_deletions ORDER BY created_at ASC LIMIT ?"
+        ).bind(limit).all()
+        for row in res.results or []:
+            if await _r2_delete(bucket, row.r2_key):
+                await env.DB.prepare(
+                    "DELETE FROM pending_file_deletions WHERE r2_key=?"
+                ).bind(row.r2_key).run()
+                deleted += 1
+    except Exception as exc:
+        if not _is_no_such_table_error(exc):
+            await capture_exception(exc, None, env, "_delete_pending_files")
+    return deleted
 
 
 def _normalise_ext(value: str) -> str:
@@ -6014,7 +6061,53 @@ def _file_extension(name: str) -> str:
 
 def _safe_filename(name: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", (name or "").strip()).strip("._")
+    if len(cleaned) > 100:
+        stem, dot, ext = cleaned.rpartition(".")
+        if dot and stem and len(ext) <= 10:
+            return stem[:99 - len(ext)] + "." + ext
     return (cleaned or "file")[:100]
+
+
+def _parse_deadline(value) -> Optional[datetime.datetime]:
+    """A complete ISO date or date-time in UTC; unlike _parse_iso_datetime nothing is discarded."""
+    text = str(value).strip().replace(" ", "T")
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return _parse_iso_datetime(text)
+
+
+async def _quiz_answer_keys(env, quiz_id: str, enc: str):
+    """Return ({question id: answer key}, number of questions, number of unreadable keys)."""
+    res = await env.DB.prepare(
+        "SELECT id,correct_answer_encrypted FROM quiz_questions WHERE quiz_id=?"
+    ).bind(quiz_id).all()
+    questions = list(res.results or [])
+    keys, unreadable = {}, 0
+    for q in questions:
+        if not q.correct_answer_encrypted:
+            continue  # open-ended question: cannot be auto-graded
+        expected = await decrypt_aes(q.correct_answer_encrypted, enc)
+        if expected == "[decryption error]":
+            unreadable += 1
+        elif expected:
+            keys[q.id] = expected
+    return keys, len(questions), unreadable
+
+
+async def _quiz_publish_error(env, quiz_id: str, enc: str) -> str:
+    """Why a quiz cannot be published as an assessment, or an empty string."""
+    keys, total, unreadable = await _quiz_answer_keys(env, quiz_id, enc)
+    if not total:
+        return "Add at least one question to the quiz before publishing it"
+    if unreadable:
+        return "An answer in this quiz cannot be read. Save its questions again before publishing it"
+    if not keys:
+        return "Add a correct answer to at least one question before publishing this quiz"
+    return ""
 
 
 def _bounded_int(value, name: str, low: int, high: int):
@@ -6069,7 +6162,7 @@ async def _build_assessment_fields(body, kind: str, enc: str, partial: bool):
         if raw is None or raw == "":
             cols["due_at"] = ""  # D1 cannot bind None
         else:
-            due = _parse_iso_datetime(raw)
+            due = _parse_deadline(raw)
             if not due:
                 return None, err("due_at must be an ISO 8601 date or date-time")
             cols["due_at"] = due.strftime("%Y-%m-%d %H:%M:%S")
@@ -6214,10 +6307,17 @@ async def api_create_assessment(req, env, activity_ref: str):
             cols["quiz_id"] = quiz.id
             if "pass_mark" not in cols:
                 cols["pass_mark"] = int(getattr(quiz, "passing_score", 70) or 0)
+            if cols.get("status") == "published":
+                problem = await _quiz_publish_error(env, quiz.id, enc)
+                if problem:
+                    return err(problem)
 
         order_row = await env.DB.prepare(
-            "SELECT COALESCE(MAX(display_order), -1) + 1 AS next_order FROM assessments WHERE activity_id=?"
+            "SELECT COALESCE(MAX(display_order), -1) + 1 AS next_order, COUNT(*) AS cnt"
+            " FROM assessments WHERE activity_id=?"
         ).bind(act.id).first()
+        if int(getattr(order_row, "cnt", 0) or 0) >= _ASSESSMENT_MAX_PER_ACTIVITY:
+            return err(f"An activity can have at most {_ASSESSMENT_MAX_PER_ACTIVITY} assessments")
 
         assessment_id = new_id()
         cols.update(
@@ -6265,7 +6365,7 @@ async def api_list_assessments(req, env, activity_ref: str):
         "max_attempts,due_at,allow_late,allowed_file_types,status,display_order,created_at,updated_at"
         " FROM assessments WHERE activity_id=?"
         + ("" if is_host else " AND status='published'")
-        + " ORDER BY display_order ASC, created_at ASC LIMIT 100"
+        + f" ORDER BY display_order ASC, created_at ASC LIMIT {_ASSESSMENT_MAX_PER_ACTIVITY}"
     )
     try:
         res = await env.DB.prepare(sql).bind(act.id).all()
@@ -6315,11 +6415,9 @@ async def api_update_assessment(req, env, assessment_id: str):
 
     try:
         if cols.get("status") == "published" and row.kind == "quiz":
-            count = await env.DB.prepare(
-                "SELECT COUNT(*) AS cnt FROM quiz_questions WHERE quiz_id=?"
-            ).bind(row.quiz_id).first()
-            if int(getattr(count, "cnt", 0) or 0) == 0:
-                return err("Add at least one question to the quiz before publishing it")
+            problem = await _quiz_publish_error(env, row.quiz_id, env.ENCRYPTION_KEY)
+            if problem:
+                return err(problem)
 
         sets = [f"{name}=?" for name in cols] + ["updated_at=datetime('now')"]
         await env.DB.prepare(
@@ -6339,22 +6437,12 @@ async def api_delete_assessment(req, env, assessment_id: str):
     if error_resp:
         return error_resp
     try:
-        files = await env.DB.prepare(
-            "SELECT r2_key FROM assessment_resources WHERE assessment_id=?"
-        ).bind(assessment_id).all()
-        sub_files = await env.DB.prepare(
-            "SELECT r2_key FROM assessment_submissions WHERE assessment_id=? AND r2_key IS NOT NULL"
-        ).bind(assessment_id).all()
-        await env.DB.prepare("DELETE FROM assessment_resources WHERE assessment_id=?").bind(assessment_id).run()
-        await env.DB.prepare("DELETE FROM assessment_submissions WHERE assessment_id=?").bind(assessment_id).run()
+        # Resources and submissions go with it (cascade) and their files are queued for deletion.
         await env.DB.prepare("DELETE FROM assessments WHERE id=?").bind(assessment_id).run()
     except Exception as exc:
         await capture_exception(exc, req, env, "api_delete_assessment")
         return err("Could not delete assessment — please try again", 500)
-    bucket = _r2_bucket(env)
-    if bucket:
-        for f in list(files.results or []) + list(sub_files.results or []):
-            await _r2_delete(bucket, f.r2_key)
+    await _delete_pending_files(env)
     return ok(None, "Assessment deleted")
 
 
@@ -6369,42 +6457,14 @@ async def api_upload_assessment_resource(req, env, assessment_id: str):
     if not bucket:
         return err("File storage is not configured", 500)
 
-    body, bad_resp = await parse_json_object(req)
+    body, bad_resp = await _parse_upload_body(req)
     if bad_resp:
         return bad_resp
 
-    file_name = _safe_filename(_legacy_text(body.get("file_name")))
-    ext = _file_extension(file_name)
-    if ext not in _ASSESSMENT_FILE_TYPES:
-        return err("Allowed file types: " + ", ".join(_ASSESSMENT_FILE_TYPES))
-
-    data_b64 = _legacy_text(body.get("file_data")).strip()
-    if data_b64.startswith("data:") and "," in data_b64:
-        data_b64 = data_b64.split(",", 1)[1]
-    if not data_b64:
-        return err("file_data is required")
-    if len(data_b64) > _ASSESSMENT_MAX_FILE_BYTES * 4 // 3 + 8:
-        return err("File must be 8 MB or smaller")
-    try:
-        raw = base64.b64decode(data_b64, validate=True)
-    except Exception:
-        return err("file_data must be base64-encoded")
-    if not raw:
-        return err("File is empty")
-    if len(raw) > _ASSESSMENT_MAX_FILE_BYTES:
-        return err("File must be 8 MB or smaller")
-    if ext == "pdf" and not raw.startswith(b"%PDF-"):
-        return err("File is not a valid PDF")
-
-    try:
-        count_row = await env.DB.prepare(
-            "SELECT COUNT(*) AS cnt FROM assessment_resources WHERE assessment_id=?"
-        ).bind(assessment_id).first()
-    except Exception as exc:
-        await capture_exception(exc, req, env, "api_upload_assessment_resource.count")
-        return err("Upload failed — please try again", 500)
-    if int(getattr(count_row, "cnt", 0) or 0) >= _ASSESSMENT_MAX_RESOURCES:
-        return err(f"An assessment can have at most {_ASSESSMENT_MAX_RESOURCES} resources")
+    parsed, bad = _decode_upload(body, _ASSESSMENT_FILE_TYPES)
+    if bad:
+        return bad
+    file_name, ext, raw = parsed
 
     resource_id = new_id()
     r2_key = f"assessments/{assessment_id}/{resource_id}-{file_name}"  # never under media/ (public)
@@ -6416,14 +6476,23 @@ async def api_upload_assessment_resource(req, env, assessment_id: str):
         return err("Upload failed — please try again", 500)
 
     try:
-        await env.DB.prepare(
+        # The limit is part of the insert so that parallel uploads cannot pass it together.
+        saved = await env.DB.prepare(
             "INSERT INTO assessment_resources (id,assessment_id,file_name,content_type,size_bytes,r2_key)"
-            " VALUES (?,?,?,?,?,?)"
-        ).bind(resource_id, assessment_id, file_name, content_type, len(raw), r2_key).run()
+            " SELECT ?,?,?,?,?,?"
+            " WHERE (SELECT COUNT(*) FROM assessment_resources WHERE assessment_id=?) < ?"
+            " RETURNING id"
+        ).bind(
+            resource_id, assessment_id, file_name, content_type, len(raw), r2_key,
+            assessment_id, _ASSESSMENT_MAX_RESOURCES,
+        ).first()
     except Exception as exc:
         await _r2_delete(bucket, r2_key)  # don't leave an orphaned object
         await capture_exception(exc, req, env, "api_upload_assessment_resource.db")
         return err("Upload failed — please try again", 500)
+    if not saved:
+        await _r2_delete(bucket, r2_key)
+        return err(f"An assessment can have at most {_ASSESSMENT_MAX_RESOURCES} resources")
 
     return ok(
         {"id": resource_id, "file_name": file_name, "content_type": content_type, "size_bytes": len(raw)},
@@ -6478,7 +6547,7 @@ async def api_delete_assessment_resource(req, env, assessment_id: str, resource_
         return error_resp
 
     res = await env.DB.prepare(
-        "SELECT id,r2_key FROM assessment_resources WHERE id=? AND assessment_id=?"
+        "SELECT id FROM assessment_resources WHERE id=? AND assessment_id=?"
     ).bind(resource_id, assessment_id).first()
     if not res:
         return err("Resource not found", 404)
@@ -6489,9 +6558,7 @@ async def api_delete_assessment_resource(req, env, assessment_id: str, resource_
         await capture_exception(exc, req, env, "api_delete_assessment_resource")
         return err("Could not delete resource", 500)
 
-    bucket = _r2_bucket(env)
-    if bucket:
-        await _r2_delete(bucket, res.r2_key)
+    await _delete_pending_files(env)
     return ok(None, "Resource deleted")
 
 # ---------------------------------------------------------------------------
@@ -6525,7 +6592,7 @@ def _decode_upload(body, allowed_exts):
     file_name = _safe_filename(_legacy_text(body.get("file_name")))
     ext = _file_extension(file_name)
     if ext not in allowed_exts:
-        return None, err("Allowed file types for this assignment: " + ", ".join(allowed_exts))
+        return None, err("Allowed file types: " + ", ".join(allowed_exts))
     data_b64 = _legacy_text(body.get("file_data")).strip()
     if data_b64.startswith("data:") and "," in data_b64:
         data_b64 = data_b64.split(",", 1)[1]
@@ -6598,7 +6665,7 @@ async def api_submit_assessment(req, env, assessment_id: str):
     if is_host:
         return err("Hosts cannot submit to their own assessments", 403)
 
-    body, bad_resp = await parse_json_object(req)
+    body, bad_resp = await (_parse_upload_body(req) if row.kind == "assignment" else parse_json_object(req))
     if bad_resp:
         return bad_resp
 
@@ -6620,6 +6687,8 @@ async def api_submit_assessment(req, env, assessment_id: str):
     attempt_no = (max(int(s.attempt_no) for s in previous) if previous else 0) + 1
     due = _parse_iso_datetime(getattr(row, "due_at", None))
     is_late = 1 if due and datetime.datetime.now(datetime.timezone.utc) > due else 0
+    if is_late and not int(getattr(row, "allow_late", 0) or 0):
+        return err("The deadline for this assessment has passed")
     notes = _legacy_text(body.get("notes")).strip()[:2000]
     sub_id = new_id()
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
@@ -6635,17 +6704,12 @@ async def api_submit_assessment(req, env, assessment_id: str):
         answers = body.get("answers")
         if not isinstance(answers, dict):
             return err("answers must be an object keyed by question id")
-        qres = await env.DB.prepare(
-            "SELECT id,correct_answer_encrypted FROM quiz_questions WHERE quiz_id=?"
-        ).bind(row.quiz_id).all()
-        correct = total = 0
-        for q in qres.results or []:
-            expected = await decrypt_aes(q.correct_answer_encrypted or "", enc) if q.correct_answer_encrypted else ""
-            if not expected or expected == "[decryption error]":
-                continue  # open-ended question: cannot be auto-graded
-            total += 1
-            if _answers_match(answers.get(q.id), expected):
-                correct += 1
+        keys, _count, unreadable = await _quiz_answer_keys(env, row.quiz_id, enc)
+        if unreadable:
+            # Grading on the remaining questions would inflate the result.
+            return err("This quiz cannot be graded right now. Your attempt was not used.", 500)
+        total = len(keys)
+        correct = sum(1 for qid, expected in keys.items() if _answers_match(answers.get(qid), expected))
         if total == 0:
             return err("This quiz has no gradable questions")
         percent = round(correct * 100 / total, 2)
@@ -6943,10 +7007,22 @@ async def api_activity_eligibility(req, env, activity_ref: str):
         if act.host_id != user["id"] and user.get("role") != "admin":
             return err("Forbidden", 403)
         target = requested
-    return json_resp({
-        "activity_id": act.id, "user_id": target,
-        "eligibility": await compute_eligibility(env, act.id, target),
-    })
+    eligibility = await compute_eligibility(env, act.id, target)
+    privileged = act.host_id == user["id"] or user.get("role") == "admin"
+    if not eligibility["enrolled"] and not privileged:
+        # Same rule as the assessment list: details are only for people who joined.
+        eligibility.update(
+            assessments=[], mandatory_total=0, mandatory_passed=0,
+            blockers=["Not enrolled in this activity"],
+        )
+    certificate = None
+    if eligibility["enrolled"]:
+        certificate = await env.DB.prepare(
+            "SELECT c.id FROM certificates c JOIN enrollments e ON e.id=c.enrollment_id"
+            " WHERE e.activity_id=? AND e.user_id=? LIMIT 1"
+        ).bind(act.id, target).first()
+    eligibility["certificate_issued"] = bool(certificate)
+    return json_resp({"activity_id": act.id, "user_id": target, "eligibility": eligibility})
 
 
 LEGACY_FEATURE_GROUPS = {
@@ -15164,5 +15240,6 @@ async def on_scheduled(event, env, ctx):
         init_sentry(env)
         result = await run_scheduled_reminders(env)
         print(json.dumps({"level": "info", "where": "on_scheduled", "result": result}))
+        await _delete_pending_files(env, 200)
     except Exception as exc:
         await capture_exception(exc, None, env, "on_scheduled")

@@ -457,13 +457,14 @@ class TestApiCertificates:
             activity_id="act-1",
         )
 
+        insert = make_stmt()
         env = make_env(db=MockDB([
             make_stmt(first=enr),                  # fetch enrollment
             make_stmt(first=None),                 # existing certificate
             make_stmt(first=enr),                  # eligibility enrollment
             make_stmt(first=MockRow(id="c")),       # eligibility completion
             make_stmt(all_results=[]),              # eligibility assessments
-            make_stmt(),                            # insert certificate
+            insert,                                 # insert certificate
             make_stmt(),                            # notification, if DB-backed
         ]))
         req = self._req(
@@ -475,7 +476,8 @@ class TestApiCertificates:
 
         assert r.status == 200
         data = _parse(r)
-        assert "uuid" in data["data"]
+        insert.bind.assert_called_once_with(data["data"]["uuid"], "enr-1")
+        insert.bind.return_value.run.assert_awaited_once()
         assert "/certificate.html?uuid=" in data["data"]["url"]
 
     async def test_generate_certificate_by_activity_id_fallback(self):
@@ -487,6 +489,7 @@ class TestApiCertificates:
             status="completed",
             activity_id="act-1",
         )
+        insert = make_stmt()
         env = make_env(db=MockDB([
             make_stmt(first=None),                  # enrollment ID lookup
             make_stmt(first=enr),                   # activity ID fallback
@@ -494,7 +497,7 @@ class TestApiCertificates:
             make_stmt(first=enr),                   # eligibility enrollment
             make_stmt(first=MockRow(id="c")),       # eligibility completion
             make_stmt(all_results=[]),              # eligibility assessments
-            make_stmt(),                            # insert certificate
+            insert,                                 # insert certificate
             make_stmt(),                            # notification, if DB-backed
         ]))
 
@@ -507,7 +510,8 @@ class TestApiCertificates:
 
         assert r.status == 200
         data = _parse(r)
-        assert "uuid" in data["data"]
+        insert.bind.assert_called_once_with(data["data"]["uuid"], "enr-1")
+        insert.bind.return_value.run.assert_awaited_once()
 
     async def test_get_certificate_not_found(self):
         env = make_env(db=MockDB([make_stmt(first=None)]))

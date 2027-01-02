@@ -51,11 +51,13 @@
       : '<span class="text-amber-600 font-semibold">Needs grading</span>';
     const gradeForm = s.kind === 'assignment'
       ? '<div class="mt-3 flex flex-wrap items-start gap-2">' +
-        '<input id="score-' + esc(s.id) + '" type="number" min="0" max="' + s.max_score + '" placeholder="Score / ' + s.max_score + '" value="' + (s.score == null ? '' : s.score) + '" class="' + INPUT + ' w-32">' +
-        '<textarea id="fb-' + esc(s.id) + '" rows="2" maxlength="5000" placeholder="Feedback" class="' + INPUT + ' flex-1 min-w-[12rem]">' + esc(s.feedback) + '</textarea>' +
+        '<label for="score-' + esc(s.id) + '" class="text-sm pt-1.5">Score (0 to ' + s.max_score + ')</label>' +
+        '<input id="score-' + esc(s.id) + '" type="number" min="0" max="' + s.max_score + '" step="1" value="' + (s.score == null ? '' : s.score) + '" class="' + INPUT + ' w-32">' +
+        '<label for="fb-' + esc(s.id) + '" class="text-sm pt-1.5">Feedback</label>' +
+        '<textarea id="fb-' + esc(s.id) + '" rows="2" maxlength="5000" class="' + INPUT + ' flex-1 min-w-[12rem]">' + esc(s.feedback) + '</textarea>' +
         '<button type="button" data-act="grade" data-sid="' + esc(s.id) + '" class="bg-teal-600 hover:bg-teal-700 text-white text-sm font-medium py-1.5 px-4 rounded">' + (graded ? 'Update grade' : 'Save grade') + '</button></div>'
       : '<p class="mt-2 text-xs text-gray-500">Quizzes are graded automatically.</p>';
-    return '<article class="rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-4">' +
+    return '<article data-card="' + esc(s.id) + '" class="rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-4">' +
       '<div class="flex flex-wrap justify-between gap-2"><h3 class="font-bold">' + esc(s.learner_name) + ' &middot; ' + esc(s.assessment_title) + '</h3>' +
       '<span class="text-xs text-gray-500">Attempt ' + s.attempt_no + ' &middot; ' + esc(when(s.submitted_at)) + (s.is_late ? ' <span class="text-red-600 font-semibold">LATE</span>' : '') + '</span></div>' +
       '<p class="text-sm mt-1">' + result + '</p>' +
@@ -64,12 +66,22 @@
       gradeForm + '</article>';
   }
 
+  let request = 0;
   async function reload() {
-    subs = (await api('/api/activities/' + encodeURIComponent(activity.id) + '/submissions' + (filter.value ? '?status=' + filter.value : ''))).submissions || [];
+    const current = ++request;  // a slower answer for an older filter must not win
+    let found;
+    try {
+      found = (await api('/api/activities/' + encodeURIComponent(activity.id) + '/submissions' + (filter.value ? '?status=' + filter.value : ''))).submissions || [];
+    } catch (e) { if (current === request) throw e; return; }
+    if (current !== request) return;
+    subs = found;
+    renderList();
+  }
+  function renderList() {
     list.innerHTML = subs.length ? subs.map(card).join('') : '<div class="p-8 text-center border border-dashed border-gray-300 dark:border-gray-700 rounded-lg text-gray-500">Nothing here.</div>';
   }
 
-  filter.addEventListener('change', () => reload().catch(e => showError(e.message)));
+  filter.addEventListener('change', () => { errBox.classList.add('hidden'); reload().catch(e => showError(e.message)); });
   list.addEventListener('click', async e => {
     const b = e.target.closest('[data-act]'); if (!b) return;
     errBox.classList.add('hidden');
@@ -77,10 +89,20 @@
       if (b.dataset.act === 'dl') await download('/api/assessments/' + encodeURIComponent(b.dataset.aid) + '/submissions/' + encodeURIComponent(b.dataset.sid) + '/file', b.dataset.name);
       if (b.dataset.act === 'grade') {
         const sid = b.dataset.sid;
-        const raw = document.getElementById('score-' + sid).value;
+        const sub = subs.find(s => s.id === sid);
+        const feedback = document.getElementById('fb-' + sid).value;
+        const raw = document.getElementById('score-' + sid).value.trim();
         if (raw === '') throw new Error('Enter a score first.');
-        await api('/api/submissions/' + encodeURIComponent(sid) + '/grade', { method: 'PATCH', body: JSON.stringify({ score: parseInt(raw, 10), feedback: document.getElementById('fb-' + sid).value }) });
-        await reload();
+        const score = Number(raw);
+        if (!Number.isInteger(score) || score < 0 || score > sub.max_score) throw new Error('The score must be a whole number from 0 to ' + sub.max_score + '.');
+        const saved = (await api('/api/submissions/' + encodeURIComponent(sid) + '/grade', { method: 'PATCH', body: JSON.stringify({ score, feedback }) })).data;
+        Object.assign(sub, { status: 'graded', score: saved.score, percent: saved.percent, passed: saved.passed, feedback });
+        // Only this card changes, so grades being typed on other cards stay.
+        const node = b.closest('[data-card]');
+        if (filter.value === 'submitted') {
+          subs = subs.filter(s => s.id !== sid);
+          if (subs.length) node.remove(); else renderList();
+        } else node.outerHTML = card(sub);
       }
     } catch (err) { showError(err.message); }
   });
@@ -90,7 +112,6 @@
     if (!ref) { showError('No activity was specified.'); return; }
     try {
       const d = await api('/api/activities/' + encodeURIComponent(ref));
-      if (!d.is_host) throw new Error('Only the host can grade submissions.');
       activity = d.activity;
       document.getElementById('subtitle').textContent = activity.title || '';
       document.getElementById('back-link').href = '/assessments?activity=' + encodeURIComponent(activity.id);

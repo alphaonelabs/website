@@ -30,7 +30,7 @@
   const INPUT = 'w-full rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-900 px-3 py-2 text-sm';
   const TEAL = 'bg-teal-50 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300';
   const GREY = 'bg-gray-100 dark:bg-gray-700 text-gray-700 dark:text-gray-300';
-  let activity = null, isHost = false, items = [], quizzes = [], editingId = null;
+  let activity = null, isHost = false, items = [], quizzes = [], quizError = '', editingId = null;
 
   function esc(v) {
     return String(v === undefined || v === null ? '' : v)
@@ -107,7 +107,9 @@
     const checks = FILE_TYPES.map(function (t) {
       return '<label class="inline-flex items-center gap-1 text-sm mr-3"><input type="checkbox" name="ftype" value="' + t + '"' + (types.indexOf(t) !== -1 ? ' checked' : '') + '>' + t + '</label>';
     }).join('');
-    const quizSelect = quizOpts.length
+    const quizSelect = quizError
+      ? '<p class="text-sm text-red-700 dark:text-red-300" role="alert">Could not load the quizzes: ' + esc(quizError) + ' <button type="button" data-act="retry-quizzes" class="underline">Try again</button></p><input type="hidden" id="f-quiz" value="">'
+      : quizOpts.length
       ? '<select id="f-quiz" class="' + INPUT + '"' + (e ? ' disabled' : '') + '>' + quizOpts.map(function (q) {
           return '<option value="' + esc(q.id) + '"' + (e && q.id === e.quiz_id ? ' selected' : '') + '>' + esc(q.title) + '</option>';
         }).join('') + '</select>'
@@ -128,8 +130,11 @@
         '<div><label class="block text-sm font-medium mb-1" for="f-status">Status</label><select id="f-status" class="' + INPUT + '"><option value="draft"' + (!e || e.status === 'draft' ? ' selected' : '') + '>Draft</option><option value="published"' + (e && e.status === 'published' ? ' selected' : '') + '>Published</option></select></div>' +
       '</div>' +
       '<div class="grid grid-cols-1 sm:grid-cols-2 gap-4">' +
-        '<div><label class="block text-sm font-medium mb-1" for="f-due">Deadline <span class="text-xs text-gray-400">(late work is accepted and flagged)</span></label><input id="f-due" type="datetime-local" class="' + INPUT + '" value="' + esc(e ? toLocalInput(e.due_at) : '') + '"></div>' +
-        '<label class="inline-flex items-center gap-2 text-sm self-end pb-2"><input id="f-mandatory" type="checkbox"' + (!e || e.is_mandatory ? ' checked' : '') + '>Mandatory for the certificate</label>' +
+        '<div><label class="block text-sm font-medium mb-1" for="f-due">Deadline</label><input id="f-due" type="datetime-local" class="' + INPUT + '" value="' + esc(e ? toLocalInput(e.due_at) : '') + '"></div>' +
+        '<div class="flex flex-col gap-2 self-end pb-2">' +
+          '<label class="inline-flex items-center gap-2 text-sm"><input id="f-mandatory" type="checkbox"' + (!e || e.is_mandatory ? ' checked' : '') + '>Mandatory for the certificate</label>' +
+          '<label class="inline-flex items-center gap-2 text-sm"><input id="f-late" type="checkbox"' + (!e || e.allow_late ? ' checked' : '') + '>Accept late work and mark it as late</label>' +
+        '</div>' +
       '</div>' +
       '<div data-kind="assignment"><span class="block text-sm font-medium mb-1">Allowed solution file types</span>' + checks + '</div>' +
       '<p id="form-status" class="text-sm text-gray-500 dark:text-gray-400" role="status" aria-live="polite"></p>' +
@@ -145,17 +150,49 @@
     document.querySelectorAll('[data-kind]').forEach(function (el) { el.classList.toggle('hidden', el.dataset.kind !== sel.value); });
   }
 
-  function render() {
+  // The form is rebuilt on every refresh, so carry over what the host has typed.
+  function readDraft() {
+    const form = document.getElementById('assessment-form');
+    if (!form) return null;
+    return {
+      fields: Array.from(form.querySelectorAll('[id^="f-"]')).map(function (el) {
+        return { id: el.id, value: el.value, checked: el.checked };
+      }),
+      types: Array.from(form.querySelectorAll('input[name="ftype"]:checked')).map(function (el) { return el.value; })
+    };
+  }
+
+  function restoreDraft(draft) {
+    draft.fields.forEach(function (f) {
+      const el = document.getElementById(f.id);
+      if (!el) return;
+      if (el.type === 'checkbox') { el.checked = f.checked; return; }
+      const missing = el.tagName === 'SELECT' && !Array.from(el.options).some(function (o) { return o.value === f.value; });
+      if (el.type !== 'hidden' && !missing) el.value = f.value;
+    });
+    document.querySelectorAll('input[name="ftype"]').forEach(function (el) { el.checked = draft.types.indexOf(el.value) !== -1; });
+  }
+
+  function render(keepDraft) {
+    const draft = keepDraft ? readDraft() : null;
     const list = items.length
       ? items.map(cardHtml).join('')
       : '<div class="p-8 text-center border border-dashed border-gray-300 dark:border-gray-700 rounded-lg text-gray-500 dark:text-gray-400">No assessments yet.</div>';
     app.innerHTML = (isHost ? formHtml() : '') +
       '<h2 class="text-lg font-bold mt-8 mb-3">Assessments (' + items.length + ')</h2><div class="space-y-4">' + list + '</div>';
+    if (draft) restoreDraft(draft);
     applyKind();
   }
 
   // ---------- data ----------
-  async function load() {
+  async function loadQuizzes() {
+    try {
+      quizzes = (await api('/api/activities/' + encodeURIComponent(activity.id) + '/quizzes')).quizzes || [];
+      quizError = '';
+    } catch (e) { quizzes = []; quizError = e.message; }
+  }
+
+  async function load(keepDraft) {
     const a = await api('/api/activities/' + encodeURIComponent(ref));
     activity = a.activity;
     isHost = !!a.is_host;
@@ -169,11 +206,8 @@
       ? '/edit-activity?id=' + encodeURIComponent(activity.id)
       : '/activity/' + encodeURIComponent(activity.slug || activity.id);
     items = (await api('/api/activities/' + encodeURIComponent(activity.id) + '/assessments')).assessments || [];
-    if (isHost) {
-      try { quizzes = (await api('/api/activities/' + encodeURIComponent(activity.id) + '/quizzes')).quizzes || []; }
-      catch (e) { quizzes = []; }
-    }
-    render();
+    if (isHost) await loadQuizzes();
+    render(keepDraft);
   }
 
   async function download(aid, rid, name) {
@@ -206,6 +240,7 @@
       title: v('f-title').value.trim(),
       description: v('f-desc').value,
       is_mandatory: v('f-mandatory').checked,
+      allow_late: v('f-late').checked,
       pass_mark: parseInt(v('f-pass').value, 10),
       max_attempts: parseInt(v('f-attempts').value, 10),
       due_at: v('f-due').value ? new Date(v('f-due').value).toISOString() : null,
@@ -234,18 +269,23 @@
         editingId = aid; render(); window.scrollTo({ top: 0, behavior: 'smooth' });
       } else if (act === 'cancel-edit') {
         editingId = null; render();
+      } else if (act === 'retry-quizzes') {
+        await loadQuizzes(); render(true);
       } else if (act === 'toggle-status') {
         const a = items.find(function (i) { return i.id === aid; });
         await api('/api/assessments/' + encodeURIComponent(aid), { method: 'PATCH', body: JSON.stringify({ status: a.status === 'published' ? 'draft' : 'published' }) });
-        await load();
+        if (aid === editingId) document.getElementById('f-status').value = a.status === 'published' ? 'draft' : 'published';
+        await load(true);
       } else if (act === 'delete') {
         if (!confirm('Delete this assessment and its files? This cannot be undone.')) return;
         await api('/api/assessments/' + encodeURIComponent(aid), { method: 'DELETE' });
-        editingId = null; await load();
+        const wasEditing = aid === editingId;
+        if (wasEditing) editingId = null;
+        await load(!wasEditing);
       } else if (act === 'del-resource') {
         if (!confirm('Remove this file?')) return;
         await api('/api/assessments/' + encodeURIComponent(aid) + '/resources/' + encodeURIComponent(btn.dataset.rid), { method: 'DELETE' });
-        await load();
+        await load(true);
       }
     } catch (err) { showError(err.message); }
   });
@@ -262,7 +302,7 @@
         method: 'POST',
         body: JSON.stringify({ file_name: file.name, file_data: await readAsDataUrl(file) })
       });
-      await load();
+      await load(true);
     } catch (err) { showError(err.message); input.value = ''; }
   });
 

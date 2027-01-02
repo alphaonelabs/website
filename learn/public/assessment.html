@@ -117,7 +117,7 @@
     $('facts').textContent = [
       item.kind === 'quiz' ? 'Quiz' : 'Assignment', 'Pass mark ' + item.pass_mark + '%',
       left === null ? 'Unlimited attempts' : left + ' of ' + item.max_attempts + ' attempts left',
-      item.due_at ? 'Due ' + when(item.due_at) : 'No deadline'
+      item.due_at ? 'Due ' + when(item.due_at) + (item.allow_late ? ' (late work is accepted)' : '') : 'No deadline'
     ].join(' · ');
     $('resources').innerHTML = (item.resources || []).map(function (r) {
       return '<li>' + fileButton(base + '/resources/' + encodeURIComponent(r.id), r.file_name) + '</li>';
@@ -128,6 +128,7 @@
     if (subs.some(function (s) { return s.passed; })) blocked = 'You have passed this assessment.';
     else if (subs.some(function (s) { return s.status === 'submitted'; })) blocked = 'Your submission is waiting to be graded.';
     else if (left === 0) blocked = 'You have used all your attempts.';
+    else if (item.due_at && !item.allow_late && new Date(item.due_at.replace(' ', 'T') + 'Z') < new Date()) blocked = 'The deadline has passed.';
     if (blocked) { $('work').innerHTML = '<p class="' + CARD + '">' + esc(blocked) + '</p>'; return; }
     if (item.kind === 'quiz') {
       questions = (await api('/api/quizzes/' + encodeURIComponent(item.quiz_id))).quiz.questions || [];

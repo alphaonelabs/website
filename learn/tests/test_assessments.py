@@ -2,6 +2,8 @@
 
 import base64
 import json
+import pathlib
+import sqlite3
 
 import pytest
 from unittest.mock import AsyncMock, MagicMock
@@ -22,6 +24,11 @@ def _token(uid="host-1", role="host"):
 
 def _auth(token):
     return {"Authorization": f"Bearer {token}"} if token else None
+
+
+def _upload_request(path, payload, token):
+    headers = {**(_auth(token) or {}), "Content-Length": str(len(json.dumps(payload)))}
+    return json_request(path, payload, headers=headers)
 
 
 def _parse(resp):
@@ -94,6 +101,7 @@ class TestCreateAssessment:
         ({"kind": "assignment", "title": "x", "pass_mark": 101}, "pass_mark"),
         ({"kind": "assignment", "title": "x", "max_attempts": -1}, "max_attempts"),
         ({"kind": "assignment", "title": "x", "due_at": "not a date"}, "due_at"),
+        ({"kind": "assignment", "title": "x", "due_at": "2030-01-01T25:00:00Z"}, "due_at"),
         ({"kind": "assignment", "title": "x", "allowed_file_types": ["exe"]}, "file type"),
         ({"kind": "assignment", "title": "x", "is_mandatory": "yes"}, "is_mandatory"),
         ({"kind": "quiz", "title": "x", "max_score": 50}, "only apply"),
@@ -239,10 +247,55 @@ class TestUpdateAssessment:
 
     async def test_cannot_publish_quiz_without_questions(self):
         row = _assessment_row(kind="quiz", quiz_id="quiz-1", status="draft")
-        env = make_env(db=MockDB([make_stmt(first=row), make_stmt(first=MockRow(cnt=0))]))
+        env = make_env(db=MockDB([make_stmt(first=row), make_stmt(all_results=[])]))
         r = await worker.api_update_assessment(self._req({"status": "published"}, _token()), env, "as-1")
         assert r.status == 400
         assert "question" in _parse(r)["error"]
+
+
+class TestPublishQuiz:
+    """Creating as published and publishing a draft apply the same check."""
+
+    @pytest.mark.parametrize("key,message", [("", "correct answer"), ("v1:broken", "cannot be read")])
+    async def test_quiz_without_usable_answer_key(self, key, message):
+        question = make_stmt(all_results=[MockRow(id="q1", correct_answer_encrypted=key)])
+        row = _assessment_row(kind="quiz", quiz_id="quiz-1", status="draft")
+        env = make_env(db=MockDB([make_stmt(first=row), question]))
+        req = json_request("/api/assessments/as-1", {"status": "published"}, headers=_auth(_token()), method="PATCH")
+        r = await worker.api_update_assessment(req, env, "as-1")
+        assert r.status == 400 and message in _parse(r)["error"]
+
+        env = make_env(db=MockDB([make_stmt(first=ACT), make_stmt(first=MockRow(id="quiz-1", passing_score=70)), question]))
+        payload = {"kind": "quiz", "title": "Q", "quiz_id": "quiz-1", "status": "published"}
+        r = await worker.api_create_assessment(
+            json_request("/api/activities/act-1/assessments", payload, headers=_auth(_token())), env, "act-1")
+        assert r.status == 400 and message in _parse(r)["error"]
+
+
+def test_long_file_name_keeps_its_extension():
+    name = worker._safe_filename("a" * 150 + ".pdf")
+    assert len(name) == 100 and name.endswith(".pdf")
+
+
+def test_deleted_rows_queue_their_files():
+    """Run the migrations in SQLite: a cascade must queue every stored file."""
+    db = sqlite3.connect(":memory:")
+    db.execute("PRAGMA foreign_keys=ON")
+    db.executescript("CREATE TABLE activities (id TEXT PRIMARY KEY); CREATE TABLE users (id TEXT PRIMARY KEY);"
+                     "CREATE TABLE quizzes (id TEXT PRIMARY KEY);")
+    folder = pathlib.Path(__file__).parents[1] / "migrations"
+    for name in ("0016_add_assessments", "0017_assessment_submissions", "0023_pending_file_deletions"):
+        db.executescript((folder / f"{name}.sql").read_text())
+    db.executescript("""
+        INSERT INTO activities VALUES ('act'); INSERT INTO users VALUES ('u1'), ('u2');
+        INSERT INTO assessments (id,activity_id,kind,title) VALUES ('as','act','assignment','T');
+        INSERT INTO assessment_resources (id,assessment_id,file_name,content_type,r2_key) VALUES ('r','as','f','t','res');
+        INSERT INTO assessment_submissions (id,assessment_id,user_id,attempt_no,r2_key)
+            VALUES ('s1','as','u1',1,'sub1'), ('s2','as','u2',1,'sub2'), ('s3','as','u2',2,NULL);
+        DELETE FROM assessment_submissions WHERE user_id='u1';
+        DELETE FROM assessments WHERE id='as';
+    """)
+    assert {k for (k,) in db.execute("SELECT r2_key FROM pending_file_deletions")} == {"res", "sub1", "sub2"}
 
 
 class TestDeleteAssessment:
@@ -252,20 +305,36 @@ class TestDeleteAssessment:
     async def test_deletes_row_and_files(self):
         bucket = MagicMock()
         bucket.delete = AsyncMock()
-        env = make_env(db=MockDB([
+        db = RecordingDB([
             make_stmt(first=_assessment_row()),  # access check
-            make_stmt(all_results=[
-                MockRow(r2_key="assessments/as-1/k1")
-        ]),                                  # resource files
-            make_stmt(all_results=[]),           # submission files
-            make_stmt(), 
-            make_stmt(), 
-            make_stmt(),  # three DELETEs
-       ]))
+            make_stmt(),                         # delete (children go through the cascade)
+            make_stmt(all_results=[MockRow(r2_key="assessments/as-1/k1")]),  # queued files
+        ])
+        env = make_env(db=db)
         env.R2 = bucket
         r = await worker.api_delete_assessment(self._req(_token()), env, "as-1")
         assert r.status == 200
+        assert db.sqls[1] == "DELETE FROM assessments WHERE id=?"
+        db._stmts[1].bind.assert_called_once_with("as-1")
+        db._stmts[1].bind.return_value.run.assert_awaited_once()
         bucket.delete.assert_awaited_once_with("assessments/as-1/k1")
+        assert db.sqls[3] == "DELETE FROM pending_file_deletions WHERE r2_key=?"
+
+    async def test_failed_delete_keeps_files(self):
+        delete = make_stmt()
+        delete.bind.return_value.run.side_effect = Exception("D1 down")
+        env = make_env(db=MockDB([make_stmt(first=_assessment_row()), delete]))
+        env.R2 = MagicMock(delete=AsyncMock())
+        r = await worker.api_delete_assessment(self._req(_token()), env, "as-1")
+        assert r.status == 500
+        env.R2.delete.assert_not_awaited()
+
+    async def test_file_stays_queued_when_storage_fails(self):
+        db = RecordingDB([make_stmt(all_results=[MockRow(r2_key="k1"), MockRow(r2_key="k2")])])
+        env = make_env(db=db)
+        env.R2 = MagicMock(delete=AsyncMock(side_effect=[Exception("R2 down"), None]))
+        assert await worker._delete_pending_files(env) == 1
+        assert len(db.sqls) == 2  # only k2 was taken off the queue
 
     async def test_learner_cannot_delete(self):
         env = make_env(db=MockDB([make_stmt(first=_assessment_row())]))
@@ -282,6 +351,15 @@ class TestQuizDeleteGuard:
         req = MockRequest(method="DELETE", url="http://localhost/api/quizzes/quiz-1", headers=_auth(_token()))
         r = await worker.api_delete_quiz(req, env, "quiz-1")
         assert r.status == 409
+
+    async def test_quiz_attached_during_delete_keeps_its_questions(self):
+        delete = make_stmt()
+        delete.bind.return_value.run.side_effect = Exception("FOREIGN KEY constraint failed")
+        db = RecordingDB([make_stmt(first=MockRow(id="quiz-1", host_id="host-1")), make_stmt(first=None), delete])
+        req = MockRequest(method="DELETE", url="http://localhost/api/quizzes/quiz-1", headers=_auth(_token()))
+        r = await worker.api_delete_quiz(req, make_env(db=db), "quiz-1")
+        assert r.status == 409
+        assert not any("DELETE FROM quiz_questions" in sql for sql in db.sqls)
 
 
 # ---------------------------------------------------------------------------
@@ -300,7 +378,7 @@ class TestResourceUpload:
         return mock
 
     def _req(self, payload, token=None):
-        return json_request("/api/assessments/as-1/resources", payload, headers=_auth(token))
+        return _upload_request("/api/assessments/as-1/resources", payload, token)
 
     def _env(self, *stmts):
         env = make_env(db=MockDB([make_stmt(first=_assessment_row())] + list(stmts)))
@@ -309,7 +387,7 @@ class TestResourceUpload:
 
     async def test_uploads_pdf(self, r2_put):
         raw = b"%PDF-1.4 hello"
-        env = self._env(make_stmt(first=MockRow(cnt=0)), make_stmt())
+        env = self._env(make_stmt(first=MockRow(id="res-1")))
         r = await worker.api_upload_assessment_resource(
             self._req({"file_name": "Brief v1.pdf", "file_data": _b64(raw)}, _token()), env, "as-1"
         )
@@ -332,11 +410,24 @@ class TestResourceUpload:
         r2_put.assert_not_awaited()
 
     async def test_resource_limit(self, r2_put):
-        env = self._env(make_stmt(first=MockRow(cnt=10)))
+        env = self._env(make_stmt(first=None))  # the conditional insert adds no row
+        env.R2.delete = AsyncMock()
         r = await worker.api_upload_assessment_resource(
             self._req({"file_name": "a.pdf", "file_data": _b64(b"%PDF-1")}, _token()), env, "as-1"
         )
         assert r.status == 400
+        env.R2.delete.assert_awaited_once_with(r2_put.await_args.args[1])
+
+    @pytest.mark.parametrize("length,status", [("20000000", 413), (None, 411)])
+    async def test_oversized_body_is_not_read(self, r2_put, length, status):
+        req = self._req({"file_name": "a.pdf", "file_data": ""}, _token())
+        req.headers.pop("Content-Length")
+        if length:
+            req.headers["Content-Length"] = length
+        req.text = AsyncMock()
+        r = await worker.api_upload_assessment_resource(req, self._env(), "as-1")
+        assert r.status == status
+        req.text.assert_not_awaited()
 
     async def test_storage_not_configured(self, r2_put):
         env = make_env(db=MockDB([make_stmt(first=_assessment_row())]))
@@ -433,7 +524,7 @@ class TestRouting:
 
 class TestSubmit:
     def _req(self, payload, token):
-        return json_request("/api/assessments/as-1/submissions", payload, headers=_auth(token))
+        return _upload_request("/api/assessments/as-1/submissions", payload, token)
 
     def _learner(self):
         return _token(uid="learner", role="member")
@@ -500,6 +591,28 @@ class TestSubmit:
             self._req({"answers": {"q1": "a", "q2": "wrong"}}, self._learner()), env, "as-1")
         data = _parse(r)["data"]
         assert data["percent"] == 50.0 and data["passed"] is True
+
+
+    async def test_late_attempt_follows_the_setting(self, r2_put):
+        payload = {"file_name": "a.pdf", "file_data": _b64(b"%PDF-1")}
+        past = "2020-01-01 10:00:00"
+        env = self._env(make_stmt(all_results=[]), row=_assessment_row(due_at=past))
+        r = await worker.api_submit_assessment(self._req(payload, self._learner()), env, "as-1")
+        assert r.status == 400 and "deadline" in _parse(r)["error"]
+        r2_put.assert_not_awaited()
+        env = self._env(make_stmt(all_results=[]), make_stmt(), row=_assessment_row(due_at=past, allow_late=1))
+        r = await worker.api_submit_assessment(self._req(payload, self._learner()), env, "as-1")
+        assert r.status == 200 and _parse(r)["data"]["is_late"] is True
+
+    async def test_unreadable_answer_key_does_not_use_an_attempt(self):
+        quiz_row = _assessment_row(kind="quiz", quiz_id="quiz-1")
+        questions = [MockRow(id="q1", correct_answer_encrypted=_enc("A")),
+                     MockRow(id="q2", correct_answer_encrypted="v1:broken")]
+        insert = make_stmt()
+        env = self._env(make_stmt(all_results=[]), make_stmt(all_results=questions), insert, row=quiz_row)
+        r = await worker.api_submit_assessment(self._req({"answers": {"q1": "A"}}, self._learner()), env, "as-1")
+        assert r.status == 500
+        insert.bind.assert_not_called()
 
 
 class TestGrade:
@@ -601,6 +714,26 @@ class TestEligibility:
         env = make_env(db=MockDB([make_stmt(first=None), make_stmt(first=None), make_stmt(all_results=[])]))
         r = await worker.compute_eligibility(env, "act-1", "u")
         assert r["eligible"] is False and r["blockers"][0].startswith("Not enrolled")
+
+
+class TestEligibilityEndpoint:
+    async def _get(self, uid, *stmts):
+        env = make_env(db=MockDB([make_stmt(first=ACT), *stmts]))
+        req = MockRequest(method="GET", url="http://localhost/api/activities/act-1/eligibility",
+                          headers=_auth(_token(uid=uid, role="member")))
+        r = await worker.api_activity_eligibility(req, env, "act-1")
+        assert r.status == 200
+        return _parse(r)["eligibility"]
+
+    async def test_outsider_gets_no_assessment_details(self):
+        e = await self._get("outsider", make_stmt(first=None), make_stmt(first=None),
+                            make_stmt(all_results=[_a()]), make_stmt(all_results=[]))
+        assert e["assessments"] == [] and e["blockers"] == ["Not enrolled in this activity"]
+
+    async def test_issued_certificate_is_reported_when_requirements_change(self):
+        e = await self._get("learner", make_stmt(first=MockRow(id="enr-1", status="completed")), make_stmt(first=None),
+                            make_stmt(all_results=[_a()]), make_stmt(all_results=[]), make_stmt(first=MockRow(id="c-1")))
+        assert e["eligible"] is False and e["certificate_issued"] is True
 
 
 class TestCertificateGate:
