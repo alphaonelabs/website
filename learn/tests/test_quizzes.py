@@ -522,7 +522,7 @@ class TestQuizRetrieval:
         r = await worker.api_get_quiz(req, env, "q-1")
         assert r.status == 403
         enrollment_stmt = env.DB.prepare_calls[1]
-        assert "status='active'" in enrollment_stmt.sql
+        assert "status IN ('active','completed')" in enrollment_stmt.sql
         assert enrollment_stmt.bound_args == ("act-1", "student-99")
 
 
