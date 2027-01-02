@@ -85,6 +85,8 @@ Add your Google account as a test user while the OAuth consent screen is in
 testing mode. For production, register
 `https://<your-learn-domain>/api/auth/google/callback` as an authorized redirect
 URI in Google Cloud Console and set `GOOGLE_REDIRECT_URI` to the exact same URL.
+Subdomains of that address (such as `www.` and `learn.`) use the same path on their
+own address, so register each of those URLs with Google too.
 
 - For Production
 Use Wrangler secrets:
