@@ -277,10 +277,18 @@ CREATE TABLE IF NOT EXISTS mentorship_bookings (
     CHECK (payment_status IN ('none','unpaid','paid','refunded')),
   stripe_session_id TEXT NOT NULL DEFAULT '',
   payment_intent TEXT NOT NULL DEFAULT '',
+  payout_cents INTEGER NOT NULL DEFAULT 0,
+  payout_status TEXT NOT NULL DEFAULT '' CHECK (payout_status IN ('','sent','held')),
+  transfer_id TEXT NOT NULL DEFAULT '',
+  completed_at INTEGER NOT NULL DEFAULT 0,
   CHECK (end_ts > start_ts AND mentor_id <> learner_id)
 );
 CREATE INDEX IF NOT EXISTS idx_booking_mentor ON mentorship_bookings(mentor_id, start_ts);
 CREATE INDEX IF NOT EXISTS idx_booking_learner ON mentorship_bookings(learner_id, start_ts);
+CREATE TABLE IF NOT EXISTS mentor_payout_accounts (
+  user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  stripe_account_id TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS mentorship_sessions (
   booking_id TEXT PRIMARY KEY REFERENCES mentorship_bookings(id) ON DELETE CASCADE,
   meeting_link TEXT NOT NULL DEFAULT '',

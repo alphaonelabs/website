@@ -303,6 +303,7 @@ async def set_availability(env, uid, body):
     await env.DB.batch(stmts)
 
 async def book(w, env, uid, body):
+    from mentorship_payouts import mentor_share  # avoids a circular import
     mentor = await approved(env, text(body, "mentor_id", 64))
     if mentor.user_id == uid:
         raise Bad("You cannot book yourself")
@@ -326,13 +327,15 @@ async def book(w, env, uid, body):
     row = await one(
         env,
         "INSERT INTO mentorship_bookings"
-        " (id,mentor_id,learner_id,start_ts,end_ts,topic,objectives,price_cents,payment_status)"
-        f" SELECT ?,?,?,?,?,?,?,?,? WHERE NOT EXISTS ({OVERLAP} AND {HOLDS}"
+        " (id,mentor_id,learner_id,start_ts,end_ts,topic,objectives,price_cents,payment_status,"
+        "payout_cents)"
+        f" SELECT ?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS ({OVERLAP} AND {HOLDS}"
         " AND (x.mentor_id IN (?,?) OR x.learner_id IN (?,?)))"
         f" AND {LIVE} AND {LIVE}"
         " AND ?>CAST(strftime('%s','now') AS INTEGER) RETURNING id",
         bid, mentor.user_id, uid, start, end, await enc(w, env, topic),
-        await enc(w, env, goals), price, "unpaid" if price else "none", end, start, int(time.time()),
+        await enc(w, env, goals), price, "unpaid" if price else "none",
+        mentor_share(env, price) if price else 0, end, start, int(time.time()),
         mentor.user_id, uid, mentor.user_id, uid, uid, mentor.user_id, start
     )
 
@@ -366,6 +369,9 @@ async def view(w, env, b, uid):
         out["meeting_link"] = await dec(w, env, b.meeting_link)
     if mentor:
         out["private_notes"] = await dec(w, env, b.private_notes)
+        if b.payment_status == "paid":
+            from mentorship_payouts import booked_share
+            out["payout_cents"], out["payout_status"] = booked_share(env, b), b.payout_status
     return out
 
 
@@ -426,8 +432,11 @@ async def settle(w, env, session):
                          " WHERE id=? AND stripe_session_id=? AND payment_status='unpaid' RETURNING *",
                     session["payment_intent"], bid, session["id"])
     if row and row.status == "confirmed":
+        from mentorship_payouts import account
+        setup = "" if await account(env, row.mentor_id) else \
+            " Set up payouts on your mentor dashboard to receive your share."
         await notify(w, env, row.mentor_id, "Session paid",
-                     "A learner paid for their mentorship session.", bid)
+                     f"A learner paid for their mentorship session.{setup}", bid)
     b = row or await one(env, "SELECT * FROM mentorship_bookings WHERE id=?", bid)
     if not b or b.stripe_session_id != session["id"]:
         raise RuntimeError("Paid mentorship checkout does not match its booking")
@@ -463,9 +472,11 @@ async def release(w, req, env, uid):
     """Cancel a departing user's bookings and refund sessions that have not started."""
     now = int(time.time())
     rows = await many(env, "UPDATE mentorship_bookings SET status="
-                           "CASE WHEN payment_status='paid' AND start_ts<=? THEN 'completed' ELSE 'cancelled' END"
+                           "CASE WHEN payment_status='paid' AND start_ts<=? THEN 'completed' ELSE 'cancelled' END,"
+                           "completed_at=CASE WHEN payment_status='paid' AND start_ts<=? THEN ? ELSE 0 END"
                            " WHERE (mentor_id=? OR learner_id=?)"
-                           " AND status IN ('pending','confirmed') RETURNING *", now, uid, uid)
+                           " AND status IN ('pending','confirmed') RETURNING *",
+                      now, now, now, uid, uid)
     for b in rows:
         if b.status == "cancelled":
             try:
@@ -541,8 +552,8 @@ async def act(w, req, env, uid, b, action, body):
     started = b.start_ts <= now
     if b.status not in allowed or (action == "complete") != started:
         raise Bad(f"Cannot {action} this booking now", 409)
-    sql, args = "UPDATE mentorship_bookings SET status=? WHERE id=? AND status=?", \
-        [new, b.id, b.status]
+    sql, args = "UPDATE mentorship_bookings SET status=?,completed_at=? WHERE id=? AND status=?", \
+        [new, now if action == "complete" else 0, b.id, b.status]
     if action == "accept":
         profile_row = await approved(env, uid)
         if not await available(env, profile_row, b.start_ts, b.end_ts):
@@ -558,6 +569,10 @@ async def act(w, req, env, uid, b, action, body):
         raise Bad("The booking changed, please refresh", 409)
     pay_note = " Pay on your mentorship page to get the meeting link." \
         if action == "accept" and row.payment_status == "unpaid" else ""
+    if action == "complete" and row.payment_status == "paid":
+        from mentorship_payouts import HOLD_DAYS
+        pay_note = (f" Your mentor is paid in about {HOLD_DAYS} days. If the session did not go ahead,"
+                    " tell us on the Feedback page right away.")
     await notify(w, env, b.learner_id if mentor else b.mentor_id, f"Booking {new}",
                  f"Your mentorship booking is now {new}.{pay_note}", b.id)
     if action == "cancel":
@@ -821,8 +836,8 @@ async def route(w, req, env, path, method):
 
 async def handle(w, req, env, path, method):
     try:
-        import mentorship_feedback, mentorship_progress, mentorship_slots  # avoids a circular import
-        for module in (mentorship_progress, mentorship_feedback, mentorship_slots):
+        import mentorship_feedback, mentorship_payouts, mentorship_progress, mentorship_slots  # avoids a circular import
+        for module in (mentorship_progress, mentorship_feedback, mentorship_slots, mentorship_payouts):
             res = await module.route(w, req, env, path, method)
             if res is not None:
                 return res

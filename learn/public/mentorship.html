@@ -11,7 +11,7 @@
   <div class="shell">
     <nav id="side" class="side" aria-label="Dashboard">
       <a href="#overview">Overview</a><a href="#profile">Profile</a><a href="#availability">Availability</a>
-      <a href="#people-sec" id="people-link">My Mentors</a><a href="#sessions">Sessions</a><a href="#feedback-sec">Feedback</a>
+      <a href="#people-sec" id="people-link">My Mentors</a><a href="#sessions">Sessions</a><a href="#feedback-sec">Feedback</a><a href="#payouts" id="payouts-link" hidden>Payouts</a>
     </nav>
     <div>
       <section class="sec" id="overview"><div id="stats">Loading…</div></section>
@@ -20,6 +20,7 @@
       <section class="sec" id="people-sec"><div id="people"></div><div id="detail"></div><div id="goals"></div></section>
       <section class="sec" id="sessions"><div id="list">Loading…</div></section>
       <section class="sec" id="feedback-sec"><div id="feedback"></div></section>
+      <section class="sec" id="payouts"></section>
     </div>
   </div>
 </main>
@@ -43,7 +44,7 @@ function booking(b) {
     <p><b>${h(when(b.start_ts))}</b>
       (${(b.end_ts - b.start_ts) / 60} min)
       with ${h(b.other_name)} · ${money(b.price_cents)}${{unpaid: ', not paid yet', paid: ', paid', refunded: ', refunded'}[b.payment_status] || ''}
-    </p>
+    </p>${b.payout_cents ? `<p>Your share: ${money(b.payout_cents)}${{sent: ', sent', held: ', on hold after a payment dispute'}[b.payout_status] || ''}</p>` : ''}
     <p>${h(b.objectives)}</p>`;
 
   if (b.meeting_link) {
@@ -218,6 +219,21 @@ function editProfile(m) {
   });
 }
 
+async function payouts() {
+  const p = await api('/api/mentors/me/payouts');
+  const state = p.ready ? 'Your payouts are set up.'
+    : p.started ? 'Stripe still needs some details, or is checking the ones you gave.'
+    : 'Set up payouts to receive your share of paid sessions.';
+  $('payouts').innerHTML = `<h2>Payouts</h2><div class="mc"><p><b>${state}</b></p>
+    <p>Alpha One Labs keeps ${h(p.cut_percent)}% of each new booking and you receive the rest.
+      Your share is sent about ${h(p.hold_days)} days after you mark a paid session completed.
+      Stripe collects your bank details; we never see them.</p>
+    <button type="button" class="mb">${p.ready ? 'View payouts on Stripe' : p.started ? 'Continue on Stripe' : 'Set up payouts'}</button></div>`;
+  $('payouts').querySelector('button').onclick = e => guard(e.target, async () => {
+    location.href = (await api('/api/mentors/me/payouts', 'POST')).url;
+  });
+}
+
 async function availability() {
   const me = await api('/api/mentors/me');
 
@@ -225,10 +241,12 @@ async function availability() {
     const note = `Mentor status: ${h(me.status)}. Apply on the <a href="/mentors">Mentors page</a>.`;
     $('weekly').innerHTML = note;
     $('profile').innerHTML = `<h2>My profile</h2><p class="mc">${note}</p>`;
+    $('payouts').innerHTML = `<h2>Payouts</h2><p class="mc">${note}</p>`;
     return;
   }
 
   editProfile(me);
+  payouts().catch(e => { $('payouts').innerHTML = `<h2>Payouts</h2><p class="mc">${h(e.message)}</p>`; });
 
   const a = await api('/api/mentors/me/availability');
 
@@ -341,6 +359,7 @@ $('t-' + role).setAttribute('aria-current', 'page');
 if (role === 'mentor') {
   $('title').textContent = 'Mentor dashboard';
   $('people-link').textContent = 'My Learners';
+  $('payouts-link').hidden = false;
   document.querySelectorAll('.tabs a[href^="/mentorship"]').forEach(a => a.href += location.hash);
 }
 $('menu').onclick = () => drawer(!$('side').classList.contains('open'));

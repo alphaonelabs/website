@@ -55,7 +55,8 @@ class SqliteD1:
         self.db.executescript(BASE_SCHEMA)
         for name in ("0017_mentorship.sql", "0018_mentorship_cleanup.sql",
                      "0019_mentor_pricing.sql", "0020_mentorship_payments.sql", "0020_mentorship_progress.sql",
-                     "0021_mentorship_feedback.sql", "0022_mentorship_date_slots.sql"):
+                     "0021_mentorship_feedback.sql", "0022_mentorship_date_slots.sql",
+                     "0023_mentor_payouts.sql"):
             self.db.executescript((ROOT / "migrations" / name).read_text(encoding="utf-8"))
     def prepare(self, sql):
         return Stmt(self.db, sql)
@@ -357,7 +358,8 @@ def mentorship_schema():
 
 def shape(db):
     tables = ("mentor_profiles", "mentor_availability", "mentor_blocked_dates",
-              "mentorship_bookings", "mentorship_sessions", "mentorship_reviews")
+              "mentorship_bookings", "mentorship_sessions", "mentorship_reviews",
+              "mentor_payout_accounts")
     out = {t: (sorted(map(repr, (r[1:] for r in db.execute(f"PRAGMA table_info({t})")))),
                sorted(map(repr, (r[2:] for r in db.execute(f"PRAGMA foreign_key_list({t})")))))
            for t in tables}
@@ -465,7 +467,7 @@ class FakeStripe:
         monkeypatch.setattr(worker, "_stripe_form_request", self.post)
         monkeypatch.setattr(worker, "_stripe_get_request", self.get)
 
-    async def post(self, _env, path, fields):
+    async def post(self, _env, path, fields, idempotency_key=""):
         if path == "/refunds":
             if self.refund_error:
                 raise RuntimeError(self.refund_error)

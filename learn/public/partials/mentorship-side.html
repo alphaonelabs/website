@@ -1,7 +1,7 @@
 
 <style>
   .shell{display:grid;gap:1.5rem}.side a{display:block;padding:.6rem .75rem;border-left:3px solid transparent;font-weight:700;text-decoration:none!important}
-  .side a[aria-current]{border-color:var(--gold);background:#d4af3722}
+  .side a[hidden]{display:none}.side a[aria-current]{border-color:var(--gold);background:#d4af3722}
   .sec[hidden]{display:none}#menu{margin-bottom:.75rem}
   .cal{display:grid;grid-template-columns:repeat(7,1fr);gap:.25rem;text-align:center}
   .cal button{min-height:40px;border:1px solid var(--line);border-radius:4px}
@@ -81,7 +81,7 @@ $('calendar').onclick = e => {
 };
 
 function show() {
-  const names = ['overview', 'profile', 'availability', 'people-sec', 'sessions', 'feedback-sec'];
+  const names = ['overview', 'profile', 'availability', 'people-sec', 'sessions', 'feedback-sec', 'payouts'];
   const now = names.includes(location.hash.slice(1)) ? location.hash.slice(1) : 'overview';
   document.querySelectorAll('.sec').forEach(s => s.hidden = s.id !== now);
   document.querySelectorAll('.side a[href^="#"]').forEach(a =>
