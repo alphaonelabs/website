@@ -21,6 +21,15 @@ ISSUER = "https://learn.example.org"
 KID = "k1"
 
 
+@pytest.fixture(autouse=True)
+def _eligible(monkeypatch):
+    """Certificate eligibility has its own tests in test_assessments.py."""
+    async def eligible(*_args):
+        return {"eligible": True, "blockers": []}
+
+    monkeypatch.setattr(worker, "compute_eligibility", eligible)
+
+
 def _keypair():
     key = Ed25519PrivateKey.generate()
     pkcs8 = key.private_bytes(
