@@ -100,8 +100,10 @@ class MockDB:
     def __init__(self, stmts=None):
         self._stmts = list(stmts or [])
         self._idx = 0
+        self.queries = []
 
-    def prepare(self, _sql):
+    def prepare(self, sql):
+        self.queries.append(sql)
         if self._idx < len(self._stmts):
             stmt = self._stmts[self._idx]
         else:

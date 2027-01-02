@@ -1,0 +1,73 @@
+<style>
+  .mw{--line:var(--a1-border,#d8d8d8);--muted:var(--a1-text-muted,#4a4a4a);--card:var(--a1-bg,#fff);--gold:#d4af37;max-width:70rem;margin:0 auto;padding:2rem 1rem 3rem;width:100%;flex:1}
+  .mw,.mw *{box-sizing:border-box}
+  html.dark .mw{--line:#383838;--muted:#c6c6c6;--card:#000;--gold:#e1b746}
+  .mw h1{font-size:2.25rem;margin-bottom:.5rem}.mw h2{font-size:1.35rem;margin:1.5rem 0 .75rem}
+  .mw a:not(.mb):not(.tab){text-decoration:underline}
+  .muted{color:var(--muted)}
+  .tabs{display:flex;flex-wrap:wrap;gap:1.25rem;border-bottom:1px solid var(--line);margin:1rem 0}
+  .tab{padding:.6rem 0;font-weight:700;border-bottom:3px solid transparent}
+  .tab[aria-current]{border-color:var(--gold)}
+  .grid-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,19rem),1fr));gap:1rem}
+  .mc{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:1.25rem;margin-bottom:.75rem;overflow-wrap:anywhere;min-width:0}
+  .grid-cards>.mc{margin:0;display:flex;flex-direction:column;align-items:flex-start;gap:.5rem}
+  .grid-cards>.mc>.mb:last-of-type{margin-top:auto}
+  .mc h2{margin:0}.mc form{margin-top:.75rem}
+  .who{display:flex;align-items:center;gap:.75rem}
+  .av{width:48px;height:48px;border-radius:4px;background:var(--gold);color:#080808;display:grid;place-items:center;font-weight:800;object-fit:cover;flex:none}
+  .badge{display:inline-block;border:1px solid var(--line);border-radius:4px;padding:.1rem .5rem;font-size:.75rem;font-weight:700;text-transform:capitalize}
+  .confirmed,.approved{background:var(--gold);border-color:var(--gold);color:#080808}
+  .pending{border-color:var(--gold)}.cancelled,.rejected,.expired{color:var(--muted)}
+  .mw label{display:block;font-weight:600;font-size:.9rem}
+  .mi{display:block;width:100%;min-height:44px;border:1px solid var(--line);border-radius:4px;padding:.5rem .75rem;margin:.25rem 0 .9rem;background:var(--card);color:inherit;font-weight:400}
+  .mb{display:inline-block;min-height:40px;background:var(--gold);border:1px solid var(--gold);color:#080808;font-weight:700;border-radius:4px;padding:.45rem 1rem;margin:.25rem .25rem 0 0}
+  .mb.alt{background:transparent;color:inherit;border-color:var(--line)}
+  .mb:disabled{opacity:.5}
+  .days{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,15rem),1fr));gap:.75rem;margin-bottom:1rem}
+  .days fieldset{border:1px solid var(--line);border-radius:4px;padding:.5rem;display:grid;grid-template-columns:1fr 1fr;gap:.5rem;min-width:0}
+  .days .mi{margin:0;min-width:0}
+  .empty{border:1px dashed var(--line);border-radius:6px;padding:1.5rem;text-align:center;color:var(--muted)}
+  #msg:not(:empty){border-left:4px solid var(--gold);padding:.6rem .9rem;margin:.75rem 0;border-radius:2px;background:#d4af3722}
+  @media(max-width:480px){.mw h1{font-size:1.8rem}.mw .mb{width:100%;text-align:center}}
+</style>
+<script>
+const $ = id => document.getElementById(id);
+const h = s => String(s ?? '').replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
+const token = localStorage.getItem('edu_token');
+const when = ts => new Date(ts * 1000).toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'});
+const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+const money = c => c ? '$' + (c / 100).toFixed(2) : 'Free';
+const list = s => s.split(',').map(x => x.trim()).filter(Boolean);
+
+async function api(path, method = 'GET', body) {
+  const headers = {}, admin = path.startsWith('/api/admin/');
+  if (token && !admin) headers.Authorization = 'Bearer ' + token;
+  if (body) headers['Content-Type'] = 'application/json';
+  const res = await fetch(path, {method, headers, body: body && JSON.stringify(body)});
+  const json = await res.json().catch(() => ({}));
+  if (res.status === 401 && !admin) {
+    localStorage.removeItem('edu_token');
+    localStorage.removeItem('edu_user');
+    window.redirectToLogin();
+  }
+  if (!res.ok) throw new Error(json.error || 'Something went wrong');
+  return json.data;
+}
+const badge = s => `<span class="badge ${h(s)}">${h(s)}</span>`;
+const empty = text => `<p class="empty">${text}</p>`;
+const who = (m, extra = '') => `<div class="who">${m.avatar_url
+  ? `<img class="av" src="${h(m.avatar_url)}" alt="">`
+  : `<span class="av" aria-hidden="true">${h((m.name || '?')[0].toUpperCase())}</span>`}<div><h2>${h(m.name)}</h2>${extra}</div></div>`;
+function say(message) { $('msg').textContent = message; $('msg').scrollIntoView({block: 'nearest'}); }
+async function guard(button, fn) {
+  if (button) button.disabled = true;
+  try { await fn(); } catch (e) { say(e.message); }
+  finally { if (button) button.disabled = false; }
+}
+function onSubmit(form, fn) {
+  form.onsubmit = e => {
+    e.preventDefault();
+    guard(e.submitter, () => fn(Object.fromEntries(new FormData(form))));
+  };
+}
+</script>
