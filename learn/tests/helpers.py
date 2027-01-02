@@ -103,6 +103,7 @@ class MockDB:
     def __init__(self, stmts=None):
         self._stmts = list(stmts or [])
         self._idx = 0
+        self.prepare_calls = []
         self.queries = []
 
     def prepare(self, sql):
@@ -112,6 +113,14 @@ class MockDB:
         else:
             stmt = make_stmt()
         self._idx += 1
+        stmt.sql = sql
+        self.prepare_calls.append(stmt)
+
+        def record_bind(*args):
+            stmt.bound_args = args
+            return stmt.bind.return_value
+
+        stmt.bind.side_effect = record_bind
         return stmt
 
     async def batch(self, statements):
