@@ -311,7 +311,7 @@ class TestDeleteAssessment:
             make_stmt(all_results=[MockRow(r2_key="assessments/as-1/k1")]),  # queued files
         ])
         env = make_env(db=db)
-        env.R2 = bucket
+        env.MY_BUCKET = bucket
         r = await worker.api_delete_assessment(self._req(_token()), env, "as-1")
         assert r.status == 200
         assert db.sqls[1] == "DELETE FROM assessments WHERE id=?"
@@ -324,15 +324,15 @@ class TestDeleteAssessment:
         delete = make_stmt()
         delete.bind.return_value.run.side_effect = Exception("D1 down")
         env = make_env(db=MockDB([make_stmt(first=_assessment_row()), delete]))
-        env.R2 = MagicMock(delete=AsyncMock())
+        env.MY_BUCKET = MagicMock(delete=AsyncMock())
         r = await worker.api_delete_assessment(self._req(_token()), env, "as-1")
         assert r.status == 500
-        env.R2.delete.assert_not_awaited()
+        env.MY_BUCKET.delete.assert_not_awaited()
 
     async def test_file_stays_queued_when_storage_fails(self):
         db = RecordingDB([make_stmt(all_results=[MockRow(r2_key="k1"), MockRow(r2_key="k2")])])
         env = make_env(db=db)
-        env.R2 = MagicMock(delete=AsyncMock(side_effect=[Exception("R2 down"), None]))
+        env.MY_BUCKET = MagicMock(delete=AsyncMock(side_effect=[Exception("R2 down"), None]))
         assert await worker._delete_pending_files(env) == 1
         assert len(db.sqls) == 2  # only k2 was taken off the queue
 
@@ -382,7 +382,7 @@ class TestResourceUpload:
 
     def _env(self, *stmts):
         env = make_env(db=MockDB([make_stmt(first=_assessment_row())] + list(stmts)))
-        env.R2 = MagicMock()
+        env.MY_BUCKET = MagicMock()
         return env
 
     async def test_uploads_pdf(self, r2_put):
@@ -411,12 +411,12 @@ class TestResourceUpload:
 
     async def test_resource_limit(self, r2_put):
         env = self._env(make_stmt(first=None))  # the conditional insert adds no row
-        env.R2.delete = AsyncMock()
+        env.MY_BUCKET.delete = AsyncMock()
         r = await worker.api_upload_assessment_resource(
             self._req({"file_name": "a.pdf", "file_data": _b64(b"%PDF-1")}, _token()), env, "as-1"
         )
         assert r.status == 400
-        env.R2.delete.assert_awaited_once_with(r2_put.await_args.args[1])
+        env.MY_BUCKET.delete.assert_awaited_once_with(r2_put.await_args.args[1])
 
     @pytest.mark.parametrize("length,status", [("20000000", 413), (None, 411)])
     async def test_oversized_body_is_not_read(self, r2_put, length, status):
@@ -431,8 +431,7 @@ class TestResourceUpload:
 
     async def test_storage_not_configured(self, r2_put):
         env = make_env(db=MockDB([make_stmt(first=_assessment_row())]))
-        env.R2 = None
-        env.MY_BUCKET = None
+        env.MY_BUCKET = None  # the public avatar bucket is not a fallback
         r = await worker.api_upload_assessment_resource(
             self._req({"file_name": "a.pdf", "file_data": _b64(b"%PDF-1")}, _token()), env, "as-1"
         )
@@ -459,7 +458,7 @@ class TestResourceDownload:
             make_stmt(first=MockRow(id="res-1", file_name="brief.pdf", content_type="application/pdf",
                                     r2_key="assessments/as-1/res-1-brief.pdf")),
         ]))
-        env.R2 = bucket
+        env.MY_BUCKET = bucket
         r = await worker.api_download_assessment_resource(self._req(_token(uid="learner", role="member")), env, "as-1", "res-1")
         assert r.status == 200
         assert 'filename="brief.pdf"' in r.headers["Content-Disposition"]
@@ -478,7 +477,7 @@ class TestResourceDownload:
             make_stmt(first=_assessment_row()),
             make_stmt(first=MockRow(id="res-1", file_name="a.pdf", content_type="application/pdf", r2_key="k")),
         ]))
-        env.R2 = bucket
+        env.MY_BUCKET = bucket
         r = await worker.api_download_assessment_resource(self._req(_token()), env, "as-1", "res-1")
         assert r.status == 404
 
@@ -537,7 +536,7 @@ class TestSubmit:
 
     def _env(self, *stmts, row=None):
         env = make_env(db=MockDB([make_stmt(first=row or _assessment_row()), make_stmt(first=MockRow(id="enr-1"))] + list(stmts)))
-        env.R2 = MagicMock()
+        env.MY_BUCKET = MagicMock()
         return env
 
     async def test_host_cannot_submit(self):

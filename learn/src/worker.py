@@ -6010,8 +6010,8 @@ async def _parse_upload_body(req):
 
 
 def _r2_bucket(env):
-    # The codebase binds R2 as both `R2` (avatars) and `MY_BUCKET` (media); accept either.
-    return getattr(env, "R2", None) or getattr(env, "MY_BUCKET", None)
+    # Never the avatar bucket (`R2`): its setup makes every object publicly readable.
+    return getattr(env, "MY_BUCKET", None)
 
 
 async def _r2_put(bucket, key: str, data: bytes, content_type: str):

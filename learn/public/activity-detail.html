@@ -534,19 +534,21 @@
       const body = await res.json();
       if (!res.ok) throw new Error(body.error || 'failed');
       const e = body.eligibility;
+      const assessmentsLink = e.assessments.length
+        ? '<br><a class="underline mt-2 inline-block" href="/assessments?activity=' + encodeURIComponent(data.activity.id) + '">Go to assessments</a>' : '';
       if (e.eligible || e.certificate_issued) {
         button.innerHTML = '<i class="fas fa-certificate"></i>' + (e.certificate_issued ? 'View certificate' : 'Generate Certificate');
         button.disabled = false;
         button.classList.add('a1-btn--primary');
         button.onclick = generateCertificate;
-        note.textContent = e.certificate_issued ? 'Your certificate is ready.' : 'You meet all requirements. Generate your certificate.';
+        note.innerHTML = (e.certificate_issued ? 'Your certificate is ready.' : 'You meet all requirements. Generate your certificate.') + assessmentsLink;
         return;
       }
       button.innerHTML = '<i class="fas fa-lock"></i>Certificate not available yet';
       button.classList.add('cursor-not-allowed', 'opacity-60');
       note.innerHTML = '<span class="font-bold">Still needed:</span><ul class="list-disc ml-5 mt-1">' +
         e.blockers.map(b => '<li>' + esc(b) + '</li>').join('') + '</ul>' +
-        (e.mandatory_total ? '<a class="underline mt-2 inline-block" href="/assessments?activity=' + encodeURIComponent(data.activity.id) + '">Go to assessments</a>' : '');
+        assessmentsLink;
     } catch (_) {
       button.innerHTML = '<i class="fas fa-lock"></i>Certificate not available yet';
       button.classList.add('cursor-not-allowed', 'opacity-60');
