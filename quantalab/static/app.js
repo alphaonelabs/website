@@ -1352,6 +1352,11 @@ resetBtn.addEventListener('click', () => {
     if (slider) slider.value = p.default;
     if (valSpan) valSpan.textContent = p.default;
   });
+
+  if (state.experiment.id === 'natural_selection') {
+    cancelAnimation();
+    startSimulation(state.experiment.id);
+  }
 });
 
 // ── Init ──────────────────────────────────────────────────────────────────
