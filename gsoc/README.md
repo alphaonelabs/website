@@ -18,7 +18,7 @@ This is a static site hosted on Cloudflare Workers that provides comprehensive i
 
 ## 🚀 Quick Start
 
-The site is built with vanilla HTML and Tailwind CSS (loaded via CDN), making it lightweight and easy to maintain.
+The site uses vanilla HTML, page-specific CSS, and the [shared Alpha One Labs brand stylesheet](https://design.alphaonelabs.com/brand.css).
 
 ### Deployment
 
@@ -59,10 +59,21 @@ npx http-server
 # Then visit http://localhost:8000
 ```
 
+### Regenerating the Leaderboard
+
+From the `gsoc` directory, run:
+
+```bash
+python scripts/generate_leaderboard.py
+```
+
+Set `GITHUB_TOKEN` in your environment before running the generator to authenticate GitHub API requests. Unauthenticated requests can hit GitHub's rate limits.
+The generator also reads [data/legacy-merges.json](data/legacy-merges.json) for historical merged PR counts that GitHub Search cannot recover.
+
 ### Updating Project Ideas
 
 Edit the [current ideas](ideas/2027.md) in Markdown. When adding a new year,
-update `CURRENT` and `ARCHIVE` in
+create and stage `ideas/<year>.md` with `git add`, then update `CURRENT` and `ARCHIVE` in
 [scripts/build_ideas.py](scripts/build_ideas.py). From the `gsoc`
 directory, rebuild `ideas.html` with:
 
@@ -84,8 +95,7 @@ The tests use no network calls.
 ## 🛠️ Technology Stack
 
 - **HTML5**: Semantic markup
-- **Tailwind CSS**: Utility-first CSS framework (loaded via CDN)
-- **Font Awesome**: Icon library
+- **CSS**: Shared brand stylesheet and page-specific styles
 - **Cloudflare Workers**: Static asset hosting
 
 ## 📝 Contributing
@@ -96,9 +106,10 @@ We welcome contributions! If you'd like to improve this page:
 2. Create a new branch (`git checkout -b feature/improvement`)
 3. Make your changes to the relevant source files
 4. Test your changes locally
-5. Commit your changes (`git commit -am 'Add some improvement'`)
-6. Push to the branch (`git push origin feature/improvement`)
-7. Create a Pull Request
+5. Stage changed and newly created source files with `git add`.
+6. Commit your changes (`git commit -m 'Add some improvement'`).
+7. Push to the branch (`git push origin feature/improvement`).
+8. Create a pull request.
 
 For major changes to the GSoC page content or structure, please open an issue first to discuss what you would like to change.
 
