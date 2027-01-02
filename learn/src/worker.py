@@ -3422,7 +3422,8 @@ async def api_get_activity(activity_ref: str, req, env):
             "SELECT id,role,status FROM enrollments"
             " WHERE activity_id=? AND user_id=?"
         ).bind(act_id, user["id"]).first()
-        is_enrolled = enrollment is not None
+        # A certificate turns "active" into "completed"; only cancelled enrollments lose access.
+        is_enrolled = bool(enrollment and getattr(enrollment, "status", None) in ("active", "completed"))
         completion = await env.DB.prepare(
             "SELECT id,kind,completed_at FROM activity_completions"
             " WHERE activity_id=? AND user_id=? ORDER BY completed_at DESC LIMIT 1"
@@ -3432,7 +3433,7 @@ async def api_get_activity(activity_ref: str, req, env):
             "SELECT id,status,created_at FROM activity_interest"
             " WHERE activity_id=? AND user_id=?"
         ).bind(act_id, user["id"]).first()
-        user_interested = interest is not None
+        user_interested = bool(interest and getattr(interest, "status", None) == "interested")
 
     is_host = bool(user and act.host_uid == user["id"])
 
