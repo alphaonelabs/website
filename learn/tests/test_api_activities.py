@@ -441,10 +441,11 @@ class TestApiGetActivity:
         assert data["sessions"][0]["description"] is None
         assert data["sessions"][0]["location"] is None
 
-    async def test_active_enrollment_decrypts_session_details(self):
+    @pytest.mark.parametrize("status", ["active", "completed"])
+    async def test_entitled_enrollment_decrypts_session_details(self, status):
         token = _make_host_token(uid="member-1", role="member")
         act = self._activity_row(host_uid="host-1")
-        enrollment = MockRow(id="enr-1", role="participant", status="active")
+        enrollment = MockRow(id="enr-1", role="participant", status=status)
         session_row = MockRow(
             id="ses-1",
             title="Intro",
@@ -469,7 +470,7 @@ class TestApiGetActivity:
         assert r.status == 200
         data = _parse(r)
         assert data["is_enrolled"] is True
-        assert data["enrollment"]["status"] == "active"
+        assert data["enrollment"]["status"] == status
         assert data["sessions"][0]["description"] == "secret-desc"
         assert data["sessions"][0]["location"] == "secret-link"
 
