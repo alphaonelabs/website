@@ -320,6 +320,13 @@ function simPendulum() {
     ctx.lineTo(bobX, bobY);
     ctx.stroke();
 
+    // Angle arc
+    ctx.strokeStyle = accentA(0.3);
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(pivotX, pivotY, 50, Math.PI / 2 - initAngle, Math.PI / 2 + initAngle);
+    ctx.stroke();
+
     // Bob
     const grad = ctx.createRadialGradient(
       bobX - 4 * highlightScale, bobY - 4 * highlightScale, 2 * highlightScale, bobX, bobY, bobR,
@@ -330,13 +337,6 @@ function simPendulum() {
     ctx.arc(bobX, bobY, bobR, 0, Math.PI * 2);
     ctx.fillStyle = grad;
     ctx.fill();
-
-    // Angle arc
-    ctx.strokeStyle = accentA(0.3);
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.arc(pivotX, pivotY, 50, Math.PI / 2 - initAngle, Math.PI / 2 + initAngle);
-    ctx.stroke();
 
     const currentAngleDeg = ((angle * 180) / Math.PI).toFixed(1);
     setOverlayStats([`θ = ${currentAngleDeg}°`, `T = ${period.toFixed(2)} s`]);
