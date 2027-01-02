@@ -85,8 +85,8 @@
           <div class="a1s-panel__head"><h2 class="a1s-h3">Certificate</h2><i class="fas fa-certificate" aria-hidden="true"></i></div>
           <div class="a1s-panel__body space-y-3">
             <button id="btn-certificate" type="button" class="a1-btn w-full"></button>
-            <p id="certificate-note" class="text-sm a1s-muted"></p>
-            <p id="certificate-error" class="hidden text-sm text-red-600 dark:text-red-400"></p>
+            <div id="certificate-note" class="text-sm a1s-muted" role="status" aria-live="polite"></div>
+            <p id="certificate-error" class="hidden text-sm text-red-600 dark:text-red-400" role="alert"></p>
           </div>
         </div>
 
@@ -641,31 +641,43 @@
     button.className = 'a1-btn w-full';
   }
 
-  function renderCertificateSection(data) {
+  async function renderCertificateSection(data) {
     const card = document.getElementById('certificate-card');
     const button = document.getElementById('btn-certificate');
     const note = document.getElementById('certificate-note');
     const error = document.getElementById('certificate-error');
     if (!card) return;
-
     resetCertificateSection();
     card.classList.remove('hidden');
 
-    const isCompleted = data.is_completed || (data.enrollment && data.enrollment.status === 'completed');
-
-    if (isCompleted) {
-      button.innerHTML = '<i class="fas fa-certificate"></i>Generate Certificate';
-      button.classList.add('a1-btn--primary');
-      note.textContent = 'Your activity is complete. Generate your certificate and download it as a PDF.';
-      button.onclick = generateCertificate;
-      return;
-    }
-
-    button.innerHTML = '<i class="fas fa-lock"></i>Certificate not available yet';
+    button.innerHTML = '<i class="fas fa-spinner fa-spin"></i>Checking requirements...';
     button.disabled = true;
-    button.classList.add('cursor-not-allowed', 'opacity-60');
-    note.textContent = 'Complete all sessions or mark the activity complete to unlock your certificate.';
-    error.classList.add('hidden');
+    try {
+      const res = await fetch('/api/activities/' + encodeURIComponent(data.activity.id) + '/eligibility',
+        { headers: { Authorization: 'Bearer ' + token } });
+      const body = await res.json();
+      if (!res.ok) throw new Error(body.error || 'failed');
+      const e = body.eligibility;
+      const assessmentsLink = e.assessments.length
+        ? '<br><a class="underline mt-2 inline-block" href="/assessments?activity=' + encodeURIComponent(data.activity.id) + '">Go to assessments</a>' : '';
+      if (e.eligible || e.certificate_issued) {
+        button.innerHTML = '<i class="fas fa-certificate"></i>' + (e.certificate_issued ? 'View certificate' : 'Generate Certificate');
+        button.disabled = false;
+        button.classList.add('a1-btn--primary');
+        button.onclick = generateCertificate;
+        note.innerHTML = (e.certificate_issued ? 'Your certificate is ready.' : 'You meet all requirements. Generate your certificate.') + assessmentsLink;
+        return;
+      }
+      button.innerHTML = '<i class="fas fa-lock"></i>Certificate not available yet';
+      button.classList.add('cursor-not-allowed', 'opacity-60');
+      note.innerHTML = '<span class="font-bold">Still needed:</span><ul class="list-disc ml-5 mt-1">' +
+        e.blockers.map(b => '<li>' + esc(b) + '</li>').join('') + '</ul>' +
+        assessmentsLink;
+    } catch (_) {
+      button.innerHTML = '<i class="fas fa-lock"></i>Certificate not available yet';
+      button.classList.add('cursor-not-allowed', 'opacity-60');
+      note.textContent = 'Could not check your progress. Please refresh.';
+    }
   }
 
   async function generateCertificate() {
