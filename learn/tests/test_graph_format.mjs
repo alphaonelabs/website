@@ -115,6 +115,34 @@ test("negative zero prints as zero", () => {
   assert.equal(GraphFormat.formatAxisLabel(0, 0.000005), "0.000000");
 });
 
+test("labels keep their precision past the fixed-point limit", () => {
+  // CodeRabbit's finding: after ~95 zoom-ins the span is about 5.6e-13, the
+  // required decimals exceed the cap, and fixed-point printed every tick as 0.
+  const step = 1e-13;
+  const labels = [2.5e-13, 3.5e-13, 4.5e-13].map((value) => GraphFormat.formatAxisLabel(value, step));
+  assert.equal(new Set(labels).size, labels.length, `labels collapsed: ${labels.join(",")}`);
+  assert.ok(labels.every((label) => label !== "0.000000000000"), labels.join(","));
+});
+
+test("the viewport readout stays readable past the fixed-point limit", () => {
+  const [low, high] = GraphFormat.formatRange(-2.796e-13, 2.796e-13);
+  assert.notEqual(low, high);
+  assert.notEqual(low, "0.000000000000");
+  assert.match(low, /e-13$/);
+  assert.match(high, /e-13$/);
+});
+
+test("exponential labels keep the precision the grid step asks for", () => {
+  // CodeRabbit's finding: a fixed two-digit mantissa printed all three of
+  // these ticks as "1.00e+3".
+  const step = 5e-10;
+  const labels = [1000, 1000 + step, 1000 + 2 * step].map((value) =>
+    GraphFormat.formatAxisLabel(value, step),
+  );
+  assert.equal(new Set(labels).size, labels.length, `labels collapsed: ${labels.join(",")}`);
+  assert.ok(labels[0].startsWith("1.000000000000"), labels.join(","));
+});
+
 test("very large values fall back to exponential form instead of a long label", () => {
   const label = GraphFormat.formatAxisLabel(1000000000000000, 100000000000000);
   assert.match(label, /e\+/);
