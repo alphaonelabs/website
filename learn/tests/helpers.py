@@ -6,7 +6,7 @@ import base64
 import importlib.util
 import json
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock, AsyncMock
 import re
 from types import SimpleNamespace
 
@@ -15,7 +15,7 @@ from types import SimpleNamespace
 # Worker module loader
 # ---------------------------------------------------------------------------
 
-_WORKER_PATH = Path(__file__).resolve().parent.parent / "src" / "worker.py"
+_WORKER_PATH = Path(__file__).parent.parent / "src" / "worker.py"
 
 
 def load_worker():
@@ -25,12 +25,12 @@ def load_worker():
     spec.loader.exec_module(mod)
     return mod
 
+
 # ---------------------------------------------------------------------------
 # Mock Request
 # ---------------------------------------------------------------------------
 
 class MockRequest:
-
     """Minimal HTTP request stub."""
 
     def __init__(self, method="GET", url="http://localhost/", headers=None, body=None):
@@ -90,13 +90,12 @@ def make_stmt(*, first=None, all_results=None):
     return stmt
 
 
-
 class MockDB:
     """
     Mock D1 database.
 
     Pass a list of mock statements that will be returned in order for each
-    successive call to ``prepare()``. If the list is exhausted a default
+    successive call to ``prepare()``.  If the list is exhausted a default
     no-op statement is returned.
     """
 
@@ -105,6 +104,11 @@ class MockDB:
         self._idx = 0
         self.prepare_calls = []
         self.queries = []
+
+    async def batch(self, statements):
+        """Ordered execution stub. It does NOT roll back earlier statements if a later
+        one raises, unlike D1. Do not use it to assert rollback behaviour."""
+        return [await stmt.run() for stmt in statements]
 
     def prepare(self, sql):
         self.queries.append(sql)
@@ -122,14 +126,6 @@ class MockDB:
 
         stmt.bind.side_effect = record_bind
         return stmt
-
-    async def batch(self, statements):
-        """Ordered execution stub. It does NOT roll back earlier statements if a later
-        one raises, unlike D1. Do not use it to assert rollback behaviour."""
-        results = []
-        for stmt in statements:
-            results.append(await stmt.run())
-        return results
 
 
 # ---------------------------------------------------------------------------
